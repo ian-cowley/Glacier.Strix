@@ -226,7 +226,7 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
     work_cb_        = rt_.alloc_command_buffer();
     single_cb_      = rt_.alloc_command_buffer();
     single_nolm_cb_ = rt_.alloc_command_buffer();
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 7; ++i) {
         verify_cb_[i] = rt_.alloc_command_buffer();
     }
 
@@ -313,7 +313,7 @@ void Qwen4Runner::destroy() {
     if (work_cb_ != VK_NULL_HANDLE)        { rt_.free_command_buffer(work_cb_);        work_cb_ = VK_NULL_HANDLE; }
     if (single_cb_ != VK_NULL_HANDLE)      { rt_.free_command_buffer(single_cb_);      single_cb_ = VK_NULL_HANDLE; }
     if (single_nolm_cb_ != VK_NULL_HANDLE) { rt_.free_command_buffer(single_nolm_cb_); single_nolm_cb_ = VK_NULL_HANDLE; }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 7; ++i) {
         if (verify_cb_[i] != VK_NULL_HANDLE) {
             rt_.free_command_buffer(verify_cb_[i]);
             verify_cb_[i] = VK_NULL_HANDLE;
@@ -862,7 +862,7 @@ void Qwen4Runner::record_prerecorded_single_cb() {
         rt_.cmd_barrier_host_read(cb);
         rt_.end_cmd(cb);
     };
-    for (uint32_t k = 2u; k <= 5u; ++k) {
+    for (uint32_t k = 2u; k <= 8u; ++k) {
         build_verify(verify_cb_[k - 2u], k);
     }
 
@@ -1082,9 +1082,9 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
     fill_step_ctrl(ctrl, static_cast<uint32_t>(start_pos), static_cast<uint32_t>(mtp_kv_pos_),
                    static_cast<uint32_t>(n_nodes), /*flags=*/1u);
 
-    // 3. Submit pre-recorded verify CB for K=2,3,4,5 (ZERO CPU CB recording overhead!) or dynamic fallback
+    // 3. Submit pre-recorded verify CB for K=2..8 (ZERO CPU CB recording overhead!) or dynamic fallback
     high_water_pos_ = std::max(high_water_pos_, start_pos + n_nodes);
-    if (opts_.use_prerecorded_cb && single_cb_valid_ && compute_full_lmhead && n_nodes >= 2 && n_nodes <= 5) {
+    if (opts_.use_prerecorded_cb && single_cb_valid_ && compute_full_lmhead && n_nodes >= 2 && n_nodes <= 8) {
         rt_.submit_and_wait(verify_cb_[n_nodes - 2]);
         return true;
     }

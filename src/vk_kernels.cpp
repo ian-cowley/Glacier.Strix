@@ -263,8 +263,10 @@ struct PcMoeGateUp {
     uint32_t N;
     uint32_t B;
     uint32_t pad;
+    uint64_t out_ds_addr;
+    uint64_t pad2;
 };
-static_assert(sizeof(PcMoeGateUp) == 112);
+static_assert(sizeof(PcMoeGateUp) == 128);
 
 struct PcMoeDown {
     uint64_t wd_addr;
@@ -589,7 +591,10 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
 
     if (qt < 5u) {
         const bool k_ok_wmma = (qt == 3u) ? ((K & 31u) == 0u) : ((K & 255u) == 0u);
-        if (batch >= 16u && impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
+        // Use FP16 WMMA at B >= 16 (prefill) OR B >= 6 when N >= 1024 (Prompt-Lookup verify K=6..8 -> -3.3 to -5.5 ms & higher FP16 precision!).
+        // Skip WMMA when x_f32_bda == 0ul (caller passes pre-quantized Q8_1 DP4A, e.g. Fused-Q8 sh_down).
+        const bool use_wmma_small_b = (x_f32_bda != 0ul) && (batch >= 6u) && (N >= 1024u) && (qt != 2u);
+        if ((x_f32_bda != 0ul) && (batch >= 16u || use_wmma_small_b) && impl_->gemm_wmma_q[qt].valid() && k_ok_wmma) {
             // Direct FP32 -> FP16 Cooperative Matrix GEMM: Q4K/Q5K/Q8_0/Q3K use 64x128x32 (8 waves), Q6K uses 64x64x32
             PcGemvQ pc{w.bda, x_f32_bda, 0ul, y_f32_bda, K, N, batch, 0u};
             uint32_t gx = (batch + 63u) >> 6;
@@ -602,7 +607,7 @@ void VkKernelDispatch::cmd_linear(VkCommandBuffer cb, const TensorRef& w,
         // Outlier-sensitive hc_down_inject, ffn_gate_inp (router), and output.weight pass x_q8_q_bda == 0ul -> strictly Direct FP32!
         const bool use_dp4a = (x_q8_q_bda != 0ul) && (x_q8_ds_bda != 0ul) && ((K & 31u) == 0u)
                               && ((qt != 3u) || (batch > 1u && K >= 256u) || (K == 256u));
-        if (use_dp4a) {
+        if (use_dp4a && x_f32_bda != 0ul) {
             impl_->ensure_q8(cb, x_f32_bda, x_q8_q_bda, x_q8_ds_bda, K, batch);
         }
 
@@ -1166,6 +1171,8 @@ void VkKernelDispatch::cmd_moe_router(VkCommandBuffer cb, const Qwen4LayerWeight
     // 3. For batch > 1: build token-grouped expert metadata + VkDispatchIndirectCommand (+ optional MoE-Spec cap)
     if (batch > 1u) {
         rt->cmd_barrier_compute(cb);
+        const bool has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
+        const bool use_fused_q8 = (batch < 32u) && !has_had_down && ((cfg.moe_ffn & 31u) == 0u) && ((cfg.shared_ffn & 31u) == 0u);
         PcMoeRouter pc{};
         pc.a_addr          = sc.topk_ids.bda;
         pc.b_addr          = sc.topk_weights.bda;
@@ -1182,6 +1189,7 @@ void VkKernelDispatch::cmd_moe_router(VkCommandBuffer cb, const Qwen4LayerWeight
         pc.d_model         = uint32_t(cfg.d_model);
         pc.moe_ffn         = uint32_t(cfg.moe_ffn);
         pc.moe_spec_budget = uint32_t(moe_spec_budget);
+        pc._pad            = use_fused_q8 ? 1u : 0u;
         rt->cmd_dispatch(cb, impl_->moe_router, &pc, sizeof(pc), 1u);
     }
 }
@@ -1210,12 +1218,16 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
                              0, 1, &mb, 0, nullptr, 0, nullptr);
     }
 
-    // 2. Fused Gate + Up + SwiGLU:
+    // 2. Fused Gate + Up + SwiGLU (Track #3 Fused-Q8 for B=2..31 eliminates moe_act_f32 DRAM, quantize_q8_1 & 40 barriers/step!):
     //    - B >= 32: Direct FP32 -> FP16 WMMA (91+ GB/s)
-    //    - B <  32: Wave32 INT8 DP4A with Q8_1 sc.mixed (95+ GB/s!)
+    //    - B == 1:  Wave32 INT8 DP4A (1024 WGs, 0 barriers inside gate_up -> fastest on 16 CUs)
+    //    - B=2..31: Wave32 INT8 DP4A with in-register LDS Q8_1 emission (16 WGs/expert -> 100% CU saturation, 0 quantize_q8_1!)
     const bool use_wmma_moe = (batch >= 32u) && rt->caps().has_coop_matrix_f16;
     const uint32_t chunk = (batch == 1u) ? 1u : ((batch <= 3u) ? 3u : ((batch <= 5u) ? 5u : 8u));
     const uint32_t chunk_idx = (batch <= 3u) ? 0u : ((batch <= 5u) ? 1u : 2u);
+    const bool has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
+    const bool use_fused_q8_gate_up = !use_wmma_moe && !has_had_down && ((F & 31u) == 0u) && ((SF & 31u) == 0u) && (batch > 1u);
+
     if (!use_wmma_moe) {
         impl_->ensure_q8(cb, sc.mixed.bda, sc.q8_act_q.bda, sc.q8_act_ds.bda, D, batch);
     }
@@ -1226,7 +1238,8 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
         pc.wu_addr      = lw.ffn_up_exps.bda;
         pc.xq_addr      = sc.q8_act_q.bda;
         pc.xds_addr     = sc.q8_act_ds.bda;
-        pc.out_addr     = sc.moe_act_f32.bda;
+        pc.out_addr     = use_fused_q8_gate_up ? sc.moe_act_q8_q.bda : sc.moe_act_f32.bda;
+        pc.out_ds_addr  = use_fused_q8_gate_up ? sc.moe_act_q8_ds.bda : 0ul;
         pc.idx_a_addr   = sc.topk_ids.bda;
         pc.idx_b_addr   = sc.topk_active_k.bda;
         pc.g_exp_stride = lw.gate_exp_stride;
@@ -1234,14 +1247,17 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
         pc.K            = D;
         pc.N            = F;
         pc.B            = 1u;
-        rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qg, qu, 0u, 1u, 1u), &pc, sizeof(pc), (F + 3u) >> 2, uint32_t(cfg.top_k), 1u);
+        const uint32_t gx = use_fused_q8_gate_up ? (F >> 5) : ((F + 3u) >> 2);
+        rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qg, qu, use_fused_q8_gate_up ? 5u : 0u, 1u, 1u),
+                         &pc, sizeof(pc), gx, uint32_t(cfg.top_k), 1u);
     } else {
         PcMoeGateUp pc{};
         pc.wg_addr      = lw.ffn_gate_exps.bda;
         pc.wu_addr      = lw.ffn_up_exps.bda;
         pc.xq_addr      = use_wmma_moe ? sc.mixed.bda : sc.q8_act_q.bda;
         pc.xds_addr     = use_wmma_moe ? 0ul : sc.q8_act_ds.bda;
-        pc.out_addr     = sc.moe_act_f32.bda;
+        pc.out_addr     = use_fused_q8_gate_up ? sc.moe_act_q8_q.bda : sc.moe_act_f32.bda;
+        pc.out_ds_addr  = use_fused_q8_gate_up ? sc.moe_act_q8_ds.bda : 0ul;
         pc.idx_a_addr   = sc.moe_group_expert.bda;
         pc.idx_b_addr   = sc.moe_group_start.bda;
         pc.idx_c_addr   = sc.moe_group_count.bda;
@@ -1253,34 +1269,36 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
         pc.N            = F;
         pc.B            = batch;
         const auto& pipe = use_wmma_moe ? impl_->get_moe_gate_up(qg, qu, 3u, 1u, 0u)
-                                        : impl_->get_moe_gate_up(qg, qu, 1u, chunk, 1u);
+                                        : impl_->get_moe_gate_up(qg, qu, use_fused_q8_gate_up ? 6u : 1u, chunk, 1u);
         rt->cmd_dispatch_indirect(cb, pipe, &pc, sizeof(pc),
                                   sc.moe_indirect_cmd.buffer, sc.moe_indirect_cmd.offset + 0u);
     }
 
-    // Shared expert fused gate + up + SwiGLU (WMMA for B >= 32, Wave32 DP4A for B < 32)
+    // Shared expert fused gate + up + SwiGLU (WMMA for B >= 32, Wave32 DP4A Fused-Q8 for B < 32)
     {
         PcMoeGateUp pc{};
-        pc.wg_addr  = lw.ffn_gate_shexp.bda;
-        pc.wu_addr  = lw.ffn_up_shexp.bda;
-        pc.xq_addr  = use_wmma_moe ? sc.mixed.bda : sc.q8_act_q.bda;
-        pc.xds_addr = use_wmma_moe ? 0ul : sc.q8_act_ds.bda;
-        pc.out_addr = sc.sh_act_f32.bda;
-        pc.K        = D;
-        pc.N        = SF;
-        pc.B        = batch;
+        pc.wg_addr     = lw.ffn_gate_shexp.bda;
+        pc.wu_addr     = lw.ffn_up_shexp.bda;
+        pc.xq_addr     = use_wmma_moe ? sc.mixed.bda : sc.q8_act_q.bda;
+        pc.xds_addr    = use_wmma_moe ? 0ul : sc.q8_act_ds.bda;
+        pc.out_addr    = use_fused_q8_gate_up ? sc.sh_act_q8_q.bda : sc.sh_act_f32.bda;
+        pc.out_ds_addr = use_fused_q8_gate_up ? sc.sh_act_q8_ds.bda : 0ul;
+        pc.K           = D;
+        pc.N           = SF;
+        pc.B           = batch;
         if (use_wmma_moe) {
             rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, 4u, 1u, 0u), &pc, sizeof(pc),
                              (SF + 63u) >> 6, (batch + 31u) >> 5, 1u);
         } else {
-            rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, 2u, chunk, 1u), &pc, sizeof(pc),
-                             (SF + 3u) >> 2, (batch + chunk - 1u) / chunk, 1u);
+            const uint32_t gx = use_fused_q8_gate_up ? (SF >> 5) : ((SF + 3u) >> 2);
+            rt->cmd_dispatch(cb, impl_->get_moe_gate_up(qsg, qsu, use_fused_q8_gate_up ? 7u : 2u, chunk, 1u),
+                             &pc, sizeof(pc), gx, (batch + chunk - 1u) / chunk, 1u);
         }
     }
     rt->cmd_barrier_compute(cb);
 
     // Tier 2 Hadamard-Down (H_512 on SwiGLU outputs before ffn_down_exps & ffn_down_shexp on blk.0..39)
-    if (cfg.strix_hadamard_moe_down && lw.layer_idx < cfg.n_layers) {
+    if (has_had_down) {
         cmd_fwht(cb, sc.moe_act_f32.bda, F, batch * uint32_t(cfg.top_k) * F);
         cmd_fwht(cb, sc.sh_act_f32.bda, SF, batch * SF);
         rt->cmd_barrier_compute(cb);
@@ -1288,11 +1306,13 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
 
     // 3. Down projections (Wave32 DP4A for B < 32, FP16 WMMA for B >= 32)
     if (!use_wmma_moe) {
-        // Quantize both moe_act_f32 and sh_act_f32 concurrently in 1 barrier (~2-3 us total!)
-        cmd_quantize_q8_1(cb, sc.moe_act_f32.bda, sc.moe_act_q8_q.bda, sc.moe_act_q8_ds.bda, F, batch * uint32_t(cfg.top_k));
-        cmd_quantize_q8_1(cb, sc.sh_act_f32.bda,  sc.sh_act_q8_q.bda,  sc.sh_act_q8_ds.bda,  SF, batch);
-        rt->cmd_barrier_compute(cb);
-        // Prime Q8_1 cache for sh_down so cmd_linear hits cache with zero extra barrier!
+        if (!use_fused_q8_gate_up) {
+            // Quantize both moe_act_f32 and sh_act_f32 concurrently in 1 barrier
+            cmd_quantize_q8_1(cb, sc.moe_act_f32.bda, sc.moe_act_q8_q.bda, sc.moe_act_q8_ds.bda, F, batch * uint32_t(cfg.top_k));
+            cmd_quantize_q8_1(cb, sc.sh_act_f32.bda,  sc.sh_act_q8_q.bda,  sc.sh_act_q8_ds.bda,  SF, batch);
+            rt->cmd_barrier_compute(cb);
+        }
+        // Prime Q8_1 cache for sh_down so cmd_linear hits cache with ZERO extra quantize/barrier!
         impl_->q8_cb = cb; impl_->q8_src = sc.sh_act_f32.bda; impl_->q8_dst_q = sc.sh_act_q8_q.bda;
         impl_->q8_k = SF; impl_->q8_b = batch;
     }
@@ -1338,7 +1358,9 @@ void VkKernelDispatch::cmd_moe_ffn(VkCommandBuffer cb, const Qwen4LayerWeights& 
         rt->cmd_dispatch_indirect(cb, pipe, &pc, sizeof(pc),
                                   sc.moe_indirect_cmd.buffer, sc.moe_indirect_cmd.offset + 16u);
     }
-    cmd_linear(cb, lw.ffn_down_shexp, sc.sh_act_f32.bda, sc.sh_act_q8_q.bda, sc.sh_act_q8_ds.bda, sc.sh_down.bda, batch, false);
+    // When Fused-Q8 gate_up is active, pass 0ul for x_f32_bda so cmd_linear reads pre-quantized sh_act_q8_q directly!
+    cmd_linear(cb, lw.ffn_down_shexp, use_fused_q8_gate_up ? 0ul : sc.sh_act_f32.bda,
+               sc.sh_act_q8_q.bda, sc.sh_act_q8_ds.bda, sc.sh_down.bda, batch, false);
     rt->cmd_barrier_compute(cb);
 
     // 4. Weighted combine: proj_out[b, d] = sum w * moe_down + shared_gate * sh_down

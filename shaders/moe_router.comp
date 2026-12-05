@@ -29,6 +29,7 @@ layout(push_constant) uniform PC {
     uint adaptive_k_min; // 8 = lossless
     uint moe_spec_budget;// 0 = off
     float adaptive_k_thr;// 1.0 = lossless
+    uint flags;          // bit 0: fused Q8_1 gate_up (gx = moe_ffn / 32 = 16)
 } pc;
 
 shared float sVal[256];
@@ -247,14 +248,15 @@ void main() {
             U32Buf IND = U32Buf(pc.j_addr);
             uint nGroups = max(g, 1u);
             bool useWmma = (pc.batch >= 32u);
-            IND.d[0] = useWmma ? ((pc.moe_ffn + 63u) >> 6) : ((pc.moe_ffn + 3u) >> 2);
+            IND.d[0] = useWmma ? ((pc.moe_ffn + 63u) >> 6)
+                               : (((pc.flags & 1u) != 0u) ? (pc.moe_ffn >> 5) : ((pc.moe_ffn + 3u) >> 2));
             IND.d[1] = nGroups;
             IND.d[2] = 1u;
-            IND.d[3] = 0u;
+            IND.d[3] = 1u; // offset +4 -> {nGroups, 1, 1} for single-pass LDS MoE!
             IND.d[4] = useWmma ? ((pc.d_model + 63u) >> 6) : ((pc.d_model + 3u) >> 2);
             IND.d[5] = nGroups;
             IND.d[6] = 1u;
-            IND.d[7] = 0u;
+            IND.d[7] = 1u;
         }
         barrier();
 

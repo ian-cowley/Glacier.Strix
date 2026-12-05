@@ -60,11 +60,18 @@ void storeBf16x4(Uvec2Buf B, uint idx, vec4 v) {
     B.d[idx] = uvec2((u0 & 0xFFFFu) | (u1 << 16), (u2 & 0xFFFFu) | (u3 << 16));
 }
 
+shared vec4  sQ[8][32];
+shared vec4  sK[8][32];
+shared float sKK[8][8];
+shared float sKQ[8][8];
+shared float sGamma[8];
+shared int   sParent[8];
+
 void main() {
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
     uint sgGlobal = gl_WorkGroupID.x * 4u + sg; // 0..4095
-    uint h = sgGlobal >> 7;   // 0..31 V-head
+    uint h = sgGlobal >> 7;   // 0..31 V-head (uniform across all 4 subgroups in WG!)
     uint i = sgGlobal & 127u; // 0..127 value row
     uint ih = h & 15u;        // h % 16
 
@@ -87,48 +94,75 @@ void main() {
         F32Buf  Y     = F32Buf(pc.y_addr);
         const float INV_SQRT_128 = 0.08838834764831844;
 
-        vec4 qv[8], kv[8];
-        float gamma[8], u[8];
-        int parent[8];
-        for (uint t = 0u; t < K; t++) {
-            qv[t] = CONV4.d[t * 2048u + ih * 32u + lane];
-            kv[t] = CONV4.d[t * 2048u + 512u + ih * 32u + lane];
-            parent[t] = PATH.d[t];
-            float dec = BA.d[t * 64u + 32u + h];
-            gamma[t] = (parent[t] < 0) ? dec : (gamma[uint(parent[t])] * dec);
+        // Cooperatively load shared Q[0..K-1], K[0..K-1] into 2 KiB LDS (eliminates 64 VGPRs/thread spill!)
+        for (uint t = sg; t < K; t += 4u) {
+            vec4 qt = CONV4.d[t * 2048u + ih * 32u + lane];
+            vec4 kt = CONV4.d[t * 2048u + 512u + ih * 32u + lane];
+            sQ[t][lane] = qt;
+            sK[t][lane] = kt;
+            if (h < 16u && (gl_WorkGroupID.x & 31u) == 0u) {
+                TK.d[(t * 16u + ih) * 32u + lane] = kt;
+            }
         }
+        if (sg == 0u && lane == 0u) {
+            for (uint t = 0u; t < K; t++) {
+                int p = PATH.d[t];
+                sParent[t] = p;
+                float dec = BA.d[t * 64u + 32u + h];
+                float g = (p < 0) ? dec : (sGamma[uint(p)] * dec);
+                sGamma[t] = g;
+                if ((gl_WorkGroupID.x & 31u) == 0u) TG.d[t * 32u + h] = g;
+            }
+        }
+        barrier();
 
-        for (uint t = 0u; t < K; t++) {
-            float At = subgroupAdd(dot(s0, kv[t]));
-            float Bt = subgroupAdd(dot(s0, qv[t]));
-            float vh = CONVF.d[t * 8192u + 4096u + h * 128u + i];
-            float beta = BA.d[t * 64u + h];
-
-            // Walk strict ancestors of t (topologically ordered, so parent < t!)
-            float acc_u = 0.0;
-            float acc_o = 0.0;
-            int anc = parent[t];
+        // Cooperatively precompute KxK Gram matrices sKK[j][t] & sKQ[j][t] ONCE per WG instead of 4x per WG!
+        for (uint t = sg; t < K; t += 4u) {
+            vec4 kt = sK[t][lane];
+            vec4 qt = sQ[t][lane];
+            float kqt = subgroupAdd(dot(kt, qt));
+            if (lane == 0u) sKQ[t][t] = kqt;
+            int anc = sParent[t];
             while (anc >= 0) {
                 uint j = uint(anc);
-                float ratio = gamma[t] / max(gamma[j], 1e-30);
-                float kk = subgroupAdd(dot(kv[j], kv[t]));
-                float kq = subgroupAdd(dot(kv[j], qv[t]));
-                acc_u += ratio * kk * u[j];
-                acc_o += ratio * kq * u[j];
-                anc = parent[j];
+                vec4 kj = sK[j][lane];
+                float kk = subgroupAdd(dot(kj, kt));
+                float kq = subgroupAdd(dot(kj, qt));
+                if (lane == 0u) {
+                    sKK[j][t] = kk;
+                    sKQ[j][t] = kq;
+                }
+                anc = sParent[j];
             }
-            float ut = beta * (vh - gamma[t] * At - acc_u);
+        }
+        barrier();
+
+        float u[8];
+        for (uint t = 0u; t < K; t++) {
+            float At = subgroupAdd(dot(s0, sK[t][lane]));
+            float Bt = subgroupAdd(dot(s0, sQ[t][lane]));
+            float vh = CONVF.d[t * 8192u + 4096u + h * 128u + i];
+            float beta = BA.d[t * 64u + h];
+            float gt = sGamma[t];
+
+            float acc_u = 0.0;
+            float acc_o = 0.0;
+            int anc = sParent[t];
+            while (anc >= 0) {
+                uint j = uint(anc);
+                float ratio = gt / max(sGamma[j], 1e-30);
+                float ru = ratio * u[j];
+                acc_u = fma(ru, sKK[j][t], acc_u);
+                acc_o = fma(ru, sKQ[j][t], acc_o);
+                anc = sParent[j];
+            }
+            float ut = beta * (vh - gt * At - acc_u);
             u[t] = ut;
-            float kqt = subgroupAdd(dot(kv[t], qv[t]));
-            float ot = (gamma[t] * Bt + acc_o + kqt * ut) * INV_SQRT_128;
+            float ot = (gt * Bt + acc_o + sKQ[t][t] * ut) * INV_SQRT_128;
 
             if (lane == 0u) {
                 Y.d[t * 4096u + h * 128u + i] = ot;
                 TU.d[(t * 32u + h) * 128u + i] = ut;
-                if (i == 0u) TG.d[t * 32u + h] = gamma[t];
-            }
-            if (h < 16u && i == 0u) {
-                TK.d[(t * 16u + ih) * 32u + lane] = kv[t];
             }
         }
         // S_0 intentionally NOT written!

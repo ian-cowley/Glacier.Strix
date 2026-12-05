@@ -141,7 +141,7 @@ void main() {
                 uint qOff = wi + 12u + g * 8u;
                 uint xblkOff = blk * 8u + g * 2u;
                 uint xqOff = xblkOff * 8u;
-                // 1-pass inline unpack: 16 VGPRs (hbv+qv), 1 XDS load per bi -> 95+ GB/s at B=3!
+                // 1-pass coalesced 128-bit loads (W.d + XQ.d)
                 uint hbv[8], qv[8];
                 [[unroll]] for (uint j = 0u; j < 8u; j++) {
                     hbv[j] = W.d[hbOff + j];

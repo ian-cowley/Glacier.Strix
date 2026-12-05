@@ -2,7 +2,7 @@
 
 Bare-metal C++20, Vulkan 1.4 RADV, and Zen 5 AVX-512 inference engine built specifically for `Qwen4-35B-A3B` on AMD Strix Point APUs (Ryzen AI 9 HX 370 / Radeon 890M `gfx1150` / 64 GiB LPDDR5X unified memory).
 
-On a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370, Radeon 890M RDNA 3.5, 64 GiB LPDDR5X-7500 UMA, Fedora 45), `Glacier.Strix` runs `Qwen4-35B-A3B` at **32.1–33.1 tok/s plain decode** (+72–78% over `llama.cpp`), **36.9–43.8 tok/s with adaptive native MTP speculative decoding** (+42–69% over `llama.cpp`), and **432–514 tok/s prompt prefill**, with **2.75 s** cold model load and **4.72 ms** cross-session GPU prefix cache restore across interleaved agent requests.
+On a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370, Radeon 890M RDNA 3.5, 64 GiB LPDDR5X-7500 UMA, Fedora 45), `Glacier.Strix` runs `Qwen4-35B-A3B` (`Strix-Q4K-Hadamard`, `19.27 GiB`) at **32.7 tok/s plain decode**, **34.4–45.1 tok/s on live coding/agentic workloads** (peak **51.3 tok/s** on V2, **48.5–60.6 tok/s** on realistic C# file refactoring, and **77.7–82.9 tok/s** on verbatim prompt-lookup bursts), and **458–514 tok/s prompt prefill**, scoring **164/200 (+14 pts over `llama.cpp`)** on the V2 coding suite with **2.75 s** cold load and **4.72 ms** cross-session GPU prefix cache restore.
 
 ## Why a Dedicated Engine
 
@@ -10,9 +10,9 @@ On a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen
 
 Generic runtimes leave substantial bandwidth on the table on Strix Point unified memory:
 
-- **Direct Vulkan 1.4 RADV + BDA**: Every weight and state buffer uses Vulkan Buffer Device Addresses inside 2 MiB huge-page-aligned mega-arenas (`VkMegaArena`), eliminating descriptor-set churn. Single-token decode and K=2..5 MTP tree verification replay pre-recorded command buffers with zero per-step CPU recording overhead.
-- **Fused RDNA 3.5 Compute Shaders**: 26 custom GLSL 460 shaders cover fused MoE `gate+up+SwiGLU` and `down+combine`, direct-FP32 activation GEMV/WMMA (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F32`), fused Gated DeltaNet recurrence and TreeWY speculative state commit, QSA FlashAttention + Lightning Indexer top-k, and online Fast Walsh-Hadamard Transforms (`H_2048`).
-- **Adaptive Native MTP + 16K Shortlist**: Uses the model's embedded `blk.40` MTP layer with a dynamic 16K `Q4_K` vocabulary shortlist (auto-registering prompt tokens) and adaptive chain depth (`1..4`) driven by rolling acceptance rate.
+- **Direct Vulkan 1.4 RADV + BDA**: Every weight and state buffer uses Vulkan Buffer Device Addresses inside 2 MiB huge-page-aligned mega-arenas (`VkMegaArena`), eliminating descriptor-set churn. Single-token decode and `K=2..8` speculative verify passes replay pre-recorded command buffers with zero per-step CPU recording overhead.
+- **Fused RDNA 3.5 Compute Shaders (`1.17x–1.28x` 40L GPU speedup)**: 26 custom GLSL 460 shaders cover fused in-register `Q8_1` MoE `gate+up+SwiGLU` (eliminating `moe_act` DRAM round-trips, 80 `quantize_q8_1` dispatches, and 40 compute barriers per verify step), LDS-shared Gated DeltaNet TreeWY verification (`1.48x` faster at `B=8`), Small-B guarded FP16 WMMA (`gemm_wmma_{q4_k,q5_k,q8_0}` for `B >= 6`), direct-FP32 activation GEMV, QSA FlashAttention + Lightning Indexer top-k, and online Fast Walsh-Hadamard Transforms (`H_2048`).
+- **Hybrid O(1) Prompt-Lookup + Adaptive Native MTP (Strictly Lossless)**: Pairs a flat LZ77 hash-chain suffix matcher (`< 1 us` on Zen 5, `0.0 ms` GPU draft cost, 4-gram cold-probe guard with zero prose false positives, `K=4..8` pre-recorded verify CBs) with the model's embedded `blk.40` MTP layer + dynamic 16K `Q4_K` shortlist (`--mtp-adaptive` chain depth `1..4`). Verbatim code edits skip `blk.40` drafting completely and verify up to 6–7 draft tokens in one pass (`48.5–60.6 tok/s` on C# file edits, `77.7–82.9 tok/s` on lookup-dense bursts); novel tokens fall back seamlessly to `blk.40` MTP.
 - **4-Slot Independent GPU Prefix Cache**: Each slot lazily backs up all 11 QSA + MTP KV and Lightning Indexer caches (`k`, `v`, `idx_k_raw`, `idx_k_pool`) plus all 30 Gated DeltaNet recurrent states and PLE convolution history on GPU (`vkCmdCopyBuffer` + `cmd_copy_f32` in one command buffer, zero CPU write-combined reads). Unrelated side-requests (chat title generation, summarizers, memory consolidation) no longer wipe the active coding session's KV cache.
 - **Native Qwen4 XML Tool Calling & OpenAI Server**: `strix-serve` implements the exact Qwen4 chat template, native `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing, streaming tool-XML filtering, UTF-8 multi-byte chunk safety, and RFC 8259 UTF-16 surrogate pair decoding.
 
@@ -33,12 +33,30 @@ Because decode is strictly memory-bandwidth-bound on a single shared LPDDR5X con
 
 All measurements were taken on the same 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370 / Radeon 890M / Fedora 45) against `llama.cpp` (Vulkan RADV, same hardware, same model family):
 
-| Engine & Quant Profile | Model Size | Cold Load | Plain Decode (`tg128`) | MTP Decode | Prefill (`pp`) | V2 Coding Suite | V3 Gauntlet | Turn-2 Cached TTFT |
+| Engine & Quant Profile | Model Size | Cold Load | Plain Decode (`tg128`) | Hybrid MTP + Lookup | Prefill (`pp`) | V2 Coding Suite | V3 Gauntlet | Turn-2 Cached TTFT |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `llama.cpp` (`UD-Q4_K_XL`, stock) | 22.9 GiB | ~12.0 s | 18.6 tok/s | 25.9 tok/s | 363–429 tok/s | 150 / 200 | 105 / 180 | — |
-| `Glacier.Strix` (`UD-Q4_K_XL`, Tier 1) | 22.9 GiB | 3.00 s | 26.5 tok/s (+42%) | 35.4–40.0 tok/s (+36–54%) | 456–514 tok/s | **163 / 200 (+13)** | **135 / 180 (+30)** | **0.27 s** |
-| **`Glacier.Strix` (`Strix-Q4K-Hadamard`)** *(daily driver)* | **19.27 GiB** | **2.75 s** | **32.05 tok/s (+72%)** | **36.88 tok/s (+42%)** | **437 tok/s** | — | — | **0.19–0.27 s** |
-| `Glacier.Strix` (`Strix-Q3K-Hadamard`) | 15.29 GiB | 1.76 s | **33.10 tok/s (+78%)** | **38.0–43.8 tok/s (+47–69%)** | 432 tok/s | 149 / 200 | 120 / 180 | 0.22 s |
+| `llama.cpp` (`UD-Q4_K_XL`, stock) | 22.9 GiB | ~12.0 s | 18.6 tok/s | 25.9 tok/s *(MTP)* | 363–429 tok/s | 150 / 200 | 105 / 180 | 0.56 s |
+| `Glacier.Strix` (`UD-Q4_K_XL`, Tier 1) | 22.9 GiB | 3.00 s | 25.8–26.5 tok/s | 35.2–40.0 *(MTP)* / **71.9** *(lookup)* | 429–514 tok/s | **163 / 200 (+13)** | **135 / 180 (+30)** | **0.27 s** |
+| **`Glacier.Strix` (`Strix-Q4K-Hadamard`)** *(daily driver)* | **19.27 GiB** | **2.75 s** | **32.66 tok/s (+76%)** | **34.4–51.3** *(V2)* / **48.5–60.6** *(C# edit)* / **77.7–82.9** *(lookup)* | **458–474 tok/s** | **164 / 200 (+14)** | **105 / 180** *(255.9s, -18.2% wall)* | **0.19–0.25 s** |
+| `Glacier.Strix` (`Strix-Q3K-Hadamard`) | 15.29 GiB | 1.76 s | **33.10 tok/s (+78%)** | **38.0–43.8 tok/s** *(MTP)* | 432 tok/s | 149 / 200 | 120 / 180 | 0.22 s |
+
+### Per-Batch 40-Layer GPU Kernel Speedup & Hybrid Speculation (`Strix-Q4K-Hadamard`)
+
+Measured via `vkCmdWriteTimestamp` across all 40 trunk layers on the Radeon 890M (Fused-Q8 MoE `MODE 6/7` + LDS TreeWY + Small-B Guarded FP16 WMMA for `B >= 6`):
+
+| Batch `B` | Prior 40L GPU Time | Optimized 40L GPU Time | Speedup | Speculative Role |
+| :--- | ---: | ---: | ---: | :--- |
+| `B=1` | 27.78 ms | **23.71 ms** | **1.17x** (`-4.07 ms`) | Plain single-token decode |
+| `B=3` | 42.14 ms | **35.69 ms** | **1.18x** (`-6.45 ms`) | Embedded `blk.40` MTP depth-2 |
+| `B=5` | 59.12 ms | **49.18 ms** | **1.20x** (`-9.94 ms`) | Embedded `blk.40` MTP depth-4 / Lookup-4 probe |
+| `B=6` | 69.21 ms | **55.60 ms** | **1.24x** (`-13.61 ms`) | Prompt-Lookup-5 (Small-B WMMA active) |
+| `B=8` | 82.22 ms | **64.46 ms** | **1.28x** (`-17.76 ms`) | Prompt-Lookup-7 (`82.86 tok/s` synthetic, `0.0 ms` draft) |
+
+Real-world end-to-end verification on `Strix-Q4K-Hadamard` (`strix-serve --mtp 1 --mtp-adaptive --prompt-lookup --lookup-max 6`):
+- **`eval_grand_suite_v2.py` (200-pt native tool suite)**: **`164/200` (25/30, +14 pts over `llama.cpp`)**, **`34.4 tok/s`** avg (peak **`51.3 tok/s`**), **`337.6 tok/s`** prefill (+33.2% over `llama.cpp`).
+- **`eval_v3_weakness_gauntlet.py` (180-pt)**: **`105/180`**, **`33.7 tok/s`** avg (peak **`42.8 tok/s`** on cached Turn-2 tool repair with `91.7%` lookup acceptance), **`359.5 tok/s`** prefill, **`255.9 s`** wall (-18.2% vs `llama.cpp`'s `312.8 s`).
+- **`qwen4_agentic_sweep.py` (6-tier up to 10.2K tok)**: **`6/6 PASS`**, **`45.1 tok/s`** Test 1, **`0.25 s` TTFT / `37.6 tok/s`** Test 5 cached.
+- **Realistic C# file refactoring (`384` gen tok)**: `31.4 tok/s` plain -> `35.3 tok/s` MTP-only -> **`48.5–60.6 tok/s`** Hybrid-6 (`78–91%` lookup accept rate, zero prose false positives).
 
 Profile details:
 - **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended)**: 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF).
@@ -108,10 +126,12 @@ Build outputs in `build/`:
   --port 8086 \
   --ctx 65536 \
   --mtp 1 \
-  --mtp-adaptive
+  --mtp-adaptive \
+  --prompt-lookup \
+  --lookup-max 6
 ```
 
-`strix-serve` reads `strix.hadamard_attn` and `strix.hadamard_moe_in` directly from GGUF metadata, enabling online FWHT automatically on Hadamard-rotated checkpoints while leaving standard `UD-Q4_K_XL` checkpoints unrotated.
+`strix-serve` reads `strix.hadamard_attn` and `strix.hadamard_moe_in` directly from GGUF metadata, enabling online FWHT automatically on Hadamard-rotated checkpoints while leaving standard `UD-Q4_K_XL` checkpoints unrotated. Prompt-Lookup is enabled by default alongside `--mtp 1` (pass `--no-prompt-lookup` to disable, or `--lookup-max <3..7>` to tune max verbatim draft length).
 
 ### 3. Benchmark & Golden Parity Check
 
@@ -123,9 +143,9 @@ Build outputs in `build/`:
   --ctx 8192 --mtp 1 --mtp-adaptive --bench
 ```
 
-## Pairing with OpenCode & `Glacier.MemEx.Gateway`
+## Pairing with OpenCode, `Glacier.MemEx.Gateway`, and Optional XDNA 2 NPU `small_model`
 
-For persistent cross-session episodic memory without breaking prefix caching, place [`Glacier.MemEx.Gateway`](https://github.com/ian-cowley/Glacier.MemEx) on port `8085` in front of `strix-serve` on `127.0.0.1:8086`, and point OpenCode at the gateway in `opencode.json`:
+For persistent cross-session episodic memory without breaking prefix caching, place [`Glacier.MemEx.Gateway`](https://github.com/ian-cowley/Glacier.MemEx) on port `8085` in front of `strix-serve` on `127.0.0.1:8086`. On AMD Strix Point APUs, you can also offload OpenCode's background title generation and 20K–32K conversation compaction side-requests to the XDNA 2 NPU via FastFlowLM (`flm serve qwen3.5:4b --port 8087 --ctx-len 32768 --cors 1 --pmode turbo` — `548 tok/s` prefill on a `26.6K`-token compaction with `0 bytes` of 890M GPU VRAM touched), keeping the 890M and `strix-serve`'s prefix slots dedicated to interactive coding:
 
 ```json
 {
@@ -147,9 +167,27 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
           }
         }
       }
+    },
+    "glacier-npu": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Glacier XDNA 2 NPU (FastFlowLM)",
+      "options": {
+        "baseURL": "http://<host>:8087/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen3.5:4b": {
+          "name": "Qwen3.5-4B (XDNA 2 NPU, 32K)",
+          "limit": {
+            "context": 32768,
+            "output": 4096
+          }
+        }
+      }
     }
   },
-  "model": "glacier-strix/qwen4-35b-a3b"
+  "model": "glacier-strix/qwen4-35b-a3b",
+  "small_model": "glacier-npu/qwen3.5:4b"
 }
 ```
 

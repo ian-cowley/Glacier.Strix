@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
@@ -31,13 +32,15 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2OutBuf { vec2 d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t wg_addr;
     uint64_t wu_addr;
     uint64_t x_addr;     // USE_DP4A==0: FP32 [B, K] | USE_DP4A==1: Q8_1 xq [B, K/4]
     uint64_t xds_addr;   // USE_DP4A==1: Q8_1 xds [B, K/32]
-    uint64_t out_addr;
+    uint64_t out_addr;   // MODE 0..4: F32 act | MODE 5..7: Q8_1 q [*, N/4]
     uint64_t idx_a_addr;
     uint64_t idx_b_addr;
     uint64_t idx_c_addr;
@@ -49,6 +52,8 @@ layout(push_constant) uniform PC {
     uint N;                  // 512
     uint B;
     uint pad;
+    uint64_t out_ds_addr;    // MODE 5..7: Q8_1 ds [*, N/32]
+    uint64_t pad2;
 } pc;
 
 #define W_HPITCH 40u
@@ -1057,12 +1062,221 @@ void main() {
 
     uint warp = gl_LocalInvocationID.x >> 5;
     uint lane = gl_LocalInvocationID.x & 31u;
-    uint row = gl_WorkGroupID.x * 4u + warp;
-    if (row >= pc.N) return;
 
     Vec4Buf X4  = Vec4Buf(pc.x_addr);
     U32Buf  XQ  = U32Buf(pc.x_addr);
     Vec2Buf XDS = Vec2Buf(pc.xds_addr);
+
+    // ========================================================================
+    // MODE 5/6/7: Fused In-Register Q8_1 Emission (32 rows/WG = 16 WGs/expert!)
+    //   Eliminates moe_act_f32 DRAM traffic, quantize_q8_1 dispatches, & 40 global barriers/step
+    //   while maintaining 100% CU saturation (144..320 WGs across 16 CUs, zero stragglers!).
+    // ========================================================================
+    if (MODE >= 5u) {
+        uint blk32 = gl_WorkGroupID.x;
+        uint nBlk32 = pc.N >> 5;
+        if (blk32 >= nBlk32) return;
+        uint rBase = blk32 * 32u;
+        uint n4 = pc.N >> 2;
+        U32OutBuf  OUT_Q  = U32OutBuf(pc.out_addr);
+        Vec2OutBuf OUT_DS = Vec2OutBuf(pc.out_ds_addr);
+
+        if (MODE == 5u) {
+            uint slot = gl_WorkGroupID.y;
+            uint actK = U32Buf(pc.idx_b_addr).d[0];
+            if (slot >= actK) return;
+            uint expId = U32Buf(pc.idx_a_addr).d[slot];
+            uint64_t wgBase = pc.wg_addr + uint64_t(expId) * pc.g_exp_stride;
+            uint64_t wuBase = pc.wu_addr + uint64_t(expId) * pc.u_exp_stride;
+            for (uint r = warp; r < 32u; r += 4u) {
+                uint row = rBase + r;
+                float gv = subgroupAdd(dotRow1Dp4a(QTYPE_G, wgBase, row, pc.K, lane, 0u, XQ, XDS));
+                float uv = subgroupAdd(dotRow1Dp4a(QTYPE_U, wuBase, row, pc.K, lane, 0u, XQ, XDS));
+                if (lane == 0u) sOut[0][r] = (gv / (1.0 + exp(-gv))) * uv;
+            }
+            barrier();
+            if (warp == 0u) {
+                float v = sOut[0][lane];
+                float m = subgroupMax(abs(v));
+                float s = subgroupAdd(v);
+                float d = m * (1.0 / 127.0);
+                float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                int q = clamp(int(roundEven(v * invD)), -127, 127);
+                uint bL = lane & ~3u;
+                int q1 = subgroupShuffle(q, bL + 1u);
+                int q2 = subgroupShuffle(q, bL + 2u);
+                int q3 = subgroupShuffle(q, bL + 3u);
+                if ((lane & 3u) == 0u) {
+                    OUT_Q.d[slot * n4 + blk32 * 8u + (lane >> 2)] =
+                        (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                }
+                if (lane == 0u) OUT_DS.d[slot * nBlk32 + blk32] = vec2(d, s);
+            }
+            return;
+        }
+
+        if (MODE == 6u) {
+            uint gIdx = gl_WorkGroupID.y;
+            uint cnt = U32Buf(pc.idx_c_addr).d[gIdx];
+            if (cnt == 0u) return;
+            uint expId = U32Buf(pc.idx_a_addr).d[gIdx];
+            uint start = U32Buf(pc.idx_b_addr).d[gIdx];
+            U32Buf SPAIR = U32Buf(pc.idx_d_addr);
+            U32Buf STOK  = U32Buf(pc.idx_e_addr);
+            uint64_t wgBase = pc.wg_addr + uint64_t(expId) * pc.g_exp_stride;
+            uint64_t wuBase = pc.wu_addr + uint64_t(expId) * pc.u_exp_stride;
+
+            if (cnt == 1u) {
+                uint tok0 = STOK.d[start];
+                uint pair0 = SPAIR.d[start];
+                for (uint r = warp; r < 32u; r += 4u) {
+                    uint row = rBase + r;
+                    float gv = subgroupAdd(dotRow1Dp4a(QTYPE_G, wgBase, row, pc.K, lane, tok0, XQ, XDS));
+                    float uv = subgroupAdd(dotRow1Dp4a(QTYPE_U, wuBase, row, pc.K, lane, tok0, XQ, XDS));
+                    if (lane == 0u) sOut[0][r] = (gv / (1.0 + exp(-gv))) * uv;
+                }
+                barrier();
+                if (warp == 0u) {
+                    float v = sOut[0][lane];
+                    float m = subgroupMax(abs(v));
+                    float s = subgroupAdd(v);
+                    float d = m * (1.0 / 127.0);
+                    float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                    int q = clamp(int(roundEven(v * invD)), -127, 127);
+                    uint bL = lane & ~3u;
+                    int q1 = subgroupShuffle(q, bL + 1u);
+                    int q2 = subgroupShuffle(q, bL + 2u);
+                    int q3 = subgroupShuffle(q, bL + 3u);
+                    if ((lane & 3u) == 0u) {
+                        OUT_Q.d[pair0 * n4 + blk32 * 8u + (lane >> 2)] =
+                            (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                    }
+                    if (lane == 0u) OUT_DS.d[pair0 * nBlk32 + blk32] = vec2(d, s);
+                }
+                return;
+            }
+
+            for (uint c0 = 0u; c0 < cnt; c0 += MAX_CHUNK) {
+                uint nChunk = min(MAX_CHUNK, cnt - c0);
+                uint toks[MAX_CHUNK];
+                uint pairs[MAX_CHUNK];
+                [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
+                    if (ti < nChunk) {
+                        toks[ti]  = STOK.d[start + c0 + ti];
+                        pairs[ti] = SPAIR.d[start + c0 + ti];
+                    } else {
+                        toks[ti]  = 0u;
+                        pairs[ti] = 0u;
+                    }
+                }
+                for (uint r = warp; r < 32u; r += 4u) {
+                    uint row = rBase + r;
+                    float gAcc[MAX_CHUNK], uAcc[MAX_CHUNK];
+                    dotRowMultiDp4a(QTYPE_G, wgBase, row, pc.K, lane, nChunk, toks, XQ, XDS, gAcc);
+                    dotRowMultiDp4a(QTYPE_U, wuBase, row, pc.K, lane, nChunk, toks, XQ, XDS, uAcc);
+                    [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
+                        if (ti < nChunk) {
+                            float gv = subgroupAdd(gAcc[ti]);
+                            float uv = subgroupAdd(uAcc[ti]);
+                            if (lane == 0u) sOut[0][ti * 32u + r] = (gv / (1.0 + exp(-gv))) * uv;
+                        }
+                    }
+                }
+                barrier();
+                // All 4 waves quantize up to 8 tokens in parallel (1 wave per token!)
+                for (uint ti = warp; ti < nChunk; ti += 4u) {
+                    float v = sOut[0][ti * 32u + lane];
+                    float m = subgroupMax(abs(v));
+                    float s = subgroupAdd(v);
+                    float d = m * (1.0 / 127.0);
+                    float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                    int q = clamp(int(roundEven(v * invD)), -127, 127);
+                    uint bL = lane & ~3u;
+                    int q1 = subgroupShuffle(q, bL + 1u);
+                    int q2 = subgroupShuffle(q, bL + 2u);
+                    int q3 = subgroupShuffle(q, bL + 3u);
+                    uint p = pairs[ti];
+                    if ((lane & 3u) == 0u) {
+                        OUT_Q.d[p * n4 + blk32 * 8u + (lane >> 2)] =
+                            (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                    }
+                    if (lane == 0u) OUT_DS.d[p * nBlk32 + blk32] = vec2(d, s);
+                }
+                if (c0 + MAX_CHUNK < cnt) barrier();
+            }
+            return;
+        }
+
+        // MODE == 7u: Shared expert Fused-Q8
+        uint b0 = gl_WorkGroupID.y * MAX_CHUNK;
+        if (b0 >= pc.B) return;
+        uint nChunk = min(MAX_CHUNK, pc.B - b0);
+        if (MAX_CHUNK == 1u) {
+            for (uint r = warp; r < 32u; r += 4u) {
+                uint row = rBase + r;
+                float gv = subgroupAdd(dotRow1Dp4a(QTYPE_G, pc.wg_addr, row, pc.K, lane, b0, XQ, XDS));
+                float uv = subgroupAdd(dotRow1Dp4a(QTYPE_U, pc.wu_addr, row, pc.K, lane, b0, XQ, XDS));
+                if (lane == 0u) sOut[0][r] = (gv / (1.0 + exp(-gv))) * uv;
+            }
+            barrier();
+            if (warp == 0u) {
+                float v = sOut[0][lane];
+                float m = subgroupMax(abs(v));
+                float s = subgroupAdd(v);
+                float d = m * (1.0 / 127.0);
+                float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+                int q = clamp(int(roundEven(v * invD)), -127, 127);
+                uint bL = lane & ~3u;
+                int q1 = subgroupShuffle(q, bL + 1u);
+                int q2 = subgroupShuffle(q, bL + 2u);
+                int q3 = subgroupShuffle(q, bL + 3u);
+                if ((lane & 3u) == 0u) {
+                    OUT_Q.d[b0 * n4 + blk32 * 8u + (lane >> 2)] =
+                        (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+                }
+                if (lane == 0u) OUT_DS.d[b0 * nBlk32 + blk32] = vec2(d, s);
+            }
+            return;
+        }
+        uint toks[MAX_CHUNK];
+        [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) toks[ti] = b0 + ti;
+        for (uint r = warp; r < 32u; r += 4u) {
+            uint row = rBase + r;
+            float gAcc[MAX_CHUNK], uAcc[MAX_CHUNK];
+            dotRowMultiDp4a(QTYPE_G, pc.wg_addr, row, pc.K, lane, nChunk, toks, XQ, XDS, gAcc);
+            dotRowMultiDp4a(QTYPE_U, pc.wu_addr, row, pc.K, lane, nChunk, toks, XQ, XDS, uAcc);
+            [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
+                if (ti < nChunk) {
+                    float gv = subgroupAdd(gAcc[ti]);
+                    float uv = subgroupAdd(uAcc[ti]);
+                    if (lane == 0u) sOut[0][ti * 32u + r] = (gv / (1.0 + exp(-gv))) * uv;
+                }
+            }
+        }
+        barrier();
+        for (uint ti = warp; ti < nChunk; ti += 4u) {
+            float v = sOut[0][ti * 32u + lane];
+            float m = subgroupMax(abs(v));
+            float s = subgroupAdd(v);
+            float d = m * (1.0 / 127.0);
+            float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+            int q = clamp(int(roundEven(v * invD)), -127, 127);
+            uint bL = lane & ~3u;
+            int q1 = subgroupShuffle(q, bL + 1u);
+            int q2 = subgroupShuffle(q, bL + 2u);
+            int q3 = subgroupShuffle(q, bL + 3u);
+            uint p = b0 + ti;
+            if ((lane & 3u) == 0u) {
+                OUT_Q.d[p * n4 + blk32 * 8u + (lane >> 2)] =
+                    (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+            }
+            if (lane == 0u) OUT_DS.d[p * nBlk32 + blk32] = vec2(d, s);
+        }
+        return;
+    }
+
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.N) return;
 
     if (MODE == 0u) {
         uint slot = gl_WorkGroupID.y;

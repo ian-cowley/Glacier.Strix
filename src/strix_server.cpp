@@ -878,6 +878,8 @@ int main(int argc, char** argv) {
     int port = 8080;
     bool prefix_cache = true;
     bool mtp_adaptive = false;
+    int  prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
+    int32_t lookup_max = 6;
 
     strix::RuntimeOptions opts{};
     opts.max_seq_len = 16384;
@@ -905,6 +907,9 @@ int main(int argc, char** argv) {
         else if (a == "--mtp")                    opts.use_mtp = (std::atoi(next_val().c_str()) != 0);
         else if (a == "--mtp-depth")              opts.mtp_depth = std::atoi(next_val().c_str());
         else if (a == "--mtp-adaptive")           { opts.use_mtp = true; mtp_adaptive = true; }
+        else if (a == "--prompt-lookup")          prompt_lookup_flag = 1;
+        else if (a == "--no-prompt-lookup")       prompt_lookup_flag = 0;
+        else if (a == "--lookup-max")             lookup_max = std::atoi(next_val().c_str());
         else if (a == "--tree")                   { opts.use_mtp = true; opts.use_tree_mtp = true; }
         else if (a == "--cpu-shortlist")          opts.use_cpu_shortlist = true;
         else if (a == "--use-csv-svd")            opts.use_csv_svd = true;
@@ -922,8 +927,10 @@ int main(int argc, char** argv) {
     }
 
     strix::StrixEngineImpl engine;
+    const bool enable_prompt_lookup = (prompt_lookup_flag >= 0) ? (prompt_lookup_flag != 0) : opts.use_mtp;
     engine.enable_prefix_cache = prefix_cache;
     engine.speculator.set_adaptive_depth(mtp_adaptive, 4);
+    engine.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
     if (!mtp_override_path.empty()) {
         engine.runner.set_mtp_override_path(mtp_override_path);
     }
@@ -946,10 +953,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, MTP=%s%s, PrefixCache=%s, Hadamard=%s)\n",
+    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, MTP=%s%s, Lookup=%s(max=%d), PrefixCache=%s, Hadamard=%s)\n",
                 host.c_str(), port,
                 opts.use_mtp ? "ON" : "OFF",
                 mtp_adaptive ? "(adaptive)" : "",
+                engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
+                engine.speculator.lookup_max(),
                 prefix_cache ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF");
     std::fflush(stdout);
@@ -1221,15 +1230,19 @@ int main(int argc, char** argv) {
                      << "data: [DONE]\n\n";
                 send_all(cfd, tail.str());
 
+                const auto& st = engine.speculator.stats();
                 const double cache_pct = (metrics.prompt_tokens > 0)
                     ? (100.0 * static_cast<double>(cache_n) / static_cast<double>(metrics.prompt_tokens))
                     : 0.0;
-                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) finish=%s\n",
                             static_cast<unsigned long long>(req_seq),
                             metrics.prompt_tokens, cache_n, cache_pct,
                             metrics.prefill_tok_per_sec,
                             metrics.generated_tokens, metrics.decode_tok_per_sec,
-                            metrics.prefill_ms, finish_reason.c_str());
+                            metrics.prefill_ms,
+                            static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
+                            static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                            finish_reason.c_str());
                 std::fflush(stdout);
             } else {
                 std::string full_text;
@@ -1282,15 +1295,19 @@ int main(int argc, char** argv) {
                                  + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
                 send_all(cfd, resp);
 
+                const auto& st = engine.speculator.stats();
                 const double cache_pct = (metrics.prompt_tokens > 0)
                     ? (100.0 * static_cast<double>(cache_n) / static_cast<double>(metrics.prompt_tokens))
                     : 0.0;
-                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms finish=%s\n",
+                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) finish=%s\n",
                             static_cast<unsigned long long>(req_seq),
                             metrics.prompt_tokens, cache_n, cache_pct,
                             metrics.prefill_tok_per_sec,
                             metrics.generated_tokens, metrics.decode_tok_per_sec,
-                            metrics.prefill_ms, finish_reason.c_str());
+                            metrics.prefill_ms,
+                            static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
+                            static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                            finish_reason.c_str());
                 std::fflush(stdout);
             }
             ::close(cfd);

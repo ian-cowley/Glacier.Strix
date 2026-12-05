@@ -122,6 +122,9 @@ void print_usage(const char* prog) {
         "  --mtp <0|1>            Enable native MTP drafting (default: 1)\n"
         "  --mtp-depth <1..4>     MTP chain draft depth (default: 2)\n"
         "  --mtp-adaptive         Dynamically adapt MTP depth (1..4) from rolling acceptance rate\n"
+        "  --prompt-lookup        Enable O(1) Prompt-Lookup suffix matcher (0 ms draft, K=4..8 verify; ON w/ MTP)\n"
+        "  --no-prompt-lookup     Disable Prompt-Lookup suffix matcher\n"
+        "  --lookup-max <3..7>    Max verbatim draft tokens per Prompt-Lookup round (default: 6)\n"
         "  --tree                 Enable 5-node Width-2 Depth-3 branching tree + TreeWY\n"
         "  --cpu-shortlist        Run 16K Q4_K shortlist on Zen 5 L3 AVX-512 instead of GPU\n"
         "  --use-csv-svd          Enable CSV-SVD branch-and-bound verify lm_head\n"
@@ -134,6 +137,7 @@ void print_usage(const char* prog) {
         "  --verify-golden <dir>  Verify Stage 0 parity against golden JSON dir (e.g. /tmp/strix_golden)\n"
         "  --bench                Run controlled pp715/pp2608 + tg128 benchmark\n"
         "  --prompt <text>        Run interactive generation on prompt\n"
+        "  --prompt-file <path>   Read interactive prompt text from file\n"
         "  --max-tokens <N>       Max tokens to generate (default: 128)\n",
         prog);
 }
@@ -145,8 +149,11 @@ int main(int argc, char** argv) {
     std::string mtp_override_path;
     std::string golden_dir;
     std::string prompt_text;
+    std::string prompt_file;
     bool run_bench = false;
     bool mtp_adaptive = false;
+    int  prompt_lookup_flag = -1; // -1 = auto (ON when use_mtp=true), 0 = force OFF, 1 = force ON
+    int32_t lookup_max = 6;
     int32_t max_tokens = 128;
 
     strix::RuntimeOptions opts{};
@@ -173,6 +180,9 @@ int main(int argc, char** argv) {
         else if (a == "--mtp")                     opts.use_mtp = (std::atoi(next_val().c_str()) != 0);
         else if (a == "--mtp-depth")               opts.mtp_depth = std::atoi(next_val().c_str());
         else if (a == "--mtp-adaptive")            { opts.use_mtp = true; mtp_adaptive = true; }
+        else if (a == "--prompt-lookup")           prompt_lookup_flag = 1;
+        else if (a == "--no-prompt-lookup")        prompt_lookup_flag = 0;
+        else if (a == "--lookup-max")              lookup_max = std::atoi(next_val().c_str());
         else if (a == "--tree")                    { opts.use_mtp = true; opts.use_tree_mtp = true; }
         else if (a == "--cpu-shortlist")           opts.use_cpu_shortlist = true;
         else if (a == "--no-shortlist")            opts.use_shortlist_lmhead = false;
@@ -186,6 +196,7 @@ int main(int argc, char** argv) {
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--bench")                   run_bench = true;
         else if (a == "--prompt" || a == "-p")     prompt_text = next_val();
+        else if (a == "--prompt-file")             prompt_file = next_val();
         else if (a == "--max-tokens" || a == "-n") max_tokens = std::atoi(next_val().c_str());
         else if (a == "-h" || a == "--help")       { print_usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "Unknown arg: %s\n", a.c_str()); print_usage(argv[0]); return 2; }
@@ -200,7 +211,9 @@ int main(int argc, char** argv) {
     if (!mtp_override_path.empty()) {
         engine.runner.set_mtp_override_path(mtp_override_path);
     }
+    const bool enable_prompt_lookup = (prompt_lookup_flag >= 0) ? (prompt_lookup_flag != 0) : opts.use_mtp;
     engine.speculator.set_adaptive_depth(mtp_adaptive, 4);
+    engine.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();
     if (!engine.runner.init(opts, model_path, &err)) {
@@ -208,14 +221,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | PLE=%s | Shortlist=%s | CSV-SVD=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d)\n",
+    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | PLE=%s | Shortlist=%s | CSV-SVD=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d)\n",
                 model_path.c_str(), load_s,
                 engine.runner.vk_rt().caps().device_name.c_str(),
                 engine.runner.ple().is_enabled() ? "ON" : "OFF",
                 engine.runner.shortlist().valid() ? "ON" : "OFF",
                 engine.runner.csv_svd().valid() ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
-                opts.use_mtp ? "ON" : "OFF", opts.mtp_depth, opts.use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0);
+                opts.use_mtp ? "ON" : "OFF", opts.mtp_depth, opts.use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0,
+                engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF", engine.speculator.lookup_max());
 
     // ── Mode 1: Stage 0 Golden Parity Verification ──────────────────────────
     if (!golden_dir.empty()) {
@@ -241,10 +255,12 @@ int main(int argc, char** argv) {
             const auto tp0 = std::chrono::steady_clock::now();
             engine.runner.prefill(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), 0, first_logits.data());
             const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            engine.speculator.reset_context(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()));
 
             float max_rel_err = 0.0f;
             const double cos_sim = compute_logsoftmax_cosine(first_logits.data(), engine.runner.config().vocab_size, top64, &max_rel_err);
             int32_t cur_tok = strix::avx512::sample_greedy(first_logits.data(), engine.runner.config().vocab_size);
+            engine.speculator.push_context_token(cur_tok);
 
             std::vector<int32_t> our_gen;
             our_gen.reserve(ref_gen.size());
@@ -265,6 +281,7 @@ int main(int argc, char** argv) {
                 for (int32_t k = 0; k < n && our_gen.size() < ref_gen.size(); ++k) {
                     cur_tok = buf[k];
                     our_gen.push_back(cur_tok);
+                    engine.speculator.push_context_token(cur_tok);
                 }
                 pos = engine.runner.current_pos();
             }
@@ -288,14 +305,17 @@ int main(int argc, char** argv) {
             const bool pass = (cos_sim >= 0.99995 && exact_prefix == static_cast<int32_t>(cmp_n));
             if (!pass) all_pass = false;
 
-            std::printf("[golden] %-16s | %s | n_prompt=%4zu | cos=%.6f max_rel_err=%.4f | exact=%d/%zu (prefix=%d) | pp=%6.1f t/s | tg=%5.2f t/s | mtp_acc=%.1f%% len=%.2f (d=%.1f v=%.1f c=%.1f ms/r)\n",
+            const auto& st = engine.speculator.stats();
+            std::printf("[golden] %-16s | %s | n_prompt=%4zu | cos=%.6f max_rel_err=%.4f | exact=%d/%zu (prefix=%d) | pp=%6.1f t/s | tg=%5.2f t/s | acc=%.1f%% len=%.2f (d=%.1f v=%.1f c=%.1f ms/r) | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld)\n",
                         fname, pass ? "PASS" : "FAIL", prompt_ids.size(), cos_sim, max_rel_err,
                         exact_total, cmp_n, exact_prefix, pp_tps, tg_tps,
-                        100.0 * engine.speculator.stats().accept_rate(),
-                        engine.speculator.stats().mean_accept_len(),
-                        engine.speculator.stats().rounds > 0 ? engine.speculator.stats().draft_ms / engine.speculator.stats().rounds : 0.0,
-                        engine.speculator.stats().rounds > 0 ? engine.speculator.stats().verify_ms / engine.speculator.stats().rounds : 0.0,
-                        engine.speculator.stats().rounds > 0 ? engine.speculator.stats().commit_ms / engine.speculator.stats().rounds : 0.0);
+                        100.0 * st.accept_rate(),
+                        st.mean_accept_len(),
+                        st.rounds > 0 ? st.draft_ms / st.rounds : 0.0,
+                        st.rounds > 0 ? st.verify_ms / st.rounds : 0.0,
+                        st.rounds > 0 ? st.commit_ms / st.rounds : 0.0,
+                        static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
+                        static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted));
             if (!pass) {
                 // Print top-5 logprob comparison for fast parity debugging
                 float mx = first_logits[0];
@@ -341,10 +361,13 @@ int main(int argc, char** argv) {
             gp.temperature = 0.0f;
             strix_metrics_t m{};
             engine.generate(toks.data(), n_prompt, gp, nullptr, nullptr, &m);
-            std::printf("[bench] pp%d = %6.1f tok/s (%.1f ms) | tg%d = %6.2f tok/s (%.1f ms) | mtp_acc=%.1f%% mean_len=%.2f\n",
+            const auto& st = engine.speculator.stats();
+            std::printf("[bench] pp%d = %6.1f tok/s (%.1f ms) | tg%d = %6.2f tok/s (%.1f ms) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld)\n",
                         n_prompt, m.prefill_tok_per_sec, m.prefill_ms,
                         m.generated_tokens, m.decode_tok_per_sec, m.decode_ms,
-                        100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len);
+                        100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len,
+                        static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
+                        static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted));
         };
         run_case(715, max_tokens);
         run_case(2608, max_tokens);
@@ -352,6 +375,13 @@ int main(int argc, char** argv) {
     }
 
     // ── Mode 3: Interactive single prompt ───────────────────────────────────
+    if (!prompt_file.empty()) {
+        prompt_text = read_file_str(prompt_file);
+        if (prompt_text.empty()) {
+            std::fprintf(stderr, "[strix-bench] Failed to read --prompt-file: %s\n", prompt_file.c_str());
+            return 2;
+        }
+    }
     if (prompt_text.empty()) {
         prompt_text = "Write a concise Python function to check if a number is prime.";
     }
@@ -370,9 +400,12 @@ int main(int argc, char** argv) {
         return 0;
     };
     engine.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, nullptr, &m);
-    std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | mtp_acc=%.1f%% mean_len=%.2f\n",
+    const auto& st = engine.speculator.stats();
+    std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld)\n",
                 m.prompt_tokens, m.prefill_tok_per_sec,
                 m.generated_tokens, m.decode_tok_per_sec,
-                100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len);
+                100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len,
+                static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
+                static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted));
     return 0;
 }

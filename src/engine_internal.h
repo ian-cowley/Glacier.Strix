@@ -219,10 +219,12 @@ private:
     ShortlistLmHead  shortlist_{};
     CsvSvdLmHead     csv_svd_{};
 
+    static constexpr int32_t kMaxPreRecVerifyK = 8; // K=2..8 (7 pre-recorded verify CBs)
     VkCommandBuffer  work_cb_         = VK_NULL_HANDLE;
     VkCommandBuffer  single_cb_       = VK_NULL_HANDLE;
     VkCommandBuffer  single_nolm_cb_  = VK_NULL_HANDLE;
-    VkCommandBuffer  verify_cb_[4]    = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}; // K=2,3,4,5
+    VkCommandBuffer  verify_cb_[7]    = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                         VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}; // K=2..8
     bool             single_cb_valid_ = false;
     bool             initialized_     = false;
 
@@ -272,7 +274,60 @@ private:
 };
 
 // ============================================================================
-// Native Embedded MTP Speculator (Chain D=2..4 & 5-Node Width-2 Depth-3 Tree)
+// O(1) Prompt-Lookup N-Gram Suffix Matcher (< 10 us on Zen 5 CPU, 0 GPU cost!)
+// Maintains a flat LZ77-style hash-chain index over the full context + generated
+// token stream (4-gram primary + 3-gram fallback, extended suffix tie-breaking).
+// Implemented in src/mtp_speculator.cpp
+// ============================================================================
+class PromptLookupIndex {
+public:
+    static constexpr uint32_t kHashBits = 16;
+    static constexpr uint32_t kHashSize = 1u << kHashBits; // 65536 slots (256 KiB per table -> L2-resident!)
+    static constexpr uint32_t kHashMask = kHashSize - 1u;
+    static constexpr int32_t  kMaxChain = 24;
+
+    PromptLookupIndex();
+
+    void reset(const int32_t* tokens, int32_t count);
+    void push_token(int32_t tok);
+
+    // Query the tail of `tokens_` for an exact 4-gram (or optional 3-gram fallback) match.
+    // Writes up to `max_draft` following tokens into `out_draft` (stopping before stop/chat boundary tokens).
+    // Returns number of proposed draft tokens (>= min_draft on hit, 0 on miss).
+    int32_t lookup(const Qwen4Tokenizer& tok,
+                   int32_t min_draft,
+                   int32_t max_draft,
+                   bool allow_3gram,
+                   int32_t* out_draft,
+                   int32_t* out_match_ngram = nullptr) const;
+
+    size_t size() const { return tokens_.size(); }
+
+private:
+    static inline uint32_t hash3(int32_t a, int32_t b, int32_t c) {
+        uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xBF58476D1CE4E5B9ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x94D049BB133111EBULL;
+        h ^= h >> 30;
+        return static_cast<uint32_t>(h ^ (h >> 16));
+    }
+    static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = hash3(a, b, c);
+        h = (h * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0xD6E8FEB86659FD93ULL);
+        h ^= h >> 27;
+        return static_cast<uint32_t>(h ^ (h >> 16));
+    }
+
+    std::vector<int32_t> tokens_;
+    std::vector<int32_t> head4_;
+    std::vector<int32_t> prev4_;
+    std::vector<int32_t> head3_;
+    std::vector<int32_t> prev3_;
+};
+
+// ============================================================================
+// Hybrid Speculator: Prompt-Lookup Suffix Matcher + Native Embedded MTP (blk.40)
+// Supports K=2..8 pre-recorded chain verify & 5-Node Width-2 Depth-3 Tree.
 // Implemented in src/mtp_speculator.cpp
 // ============================================================================
 struct MtpStats {
@@ -284,8 +339,22 @@ struct MtpStats {
     double  verify_ms       = 0.0;
     double  commit_ms       = 0.0;
 
+    // Breakdown between O(1) Prompt-Lookup rounds and Embedded blk.40 MTP rounds
+    int64_t lookup_rounds   = 0;
+    int64_t lookup_drafted  = 0;
+    int64_t lookup_accepted = 0;
+    int64_t mtp_rounds      = 0;
+    int64_t mtp_drafted     = 0;
+    int64_t mtp_accepted    = 0;
+
     double accept_rate() const {
         return drafted_tokens > 0 ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens) : 0.0;
+    }
+    double lookup_accept_rate() const {
+        return lookup_drafted > 0 ? static_cast<double>(lookup_accepted) / static_cast<double>(lookup_drafted) : 0.0;
+    }
+    double mtp_accept_rate() const {
+        return mtp_drafted > 0 ? static_cast<double>(mtp_accepted) / static_cast<double>(mtp_drafted) : 0.0;
     }
     double mean_accept_len() const {
         return rounds > 0 ? static_cast<double>(emitted_tokens) / static_cast<double>(rounds) : 0.0;
@@ -297,9 +366,11 @@ public:
     explicit MtpSpeculator(Qwen4Runner* runner) : runner_(runner) {}
 
     void reset_stats() {
-        stats_      = {};
-        ema_accept_ = 0.55f;
-        cur_depth_  = 0;
+        stats_              = {};
+        ema_accept_         = 0.55f;
+        cur_depth_          = 0;
+        lookup_miss_streak_ = 0;
+        lookup_hit_streak_  = 0;
     }
     const MtpStats& stats() const { return stats_; }
 
@@ -309,6 +380,26 @@ public:
     }
     bool    adaptive_depth() const { return adaptive_depth_; }
     int32_t current_depth() const { return cur_depth_; }
+
+    // Hybrid Prompt-Lookup controls (100% strictly lossless; verified through full trunk K=4..8 CB!)
+    void set_prompt_lookup(bool enabled, int32_t max_draft = 6, int32_t min_draft = 3) {
+        prompt_lookup_enabled_ = enabled;
+        lookup_max_            = std::max<int32_t>(3, std::min<int32_t>(7, max_draft));
+        lookup_min_            = std::max<int32_t>(2, std::min<int32_t>(lookup_max_, min_draft));
+    }
+    bool    prompt_lookup_enabled() const { return prompt_lookup_enabled_; }
+    int32_t lookup_max() const { return lookup_max_; }
+
+    void reset_context(const int32_t* prompt_tokens, int32_t n_prompt) {
+        if (prompt_lookup_enabled_) {
+            lookup_idx_.reset(prompt_tokens, n_prompt);
+        }
+    }
+    void push_context_token(int32_t tok) {
+        if (prompt_lookup_enabled_) {
+            lookup_idx_.push_token(tok);
+        }
+    }
 
     // Execute one speculative round starting from `cur_token` at sequence position `pos`.
     // Emits 1..(depth+1) verified tokens into `out_tokens[0..max_out-1]` (strictly lossless under greedy or stochastic).
@@ -322,6 +413,18 @@ public:
                  float* out_first_logits = nullptr);
 
 private:
+    int32_t verify_chain(int32_t cur_token,
+                         int32_t pos,
+                         const int32_t* draft_tokens,
+                         const float* draft_probs,
+                         int32_t depth,
+                         bool is_lookup,
+                         double draft_ms,
+                         const strix_gen_params_t& gen,
+                         uint64_t* rng_state,
+                         int32_t* out_tokens,
+                         float* out_first_logits);
+
     int32_t step_chain(int32_t cur_token,
                        int32_t pos,
                        const strix_gen_params_t& gen,
@@ -338,12 +441,18 @@ private:
                        int32_t max_out,
                        float* out_first_logits);
 
-    Qwen4Runner* runner_         = nullptr;
-    MtpStats     stats_{};
-    bool         adaptive_depth_ = false;
-    int32_t      max_depth_      = 4;
-    int32_t      cur_depth_      = 0;
-    float        ema_accept_     = 0.55f;
+    Qwen4Runner*      runner_                = nullptr;
+    MtpStats          stats_{};
+    bool              adaptive_depth_        = false;
+    int32_t           max_depth_             = 4;
+    int32_t           cur_depth_             = 0;
+    float             ema_accept_            = 0.55f;
+    bool              prompt_lookup_enabled_ = false;
+    int32_t           lookup_max_            = 6;
+    int32_t           lookup_min_            = 3;
+    int32_t           lookup_miss_streak_    = 0;
+    int32_t           lookup_hit_streak_     = 0;
+    PromptLookupIndex lookup_idx_{};
 };
 
 // High-level facade wrapping Qwen4Runner + MtpSpeculator (backing strix_engine_t in strix_c_api.cpp)

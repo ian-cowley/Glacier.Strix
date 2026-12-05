@@ -107,6 +107,9 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint sgB = sg & 1u;
     uint sgN = sg >> 1;
+    bool hasLo = (bBase + sgB * 32u < pc.B);
+    bool hasHi = (bBase + sgB * 32u + 16u < pc.B);
+    bool hasTopHalf = (bBase + 32u < pc.B);
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -171,13 +174,15 @@ void main() {
                 sX[xDst0 + 0u] = float16_t(0.0); sX[xDst0 + 1u] = float16_t(0.0);
                 sX[xDst0 + 2u] = float16_t(0.0); sX[xDst0 + 3u] = float16_t(0.0);
             }
-            if (bBase + xRow0 + 32u < pc.B) {
-                vec4 v = X4.d[(bBase + xRow0 + 32u) * k4 + k4Off];
-                sX[xDst1 + 0u] = float16_t(v.x); sX[xDst1 + 1u] = float16_t(v.y);
-                sX[xDst1 + 2u] = float16_t(v.z); sX[xDst1 + 3u] = float16_t(v.w);
-            } else {
-                sX[xDst1 + 0u] = float16_t(0.0); sX[xDst1 + 1u] = float16_t(0.0);
-                sX[xDst1 + 2u] = float16_t(0.0); sX[xDst1 + 3u] = float16_t(0.0);
+            if (hasTopHalf) {
+                if (bBase + xRow0 + 32u < pc.B) {
+                    vec4 v = X4.d[(bBase + xRow0 + 32u) * k4 + k4Off];
+                    sX[xDst1 + 0u] = float16_t(v.x); sX[xDst1 + 1u] = float16_t(v.y);
+                    sX[xDst1 + 2u] = float16_t(v.z); sX[xDst1 + 3u] = float16_t(v.w);
+                } else {
+                    sX[xDst1 + 0u] = float16_t(0.0); sX[xDst1 + 1u] = float16_t(0.0);
+                    sX[xDst1 + 2u] = float16_t(0.0); sX[xDst1 + 3u] = float16_t(0.0);
+                }
             }
 
             if (row < pc.N) {
@@ -219,17 +224,22 @@ void main() {
             }
             barrier();
 
-            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 16u) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-                coopMatLoad(a0, sX, (sgB * 32u + 0u)  * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(a1, sX, (sgB * 32u + 16u) * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b0, sW, (sgN * 32u + 0u)  * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
-                coopMatLoad(b1, sW, (sgN * 32u + 16u) * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
-                c00 = coopMatMulAdd(a0, b0, c00);
-                c01 = coopMatMulAdd(a0, b1, c01);
-                c10 = coopMatMulAdd(a1, b0, c10);
-                c11 = coopMatMulAdd(a1, b1, c11);
+            if (hasLo) {
+                [[unroll]] for (uint ks = 0u; ks < 32u; ks += 16u) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+                    coopMatLoad(a0, sX, (sgB * 32u + 0u)  * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b0, sW, (sgN * 32u + 0u)  * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(b1, sW, (sgN * 32u + 16u) * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    c00 = coopMatMulAdd(a0, b0, c00);
+                    c01 = coopMatMulAdd(a0, b1, c01);
+                    if (hasHi) {
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+                        coopMatLoad(a1, sX, (sgB * 32u + 16u) * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                        c10 = coopMatMulAdd(a1, b0, c10);
+                        c11 = coopMatMulAdd(a1, b1, c11);
+                    }
+                }
             }
             barrier();
         }
@@ -239,8 +249,12 @@ void main() {
     bool addOut = (pc.flags & 1u) != 0u;
     uint b0 = bBase + sgB * 32u;
     uint r0 = rowBase + sgN * 32u;
-    storeTile16x16(c00, sg, lane, b0 + 0u,  r0 + 0u,  Y, addOut);
-    storeTile16x16(c01, sg, lane, b0 + 0u,  r0 + 16u, Y, addOut);
-    storeTile16x16(c10, sg, lane, b0 + 16u, r0 + 0u,  Y, addOut);
-    storeTile16x16(c11, sg, lane, b0 + 16u, r0 + 16u, Y, addOut);
+    if (hasLo) {
+        storeTile16x16(c00, sg, lane, b0 + 0u,  r0 + 0u,  Y, addOut);
+        storeTile16x16(c01, sg, lane, b0 + 0u,  r0 + 16u, Y, addOut);
+        if (hasHi) {
+            storeTile16x16(c10, sg, lane, b0 + 16u, r0 + 0u,  Y, addOut);
+            storeTile16x16(c11, sg, lane, b0 + 16u, r0 + 16u, Y, addOut);
+        }
+    }
 }
