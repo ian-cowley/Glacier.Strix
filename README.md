@@ -62,9 +62,16 @@ Profile details:
 - **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended)**: 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF).
 - **`Strix-Q3K-Hadamard` (`15.29 GiB`, max speed)**: 256-slice `imatrix` `Q3_K` routed MoE experts + `H_2048` Attn/GDN inputs. Fastest raw token rate (`33.1` plain / `43.8` peak MTP) with modest coding-accuracy trade-off relative to `Strix-Q4K-Hadamard` and `UD-Q4_K_XL`.
 
-### Multi-Slot Cross-Session GPU Prefix Cache Proof (`--ctx 65536`)
+### `128K` Long-Context Scaling & Multi-Slot GPU Prefix Cache (`--ctx 131072`)
 
-Tested on `Strix-Q4K-Hadamard` with `qsa_active=1` (`> 2051` tokens, activating full QSA KV + Lightning Indexer raw/pooled caches + 30x Gated DeltaNet + PLE + `blk.40` MTP), comparing a 5-request interleaved workload against a clean no-side-request baseline (`temperature=0.0`):
+Because 30 of Qwen4's 40 layers are fixed-state Gated DeltaNet recurrences and the remaining 10 QSA layers attend to at most 2,051 Lightning-Indexer-selected KV cells regardless of prompt length, decode throughput stays flat from `32K` all the way past `100K` context.
+
+Live production telemetry on the 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (`--ctx 131072`, `Strix-Q4K-Hadamard`, running concurrently with `Glacier.MemEx.Gateway` and XDNA 2 NPU `flm serve`):
+
+- **Sustained `99K–111K` Context Throughput**: **`41.0–55.2 tok/s`** decode and **`187–251 ms` TTFT** (`99.9%–100.0%` prefix cache hits, **`4.01M` total cached tokens** across a live multi-turn agentic session) — zero context-length decode cliff from `32K -> 111K`, with **`18 GiB` host RAM still free**.
+- **Live Production Cross-Session GPU KV Restores**: **`10.41 ms`** for `385 MiB` (`13K` tokens) after idle sleep consolidation dreaming, and **`18.40–20.55 ms`** for `832–963 MiB` (`31K–36K` tokens) after background side-requests.
+
+Controlled 5-request interleaved parity proof (`--ctx 65536`, `qsa_active=1`, `temperature=0.0`, comparing against a clean no-side-request baseline):
 
 | Request | Prompt Tokens | Cache Hit | GPU Restore Time | Server TTFT | Client E2E TTFT | Parity vs Clean Baseline |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -124,7 +131,7 @@ Build outputs in `build/`:
   --shortlist /path/to/strix_shortlist_16k.bin \
   --host 127.0.0.1 \
   --port 8086 \
-  --ctx 65536 \
+  --ctx 131072 \
   --mtp 1 \
   --mtp-adaptive \
   --prompt-lookup \
@@ -143,9 +150,9 @@ Build outputs in `build/`:
   --ctx 8192 --mtp 1 --mtp-adaptive --bench
 ```
 
-## Pairing with OpenCode, `Glacier.MemEx.Gateway`, and Optional XDNA 2 NPU `small_model`
+## Pairing with OpenCode, `Glacier.MemEx.Gateway`, XDNA 2 NPU `small_model`, and MCP Docs
 
-For persistent cross-session episodic memory without breaking prefix caching, place [`Glacier.MemEx.Gateway`](https://github.com/ian-cowley/Glacier.MemEx) on port `8085` in front of `strix-serve` on `127.0.0.1:8086`. On AMD Strix Point APUs, you can also offload OpenCode's background title generation and 20K–32K conversation compaction side-requests to the XDNA 2 NPU via FastFlowLM (`flm serve qwen3.5:4b --port 8087 --ctx-len 32768 --cors 1 --pmode turbo` — `548 tok/s` prefill on a `26.6K`-token compaction with `0 bytes` of 890M GPU VRAM touched), keeping the 890M and `strix-serve`'s prefix slots dedicated to interactive coding:
+For persistent cross-session episodic memory without breaking prefix caching, place [`Glacier.MemEx.Gateway`](https://github.com/ian-cowley/Glacier.MemEx) on port `8085` in front of `strix-serve` on `127.0.0.1:8086`. On AMD Strix Point APUs, offload OpenCode's background title generation and 20K–32K conversation compaction side-requests to the XDNA 2 NPU via FastFlowLM (`flm serve qwen3.5:4b --port 8087 --ctx-len 32768 --cors 1 --pmode turbo` — `548 tok/s` prefill on a `26.6K`-token compaction with `0 bytes` of 890M GPU VRAM touched), and optionally wire remote MCP documentation servers (`context7`, `microsoft-learn`) so the agent pulls current library APIs instead of guessing from training weights:
 
 ```json
 {
@@ -160,9 +167,9 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
       },
       "models": {
         "qwen4-35b-a3b": {
-          "name": "Qwen4-35B-A3B (Strix-Q4K-Hadamard)",
+          "name": "Qwen4-35B-A3B (Strix-Q4K-Hadamard, 128K)",
           "limit": {
-            "context": 65536,
+            "context": 131072,
             "output": 8192
           }
         }
@@ -187,7 +194,19 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
     }
   },
   "model": "glacier-strix/qwen4-35b-a3b",
-  "small_model": "glacier-npu/qwen3.5:4b"
+  "small_model": "glacier-npu/qwen3.5:4b",
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      },
+      "microsoft-learn": {
+        "type": "remote",
+        "url": "https://learn.microsoft.com/api/mcp"
+      }
+    }
+  }
 }
 ```
 
@@ -208,7 +227,7 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
 
 - **Hardware target**: Tuned for Linux Mesa RADV on AMD RDNA 3.5 (`gfx1150`) with 64 GiB unified memory and Zen 5 AVX-512. Other Vulkan 1.3+ GPUs that support `VK_KHR_buffer_device_address`, `VK_KHR_shader_float16_int8`, and `VK_KHR_cooperative_matrix` can compile it with `-DSTRIX_NATIVE_ZNVER5=OFF`, but have not been benchmarked.
 - **Hadamard checkpoint compatibility**: `Strix-Q4K-Hadamard` and `Strix-Q3K-Hadamard` rotate Attn/GDN input weights with `H_2048` and require `Glacier.Strix` (not vanilla `llama.cpp`). Standard unrotated `Qwen4-35B-A3B` GGUFs (e.g., `UD-Q4_K_XL`) run out of the box in `Glacier.Strix` without rotation.
-- **Server concurrency & memory**: `strix-serve` processes requests serially against a single model instance; multi-slot prefix backup lazily allocates `1.59 GiB` per active slot at `--ctx 65536` (`6.36 GiB` when all 4 slots are populated, capping at 3 slots on systems under 48 GiB UMA).
+- **Server concurrency & memory**: `strix-serve` processes requests serially against a single model instance; multi-slot prefix backup lazily allocates `1.59 GiB` per active slot at `--ctx 65536` (`3.18 GiB/slot` at `--ctx 131072`, capping at 3 slots on systems under 48 GiB UMA).
 
 ## License
 
