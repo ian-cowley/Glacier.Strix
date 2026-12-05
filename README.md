@@ -2,7 +2,7 @@
 
 Bare-metal C++20, Vulkan 1.4 RADV, and Zen 5 AVX-512 inference engine built specifically for `Qwen4-35B-A3B` on AMD Strix Point APUs (Ryzen AI 9 HX 370 / Radeon 890M `gfx1150` / 64 GiB LPDDR5X unified memory).
 
-On a single 64 GiB Strix Point mini-PC, `Glacier.Strix` runs `Qwen4-35B-A3B` at **32.1–33.1 tok/s plain decode** (+72–78% over `llama.cpp`), **36.9–43.8 tok/s with adaptive native MTP speculative decoding** (+42–69% over `llama.cpp`), and **432–514 tok/s prompt prefill**, with **2.75 s** cold model load and **4.72 ms** cross-session GPU prefix cache restore across interleaved agent requests.
+On a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370, Radeon 890M RDNA 3.5, 64 GiB LPDDR5X-7500 UMA, Fedora 45), `Glacier.Strix` runs `Qwen4-35B-A3B` at **32.1–33.1 tok/s plain decode** (+72–78% over `llama.cpp`), **36.9–43.8 tok/s with adaptive native MTP speculative decoding** (+42–69% over `llama.cpp`), and **432–514 tok/s prompt prefill**, with **2.75 s** cold model load and **4.72 ms** cross-session GPU prefix cache restore across interleaved agent requests.
 
 ## Why a Dedicated Engine
 
@@ -16,9 +16,9 @@ Generic runtimes leave substantial bandwidth on the table on Strix Point unified
 - **4-Slot Independent GPU Prefix Cache**: Each slot lazily backs up all 11 QSA + MTP KV and Lightning Indexer caches (`k`, `v`, `idx_k_raw`, `idx_k_pool`) plus all 30 Gated DeltaNet recurrent states and PLE convolution history on GPU (`vkCmdCopyBuffer` + `cmd_copy_f32` in one command buffer, zero CPU write-combined reads). Unrelated side-requests (chat title generation, summarizers, memory consolidation) no longer wipe the active coding session's KV cache.
 - **Native Qwen4 XML Tool Calling & OpenAI Server**: `strix-serve` implements the exact Qwen4 chat template, native `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing, streaming tool-XML filtering, UTF-8 multi-byte chunk safety, and RFC 8259 UTF-16 surrogate pair decoding.
 
-## Strix Point Hardware Shootout
+## Strix Point Hardware Shootout ([GMKtec NucBox EVO-X1](https://www.gmktec.com))
 
-Before writing the engine, we benchmarked the exact memory and dispatch ceilings of the target Ryzen AI 9 HX 370 (12C/24T Zen 5, Radeon 890M 16 CU RDNA 3.5, XDNA 2 NPU, 64 GiB LPDDR5X-7500 UMA, Linux Fedora):
+Before writing the engine, we benchmarked the exact memory and dispatch ceilings of the test machine — a **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370 12C/24T Zen 5, Radeon 890M 16 CU RDNA 3.5, XDNA 2 NPU, 64 GiB LPDDR5X-7500 UMA, Fedora 45):
 
 | Backend / Bus Path | Measured UMA Read BW | 400-Dispatch Submit Latency | Key Finding |
 | :--- | ---: | ---: | :--- |
@@ -31,7 +31,7 @@ Because decode is strictly memory-bandwidth-bound on a single shared LPDDR5X con
 
 ## Quantized Profiles & Empirical Benchmarks
 
-All measurements were taken on the same 64 GiB Ryzen AI 9 HX 370 / Radeon 890M Linux host against `llama.cpp` (Vulkan RADV, same hardware, same model family):
+All measurements were taken on the same 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen AI 9 HX 370 / Radeon 890M / Fedora 45) against `llama.cpp` (Vulkan RADV, same hardware, same model family):
 
 | Engine & Quant Profile | Model Size | Cold Load | Plain Decode (`tg128`) | MTP Decode | Prefill (`pp`) | V2 Coding Suite | V3 Gauntlet | Turn-2 Cached TTFT |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
