@@ -1,0 +1,107 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Opaque handle to a loaded Glacier.Strix Qwen4-35B-A3B engine instance.
+typedef struct strix_engine_t strix_engine_t;
+
+typedef struct strix_load_params_t {
+    const char* model_gguf_path;      // Main trunk GGUF (UD-Q4_K_XL or Tier 2 repack)
+    const char* engram_gguf_path;     // Optional PLE Engram GGUF (NULL to disable)
+    const char* mtp_gguf_path;        // Optional standalone MTP GGUF (NULL = use embedded blk.40)
+    const char* shortlist_path;       // Optional 16K Q4_K shortlist sidecar
+    const char* csv_svd_path;         // Optional CSV-SVD exact verify sidecar
+    const char* shader_dir;           // Optional SPIR-V directory (NULL = compiled default)
+    int32_t     device_ordinal;       // Vulkan GPU ordinal (0 = Radeon 890M)
+    int32_t     max_seq_len;          // KV cache capacity (e.g. 8192 or 32768)
+    int32_t     max_batch;            // Prefill chunk size (e.g. 256)
+    int32_t     use_mtp;              // 1 = enable native MTP drafting
+    int32_t     mtp_depth;            // Draft depth (2..4)
+    int32_t     use_tree_mtp;         // 1 = 5-node Width-2 Depth-3 tree + TreeWY
+    int32_t     use_csv_svd;          // 1 = exact CSV-SVD verify lm_head
+    int32_t     use_cpu_shortlist;    // 1 = Zen 5 L3 shortlist, 0 = GPU shortlist
+    float       adaptive_k_threshold; // 1.0f = lossless off; e.g. 0.88f for Tier 2
+    int32_t     adaptive_k_min;       // 8 = lossless off; e.g. 5 for Tier 2
+    int32_t     moe_spec_budget;      // 0 = lossless off; e.g. 16 for Tier 2
+} strix_load_params_t;
+
+typedef struct strix_gen_params_t {
+    int32_t  max_tokens;
+    float    temperature;             // 0.0f = greedy
+    int32_t  top_k;                   // default 20
+    float    top_p;                   // default 0.95f
+    uint64_t seed;
+    int32_t  enable_thinking;         // 0 = --reasoning off
+} strix_gen_params_t;
+
+typedef struct strix_metrics_t {
+    int32_t prompt_tokens;
+    int32_t generated_tokens;
+    double  prefill_ms;
+    double  decode_ms;
+    double  prefill_tok_per_sec;
+    double  decode_tok_per_sec;
+    double  mtp_accept_rate;
+    double  mtp_mean_accept_len;
+    int64_t mtp_rounds;
+    int64_t mtp_accepted_tokens;
+} strix_metrics_t;
+
+// Streaming token callback: return 0 to continue, non-zero to abort generation early.
+typedef int (*strix_token_cb_t)(int32_t token_id, const char* utf8_piece, void* user_data);
+
+// Populate defaults into params.
+void strix_default_load_params(strix_load_params_t* params);
+void strix_default_gen_params(strix_gen_params_t* params);
+
+// 1. Load model, allocate Vulkan UMA mega-buffers, compile SPIR-V shaders. Returns NULL on error.
+strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, size_t err_buf_len);
+
+// 2. Free engine and all GPU/mmap resources.
+void strix_free(strix_engine_t* engine);
+
+// 3. Reset KV cache, DeltaNet recurrent states, PLE rolling history, and MTP state.
+void strix_reset(strix_engine_t* engine);
+
+// 4. Batched prompt prefill; writes final token logits if out_logits != NULL (length >= vocab_size).
+// Returns 0 on success, non-zero on error.
+int32_t strix_prefill(strix_engine_t* engine,
+                      const int32_t* tokens,
+                      int32_t n_tokens,
+                      int32_t start_pos,
+                      float* out_logits);
+
+// 5. Single decode step (or MTP speculative step returning >=1 tokens in out_tokens[0..max_out-1]).
+// Returns number of emitted tokens (>0) on success, or <0 on error.
+int32_t strix_step(strix_engine_t* engine,
+                   int32_t token_id,
+                   int32_t pos,
+                   const strix_gen_params_t* gen_params,
+                   int32_t* out_tokens,
+                   int32_t max_out,
+                   float* out_logits);
+
+// 6. High-level prompt -> streamed generation (prefill + MTP decode loop).
+// Returns total generated tokens (>=0) or <0 on error.
+int32_t strix_generate(strix_engine_t* engine,
+                       const int32_t* prompt_tokens,
+                       int32_t n_prompt,
+                       const strix_gen_params_t* gen_params,
+                       strix_token_cb_t callback,
+                       void* user_data,
+                       strix_metrics_t* out_metrics);
+
+// Tokenizer & metadata helpers for thin C# / Python wrappers.
+int32_t strix_vocab_size(const strix_engine_t* engine);
+int32_t strix_eos_token(const strix_engine_t* engine);
+int32_t strix_encode(const strix_engine_t* engine, const char* utf8_text, int32_t parse_special, int32_t* out_ids, int32_t max_ids);
+int32_t strix_decode(const strix_engine_t* engine, const int32_t* ids, int32_t n_ids, char* out_utf8, int32_t max_bytes);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif

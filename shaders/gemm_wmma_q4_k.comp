@@ -1,0 +1,246 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Turbo Wave32 RDNA 3.5 BDA Cooperative Matrix GEMM (64x128x32, 8 waves, superblock-outer)
+// for Q4_K (IS_Q3K==0) or Q3_K (IS_Q3K==1) weights x DIRECT FP32 activations!
+// Superblock-outer loop loads Q4_K/Q3_K headers ONCE per 256 K-elements (8x fewer header reads!).
+// Dispatch: gx = (B + 63) / 64, gy = (N + 127) / 128, gz = 1, local_size_x = 256 (requiredSubgroupSize = 32).
+#define BM 64u
+#define BN 128u
+#define HPITCH 40u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint IS_Q3K = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t _unused;
+    uint64_t y_addr;
+    uint K;       // multiple of 256
+    uint N;
+    uint B;
+    uint flags;
+} pc;
+
+shared float16_t sX[BM * HPITCH];
+shared float16_t sW[BN * HPITCH];
+shared float sOut[8][256];
+
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMin(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+uint readU32FromU16(U16Buf W, uint u16off) {
+    return uint(W.d[u16off]) | (uint(W.d[u16off + 1u]) << 16);
+}
+vec4 unpackQ3x4(uint qw, uint hm, uint qShift, uint hmBit) {
+    uint v = ((qw >> qShift) & 0x03030303u) | (((hm >> hmBit) & 0x01010101u) << 2);
+    return vec4(
+        float(int(v & 0xFFu) - 4),
+        float(int((v >> 8) & 0xFFu) - 4),
+        float(int((v >> 16) & 0xFFu) - 4),
+        float(int((v >> 24) & 0xFFu) - 4)
+    );
+}
+
+void storeTile16x16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c,
+                    uint sg, uint lane, uint bOff, uint rOff, F32Buf Y, bool addOut) {
+    coopMatStore(c, sOut[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    [[unroll]] for (uint it = 0u; it < 8u; it++) {
+        uint idx = lane + it * 32u;
+        uint r = idx >> 4;
+        uint col = idx & 15u;
+        uint tok = bOff + r;
+        uint row = rOff + col;
+        if (tok < pc.B && row < pc.N) {
+            uint yidx = tok * pc.N + row;
+            if (addOut) Y.d[yidx] += sOut[sg][idx];
+            else Y.d[yidx] = sOut[sg][idx];
+        }
+    }
+    subgroupMemoryBarrierShared();
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint blocksB = (pc.B + BM - 1u) / BM;
+    uint blocksN = (pc.N + BN - 1u) / BN;
+
+    uint groupB = clamp(4u, 1u, blocksB);
+    uint tilesPerGroup = groupB * blocksN;
+    uint lin = gl_WorkGroupID.y * blocksB + gl_WorkGroupID.x;
+    uint groupId = lin / tilesPerGroup;
+    uint firstB = groupId * groupB;
+    uint gSize = min(blocksB - firstB, groupB);
+    uint inGroup = lin - groupId * tilesPerGroup;
+    uint ib = firstB + (inGroup % gSize);
+    uint ir = inGroup / gSize;
+
+    uint bBase = ib * BM;
+    uint rowBase = ir * BN;
+    if (bBase >= pc.B || rowBase >= pc.N) return;
+
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sgB = sg & 1u;
+    uint sgN = sg >> 1;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint nb = pc.K >> 8;
+    uint k4 = pc.K >> 2;
+    uint rLoc = t >> 1;
+    uint halfK = t & 1u;
+    uint row = rowBase + rLoc;
+    uint safeRow = min(row, pc.N - 1u);
+
+    uint xRow0 = t >> 3;
+    uint xCol4 = t & 7u;
+    uint xDst0 = xRow0 * HPITCH + xCol4 * 4u;
+    uint xDst1 = (xRow0 + 32u) * HPITCH + xCol4 * 4u;
+    uint wDst  = rLoc * HPITCH + halfK * 16u;
+
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+    U32Buf W4 = U32Buf(pc.w_addr + uint64_t(safeRow) * uint64_t(nb) * 144ul);
+    U16Buf W3 = U16Buf(pc.w_addr + uint64_t(safeRow) * uint64_t(nb) * 110ul);
+
+    for (uint blk = 0u; blk < nb; blk++) {
+        // Load superblock header ONCE for all 8 sub-blocks!
+        vec2 q4dm = vec2(0.0);
+        uint q4s0 = 0u, q4s1 = 0u, q4s2 = 0u;
+        float q3d = 0.0;
+        uint q3s0 = 0u, q3s1 = 0u, q3s2 = 0u, q3s3 = 0u;
+        uint q3hm[4];
+        uint wi = blk * 36u;
+        uint bo16 = blk * 55u;
+
+        if (row < pc.N) {
+            if (IS_Q3K == 0u) {
+                q4dm = unpackHalf2x16(W4.d[wi]);
+                q4s0 = W4.d[wi + 1u];
+                q4s1 = W4.d[wi + 2u];
+                q4s2 = W4.d[wi + 3u];
+            } else {
+                q3d = unpackHalf2x16(uint(W3.d[bo16 + 54u])).x;
+                uint r0 = readU32FromU16(W3, bo16 + 48u);
+                uint r1 = readU32FromU16(W3, bo16 + 50u);
+                uint r2 = readU32FromU16(W3, bo16 + 52u);
+                q3s0 = (r0 & 0x0F0F0F0Fu) | ((r2 & 0x03030303u) << 4);
+                q3s1 = (r1 & 0x0F0F0F0Fu) | (((r2 >> 2) & 0x03030303u) << 4);
+                q3s2 = ((r0 >> 4) & 0x0F0F0F0Fu) | (((r2 >> 4) & 0x03030303u) << 4);
+                q3s3 = ((r1 >> 4) & 0x0F0F0F0Fu) | (((r2 >> 6) & 0x03030303u) << 4);
+                [[unroll]] for (uint z = 0u; z < 4u; z++) {
+                    q3hm[z] = readU32FromU16(W3, bo16 + halfK * 8u + z * 2u);
+                }
+            }
+        }
+
+        for (uint sub = 0u; sub < 8u; sub++) {
+            uint k4Off = (blk * 64u) + sub * 8u + xCol4;
+            if (bBase + xRow0 < pc.B) {
+                vec4 v = X4.d[(bBase + xRow0) * k4 + k4Off];
+                sX[xDst0 + 0u] = float16_t(v.x); sX[xDst0 + 1u] = float16_t(v.y);
+                sX[xDst0 + 2u] = float16_t(v.z); sX[xDst0 + 3u] = float16_t(v.w);
+            } else {
+                sX[xDst0 + 0u] = float16_t(0.0); sX[xDst0 + 1u] = float16_t(0.0);
+                sX[xDst0 + 2u] = float16_t(0.0); sX[xDst0 + 3u] = float16_t(0.0);
+            }
+            if (bBase + xRow0 + 32u < pc.B) {
+                vec4 v = X4.d[(bBase + xRow0 + 32u) * k4 + k4Off];
+                sX[xDst1 + 0u] = float16_t(v.x); sX[xDst1 + 1u] = float16_t(v.y);
+                sX[xDst1 + 2u] = float16_t(v.z); sX[xDst1 + 3u] = float16_t(v.w);
+            } else {
+                sX[xDst1 + 0u] = float16_t(0.0); sX[xDst1 + 1u] = float16_t(0.0);
+                sX[xDst1 + 2u] = float16_t(0.0); sX[xDst1 + 3u] = float16_t(0.0);
+            }
+
+            if (row < pc.N) {
+                if (IS_Q3K == 0u) {
+                    float sc, mn;
+                    scaleMin(sub, q4s0, q4s1, q4s2, sc, mn);
+                    float ds = q4dm.x * sc;
+                    float dmm = q4dm.y * mn;
+                    uint g = sub >> 1;
+                    uint nibShift = (sub & 1u) * 4u;
+                    uint qOff = wi + 4u + g * 8u + halfK * 4u;
+                    [[unroll]] for (uint z = 0u; z < 4u; z++) {
+                        uint q = W4.d[qOff + z] >> nibShift;
+                        sW[wDst + z * 4u + 0u] = float16_t(float(q & 0xFu) * ds - dmm);
+                        sW[wDst + z * 4u + 1u] = float16_t(float((q >> 8) & 0xFu) * ds - dmm);
+                        sW[wDst + z * 4u + 2u] = float16_t(float((q >> 16) & 0xFu) * ds - dmm);
+                        sW[wDst + z * 4u + 3u] = float16_t(float((q >> 24) & 0xFu) * ds - dmm);
+                    }
+                } else {
+                    uint n = sub >> 2;
+                    uint j = sub & 3u;
+                    uint scIdx = sub * 2u + halfK;
+                    uint sw = (scIdx < 4u) ? q3s0 : ((scIdx < 8u) ? q3s1 : ((scIdx < 12u) ? q3s2 : q3s3));
+                    float sc = q3d * float(int((sw >> ((scIdx & 3u) * 8u)) & 0xFFu) - 32);
+                    uint qShift = j * 2u;
+                    uint hmBit = n * 4u + j;
+                    uint qBase = bo16 + 16u + n * 16u + halfK * 8u;
+                    [[unroll]] for (uint z = 0u; z < 4u; z++) {
+                        uint qw = readU32FromU16(W3, qBase + z * 2u);
+                        vec4 wf = unpackQ3x4(qw, q3hm[z], qShift, hmBit) * sc;
+                        sW[wDst + z * 4u + 0u] = float16_t(wf.x);
+                        sW[wDst + z * 4u + 1u] = float16_t(wf.y);
+                        sW[wDst + z * 4u + 2u] = float16_t(wf.z);
+                        sW[wDst + z * 4u + 3u] = float16_t(wf.w);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 16u; j++) sW[wDst + j] = float16_t(0.0);
+            }
+            barrier();
+
+            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+                coopMatLoad(a0, sX, (sgB * 32u + 0u)  * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, sX, (sgB * 32u + 16u) * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, sW, (sgN * 32u + 0u)  * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, sW, (sgN * 32u + 16u) * HPITCH + ks, HPITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                c00 = coopMatMulAdd(a0, b0, c00);
+                c01 = coopMatMulAdd(a0, b1, c01);
+                c10 = coopMatMulAdd(a1, b0, c10);
+                c11 = coopMatMulAdd(a1, b1, c11);
+            }
+            barrier();
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    bool addOut = (pc.flags & 1u) != 0u;
+    uint b0 = bBase + sgB * 32u;
+    uint r0 = rowBase + sgN * 32u;
+    storeTile16x16(c00, sg, lane, b0 + 0u,  r0 + 0u,  Y, addOut);
+    storeTile16x16(c01, sg, lane, b0 + 0u,  r0 + 16u, Y, addOut);
+    storeTile16x16(c10, sg, lane, b0 + 16u, r0 + 0u,  Y, addOut);
+    storeTile16x16(c11, sg, lane, b0 + 16u, r0 + 16u, Y, addOut);
+}

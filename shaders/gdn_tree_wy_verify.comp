@@ -1,0 +1,152 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Exact Zero-Copy TreeWY Speculative DeltaNet Verify + Fused Deferred Commit (for K <= 8 chain or tree!).
+//   Mode 0 (Non-Mutating Verify):
+//     Reads S_0 ONCE into 4 VGPRs per lane (ZERO writes to S_0 -> 0-cost rollback on rejection!).
+//     Computes A_t = S_0 k_t, B_t = S_0 q_t, solves exact KxK lower-triangular WY system along tree_parents[t]:
+//       gamma[t] = (parent[t] < 0) ? decay[t] : gamma[parent[t]] * decay[t]
+//       u[t] = beta[t] * (v[t] - gamma[t]*A_t - sum_{j in strict_anc(t)} (gamma[t]/gamma[j]) * (k_j . k_t) * u[j])
+//       o[t] = (1/sqrt(128)) * (gamma[t]*B_t + sum_{j in anc(t)} (gamma[t]/gamma[j]) * (k_j . q_t) * u[j])
+//     Saves (u, k, gamma) into compact TreeWY buffers (~6 MB total across 30L) and writes o[t] -> y_addr.
+//     Dispatch: gx = 1024, local_size_x = 128 (requiredSubgroupSize = 32).
+//
+//   Mode 1 (Fused Deferred Commit):
+//     Once verification accepts path accept_path[0..n_nodes-1] (length m = n_nodes),
+//     reads S_0 ONCE, applies exact final rank-m WY update in registers, writes S_0 ONCE!
+//       S_new = gamma[last] * S_0 + sum_{idx=0..m-1} (gamma[last] / gamma[t]) * u[t] * k[t]^T
+//     Dispatch: gx = 1024, local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t conv_out_addr;   // [K, 8192] F32
+    uint64_t ba_addr;         // [K, 64] F32
+    uint64_t state_addr;      // [32, 128, 128] F32 or BF16
+    uint64_t y_addr;          // [K, 4096] F32
+    uint64_t tree_u_addr;     // [max_k, 32, 128] F32 (already offset to this layer's slot!)
+    uint64_t tree_k_addr;     // [max_k, 16, 128] F32 (already offset to this layer's slot!)
+    uint64_t tree_gamma_addr; // [max_k, 32] F32 (already offset to this layer's slot!)
+    uint64_t path_addr;       // mode0: tree_parents [K] int32 | mode1: tree_accept_path [m] int32
+    uint mode;
+    uint n_nodes;             // K (mode 0) or n_accept (mode 1), 1..8
+    uint flags;               // bit 0: bf16_state
+} pc;
+
+vec4 loadBf16x4(Uvec2Buf B, uint idx) {
+    uvec2 p = B.d[idx];
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16),
+        uintBitsToFloat(p.y & 0xFFFF0000u)
+    );
+}
+
+void storeBf16x4(Uvec2Buf B, uint idx, vec4 v) {
+    uint u0 = floatBitsToUint(v.x), u1 = floatBitsToUint(v.y);
+    uint u2 = floatBitsToUint(v.z), u3 = floatBitsToUint(v.w);
+    u0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+    u1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) >> 16;
+    u2 = (u2 + 0x7FFFu + ((u2 >> 16) & 1u)) >> 16;
+    u3 = (u3 + 0x7FFFu + ((u3 >> 16) & 1u)) >> 16;
+    B.d[idx] = uvec2((u0 & 0xFFFFu) | (u1 << 16), (u2 & 0xFFFFu) | (u3 << 16));
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sgGlobal = gl_WorkGroupID.x * 4u + sg; // 0..4095
+    uint h = sgGlobal >> 7;   // 0..31 V-head
+    uint i = sgGlobal & 127u; // 0..127 value row
+    uint ih = h & 15u;        // h % 16
+
+    uint stateIdx = (h * 128u + i) * 32u + lane;
+    bool useBf16 = (pc.flags & 1u) != 0u;
+    vec4 s0;
+    if (useBf16) s0 = loadBf16x4(Uvec2Buf(pc.state_addr), stateIdx);
+    else         s0 = Vec4Buf(pc.state_addr).d[stateIdx];
+
+    uint K = min(pc.n_nodes, 8u);
+    F32Buf TU = F32Buf(pc.tree_u_addr);
+    Vec4Buf TK = Vec4Buf(pc.tree_k_addr);
+    F32Buf TG = F32Buf(pc.tree_gamma_addr);
+    I32Buf PATH = I32Buf(pc.path_addr);
+
+    if (pc.mode == 0u) {
+        Vec4Buf CONV4 = Vec4Buf(pc.conv_out_addr);
+        F32Buf  CONVF = F32Buf(pc.conv_out_addr);
+        F32Buf  BA    = F32Buf(pc.ba_addr);
+        F32Buf  Y     = F32Buf(pc.y_addr);
+        const float INV_SQRT_128 = 0.08838834764831844;
+
+        vec4 qv[8], kv[8];
+        float gamma[8], u[8];
+        int parent[8];
+        for (uint t = 0u; t < K; t++) {
+            qv[t] = CONV4.d[t * 2048u + ih * 32u + lane];
+            kv[t] = CONV4.d[t * 2048u + 512u + ih * 32u + lane];
+            parent[t] = PATH.d[t];
+            float dec = BA.d[t * 64u + 32u + h];
+            gamma[t] = (parent[t] < 0) ? dec : (gamma[uint(parent[t])] * dec);
+        }
+
+        for (uint t = 0u; t < K; t++) {
+            float At = subgroupAdd(dot(s0, kv[t]));
+            float Bt = subgroupAdd(dot(s0, qv[t]));
+            float vh = CONVF.d[t * 8192u + 4096u + h * 128u + i];
+            float beta = BA.d[t * 64u + h];
+
+            // Walk strict ancestors of t (topologically ordered, so parent < t!)
+            float acc_u = 0.0;
+            float acc_o = 0.0;
+            int anc = parent[t];
+            while (anc >= 0) {
+                uint j = uint(anc);
+                float ratio = gamma[t] / max(gamma[j], 1e-30);
+                float kk = subgroupAdd(dot(kv[j], kv[t]));
+                float kq = subgroupAdd(dot(kv[j], qv[t]));
+                acc_u += ratio * kk * u[j];
+                acc_o += ratio * kq * u[j];
+                anc = parent[j];
+            }
+            float ut = beta * (vh - gamma[t] * At - acc_u);
+            u[t] = ut;
+            float kqt = subgroupAdd(dot(kv[t], qv[t]));
+            float ot = (gamma[t] * Bt + acc_o + kqt * ut) * INV_SQRT_128;
+
+            if (lane == 0u) {
+                Y.d[t * 4096u + h * 128u + i] = ot;
+                TU.d[(t * 32u + h) * 128u + i] = ut;
+                if (i == 0u) TG.d[t * 32u + h] = gamma[t];
+            }
+            if (h < 16u && i == 0u) {
+                TK.d[(t * 16u + ih) * 32u + lane] = kv[t];
+            }
+        }
+        // S_0 intentionally NOT written!
+    } else {
+        // Mode 1: Deferred Commit of accepted path accept_path[0..K-1]
+        if (K == 0u) return;
+        uint last = uint(PATH.d[K - 1u]);
+        float g_final = TG.d[last * 32u + h];
+        vec4 s = s0 * g_final;
+        for (uint idx = 0u; idx < K; idx++) {
+            uint t = uint(PATH.d[idx]);
+            float gt = TG.d[t * 32u + h];
+            float scale = g_final / max(gt, 1e-30);
+            float ut = TU.d[(t * 32u + h) * 128u + i];
+            vec4 kt = TK.d[(t * 16u + ih) * 32u + lane];
+            s = fma(vec4(ut * scale), kt, s);
+        }
+        if (useBf16) storeBf16x4(Uvec2Buf(pc.state_addr), stateIdx, s);
+        else         Vec4Buf(pc.state_addr).d[stateIdx] = s;
+    }
+}

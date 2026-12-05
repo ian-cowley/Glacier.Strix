@@ -1,0 +1,168 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Exact Qwen4-35B-A3B PLE 3-gram Engram injection (blk.1):
+//   Mode 0 (Gate + Grouped RMSNorms):
+//     Dispatch: gx = batch * hc, local_size_x = 256
+//
+//   Mode 1 (Causal Depthwise Conv1d k=4, dilation=3 + SiLU + R += gated + SiLU(conv)):
+//     When flags bit 0 == 1 (update_history): sequential roll + update ple_conv_hist in-place.
+//     When flags bit 0 == 0 (speculative verify, batch <= 8): follows tree_parents[b] (-1 -> ple_conv_hist,
+//       else parent's snapshot in ple_conv_snap[p]), leaves ple_conv_hist untouched, and saves node b's
+//       post-conv 9-slot history into ple_conv_snap[b]!
+//     Dispatch: gx = (hc * d_model + 255) / 256, local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;  // mode0: ple_key     | mode1: normed
+    uint64_t b_addr;  // mode0: res_hc      | mode1: gated
+    uint64_t c_addr;  // mode0: ple_val     | mode1: res_hc
+    uint64_t d_addr;  // mode0: norm_key    | mode1: ple_conv1d (F16 or F32)
+    uint64_t e_addr;  // mode0: norm_query  | mode1: ple_conv_hist [9, 8192]
+    uint64_t f_addr;  // mode0: norm_conv   | mode1: ple_conv_snap [max_verify_k, 9, 8192]
+    uint64_t g_addr;  // mode0: gated out   | mode1: tree_parents [max_verify_k] int32 (0 => linear b-1)
+    uint64_t h_addr;  // mode0: normed out  | mode1: unused
+    uint mode;
+    uint d_model;     // 2048
+    uint hc;          // 4
+    uint batch;
+    uint flags;       // mode1: bit0 = update_history, bit1 = conv_is_f32
+    float eps;        // 1e-6
+} pc;
+
+shared float sRed[8];
+
+float wgSum(float v, uint t) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = s;
+    barrier();
+    float tot = (t < 8u) ? sRed[t] : 0.0;
+    tot = subgroupAdd(tot);
+    if (t == 0u) sRed[0] = tot;
+    barrier();
+    return sRed[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        uint b = gl_WorkGroupID.x / pc.hc;
+        uint c = gl_WorkGroupID.x % pc.hc;
+        if (b >= pc.batch) return;
+
+        uint D = pc.d_model;
+        uint base = (b * pc.hc + c) * D;
+        uint wbase = c * D;
+        uint vbase = b * D;
+
+        F32Buf KEY = F32Buf(pc.a_addr);
+        F32Buf RES = F32Buf(pc.b_addr);
+        F32Buf VAL = F32Buf(pc.c_addr);
+        F32Buf WK  = F32Buf(pc.d_addr);
+        F32Buf WQ  = F32Buf(pc.e_addr);
+        F32Buf WC  = F32Buf(pc.f_addr);
+        F32Buf GAT = F32Buf(pc.g_addr);
+        F32Buf NRM = F32Buf(pc.h_addr);
+
+        float kss = 0.0;
+        float qss = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float kv = KEY.d[base + i];
+            float qv = RES.d[base + i];
+            kss += kv * kv;
+            qss += qv * qv;
+        }
+        float invK = inversesqrt(wgSum(kss, t) / float(D) + pc.eps);
+        float invQ = inversesqrt(wgSum(qss, t) / float(D) + pc.eps);
+
+        float dotKQ = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float kn = KEY.d[base + i] * invK * WK.d[wbase + i];
+            float qn = RES.d[base + i] * invQ * WQ.d[wbase + i];
+            dotKQ += kn * qn;
+        }
+        float s = wgSum(dotKQ, t) * inversesqrt(float(D));
+        float sgn = (s > 0.0) ? 1.0 : ((s < 0.0) ? -1.0 : 0.0);
+        float mag = sqrt(max(abs(s), 1e-6));
+        float gate = 1.0 / (1.0 + exp(-(sgn * mag)));
+
+        float gss = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float gv = VAL.d[vbase + i] * gate;
+            GAT.d[base + i] = gv;
+            gss += gv * gv;
+        }
+        float invG = inversesqrt(wgSum(gss, t) / float(D) + pc.eps);
+        for (uint i = t; i < D; i += 256u) {
+            NRM.d[base + i] = GAT.d[base + i] * invG * WC.d[wbase + i];
+        }
+    } else {
+        uint ch = gl_GlobalInvocationID.x;
+        uint C = pc.hc * pc.d_model; // 8192
+        if (ch >= C) return;
+
+        F32Buf NRM  = F32Buf(pc.a_addr);
+        F32Buf GAT  = F32Buf(pc.b_addr);
+        F32Buf RES  = F32Buf(pc.c_addr);
+        F32Buf HIST = F32Buf(pc.e_addr);
+
+        float w0, w1, w2, w3;
+        if ((pc.flags & 2u) != 0u) {
+            F32Buf WF = F32Buf(pc.d_addr);
+            w0 = WF.d[ch * 4u + 0u];
+            w1 = WF.d[ch * 4u + 1u];
+            w2 = WF.d[ch * 4u + 2u];
+            w3 = WF.d[ch * 4u + 3u];
+        } else {
+            U16Buf WH = U16Buf(pc.d_addr);
+            w0 = unpackHalf2x16(uint(WH.d[ch * 4u + 0u])).x;
+            w1 = unpackHalf2x16(uint(WH.d[ch * 4u + 1u])).x;
+            w2 = unpackHalf2x16(uint(WH.d[ch * 4u + 2u])).x;
+            w3 = unpackHalf2x16(uint(WH.d[ch * 4u + 3u])).x;
+        }
+
+        if ((pc.flags & 1u) != 0u) {
+            float h[9];
+            for (uint j = 0u; j < 9u; j++) h[j] = HIST.d[j * C + ch];
+            for (uint b = 0u; b < pc.batch; b++) {
+                uint idx = b * C + ch;
+                float cur = NRM.d[idx];
+                float cv = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * cur;
+                RES.d[idx] += GAT.d[idx] + (cv / (1.0 + exp(-cv)));
+                for (uint j = 0u; j < 8u; j++) h[j] = h[j + 1u];
+                h[8] = cur;
+            }
+            for (uint j = 0u; j < 9u; j++) HIST.d[j * C + ch] = h[j];
+        } else {
+            // Tree-aware non-mutating verify: read parent's 9-slot history and save post-conv snapshot into ple_conv_snap[b]
+            uint K = min(pc.batch, 8u);
+            F32Buf SNAP = F32Buf(pc.f_addr);
+            for (uint b = 0u; b < K; b++) {
+                int p = (pc.g_addr != 0ul) ? I32Buf(pc.g_addr).d[b] : (int(b) - 1);
+                float h[9];
+                if (p < 0) {
+                    for (uint j = 0u; j < 9u; j++) h[j] = HIST.d[j * C + ch];
+                } else {
+                    uint pBase = uint(p) * 9u * C;
+                    for (uint j = 0u; j < 9u; j++) h[j] = SNAP.d[pBase + j * C + ch];
+                }
+                uint idx = b * C + ch;
+                float cur = NRM.d[idx];
+                float cv = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * cur;
+                RES.d[idx] += GAT.d[idx] + (cv / (1.0 + exp(-cv)));
+                if (pc.f_addr != 0ul) {
+                    uint sBase = b * 9u * C;
+                    for (uint j = 0u; j < 8u; j++) SNAP.d[sBase + j * C + ch] = h[j + 1u];
+                    SNAP.d[sBase + 8u * C + ch] = cur;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Turbo Wave32 BDA BF16 GEMV with compile-time [[unroll]] over MAX_B!
+// Dispatch: gx = (N + 3) / 4, local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint K;
+    uint N;
+    uint B;
+    uint flags;
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.N) return;
+
+    uint k4 = pc.K >> 2;
+    Uvec2Buf W = Uvec2Buf(pc.w_addr + uint64_t(row) * uint64_t(pc.K) * 2ul);
+    Vec4Buf X = Vec4Buf(pc.x_addr);
+
+    float acc[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) acc[bi] = 0.0;
+
+    for (uint i = lane; i < k4; i += 32u) {
+        uvec2 p = W.d[i];
+        vec4 wv = vec4(
+            uintBitsToFloat((p.x & 0xFFFFu) << 16),
+            uintBitsToFloat(p.x & 0xFFFF0000u),
+            uintBitsToFloat((p.y & 0xFFFFu) << 16),
+            uintBitsToFloat(p.y & 0xFFFF0000u)
+        );
+        [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+            if (bi < pc.B) acc[bi] += dot(wv, X.d[bi * k4 + i]);
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+        if (bi < pc.B) {
+            float s = subgroupAdd(acc[bi]);
+            if (lane == 0u) {
+                uint yidx = bi * pc.N + row;
+                if ((pc.flags & 1u) != 0u) Y.d[yidx] += s;
+                else Y.d[yidx] = s;
+            }
+        }
+    }
+}

@@ -1,0 +1,369 @@
+#pragma once
+
+#include "strix/avx512_kernels.h"
+#include "strix/gguf.h"
+#include "strix/ple_engram.h"
+#include "strix/qwen4_model.h"
+#include "strix/strix_api.h"
+#include "strix/tokenizer.h"
+#include "strix/vk_runtime.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace strix {
+
+// ============================================================================
+// Shortlist 16K Q4_K Shadow LM Head + Exact CSV-SVD Branch-and-Bound Manager
+// Implemented in src/csv_svd_lmhead.cpp
+// ============================================================================
+class ShortlistLmHead {
+public:
+    bool load(VkRuntime& rt, const std::string& bin_path, std::string* err = nullptr);
+    void destroy(VkRuntime& rt);
+
+    bool valid() const { return loaded_; }
+    uint32_t active_count() const { return active_count_; }
+    uint32_t total_slots() const { return total_slots_; }
+    uint32_t dim() const { return dim_; }
+    uint64_t weights_bda() const { return gpu_weights_.bda; }
+    const uint8_t* weights_host() const { return cpu_weights_.empty() ? static_cast<const uint8_t*>(gpu_weights_.host_ptr) : cpu_weights_.data(); }
+    int32_t slot_to_token(int32_t slot) const {
+        return (slot >= 0 && slot < static_cast<int32_t>(token_ids_.size())) ? token_ids_[slot] : -1;
+    }
+
+    // Reset dynamic tail slots (static_count .. total_slots-1) for a new prompt/request.
+    void reset_dynamic();
+
+    // Ensure token_id is present in the 16K shortlist by dequantizing its row from trunk output.weight
+    // (Q6_K/Q8_0) and packing into Q4_K in the next dynamic slot (zero-copy UMA write!).
+    void ensure_token(int32_t token_id, const TensorRef& full_output_w);
+    void ensure_tokens(const int32_t* token_ids, int32_t count, const TensorRef& full_output_w);
+
+private:
+    bool        loaded_       = false;
+    uint32_t    static_count_ = 0;
+    uint32_t    total_slots_  = 0;
+    uint32_t    active_count_ = 0;
+    uint32_t    dim_          = 2048;
+    uint32_t    row_bytes_    = 1152;
+    VkBufferRef gpu_weights_{};
+    std::vector<uint8_t> cpu_weights_; // Cached L3-friendly system RAM mirror (avoids WC VRAM reads on Zen 5!)
+    std::vector<int32_t> token_ids_;
+    std::unordered_map<int32_t, int32_t> tok_to_slot_;
+    std::vector<float>   dequant_tmp_;
+};
+
+struct CsvSvdEvalResult {
+    int32_t  top1_id           = 0;
+    float    top1_logit        = -1e30f;
+    bool     used_pruned_path  = false;
+    int32_t  rows_evaluated    = 0;
+};
+
+class CsvSvdLmHead {
+public:
+    bool load(const std::string& bin_path, std::string* err = nullptr);
+    bool valid() const { return loaded_; }
+
+    // Mathematically-exact greedy (temp <= 0) or certified stochastic verification on hidden state h_in[dim].
+    // Uses Zen 5 AVX-512 upper-bound screening + fast bailout to full GPU Q6_K lm_head when bounds are loose,
+    // or GPU indexed Q6_K evaluation on only the certified candidate rows!
+    CsvSvdEvalResult eval_exact_greedy(VkRuntime& rt,
+                                       VkKernelDispatch& vk,
+                                       VkCommandBuffer cb,
+                                       const TensorRef& full_output_w,
+                                       Qwen4Scratch& sc,
+                                       const Qwen4Config& cfg,
+                                       const float* h_in,
+                                       uint64_t h_bda,
+                                       const int32_t* pinned_ids,
+                                       int32_t n_pinned,
+                                       float* out_sparse_logits_or_null = nullptr);
+
+private:
+    bool     loaded_     = false;
+    int32_t  vocab_size_ = 0;
+    int32_t  dim_        = 0;
+    int32_t  rank_       = 64;
+    int32_t  n_clusters_ = 2048;
+
+    // Flat arrays compatible with strix::avx512::CsvSvdSidecarView
+    std::vector<float>    v_r_;           // [rank, dim]
+    std::vector<int8_t>   w_tilde_q8_;    // [vocab, rank]
+    std::vector<float>    w_tilde_sc_;    // [vocab] per-row scale
+    std::vector<float>    delta_;         // [vocab] exact Q8 error norm
+    std::vector<uint16_t> centroids_f16_; // [n_clusters, dim]
+    std::vector<uint16_t> cluster_id_;    // [vocab]
+    std::vector<uint16_t> rho_f16_;       // [vocab]
+    std::vector<float>    rho_f32_;       // [vocab] exact F32 (includes delta safety)
+    std::vector<float>    r_c_;           // [n_clusters]
+
+    // Reusable zero-alloc scratch buffers
+    std::vector<float>    scratch_ubs_;
+    std::vector<int32_t>  cand_ids_;
+    std::vector<float>    cand_ubs_;
+    avx512::CsvSvdSidecarView view_{};
+};
+
+// ============================================================================
+// Core Qwen4-35B-A3B Forward-Pass Runner (Prefill, Single-Token Pre-Recorded CB,
+// and K=1..8 Chain/Tree Speculative Verify)
+// Implemented in src/qwen4_runner.cpp
+// ============================================================================
+class Qwen4Runner {
+public:
+    Qwen4Runner() = default;
+    ~Qwen4Runner();
+
+    bool init(const RuntimeOptions& opts,
+              const std::string& trunk_gguf_path,
+              std::string* err = nullptr);
+    void destroy();
+
+    void reset();
+
+    // Batched prompt prefill (chunks by cfg.max_batch). Writes final token logits if out_logits != nullptr.
+    // Also leaves sc.mtp_h_in[0] populated with the final prompt token's trunk res_hc for immediate MTP!
+    bool prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits = nullptr);
+
+    // Single-token decode step at `pos` (uses pre-recorded BDA CB when enabled!).
+    // Writes logits into sc.logits (and copies to out_logits if non-null), returns greedy argmax token.
+    int32_t forward_single(int32_t token_id, int32_t pos, float* out_logits = nullptr, bool compute_full_lmhead = true);
+
+    // K-node chain/tree speculative verify (K in 1..8) starting at `start_pos`.
+    // `parents[i]` is -1 for root (node 0 at start_pos), else index in [0..i-1].
+    // `node_pos[i]` is exact sequence position of node i.
+    // Non-mutating on DeltaNet S_0 (uses TreeWY!) and snapshots conv/PLE states for zero-cost rollback.
+    bool forward_verify_tree(const int32_t* tokens,
+                             const int32_t* parents,
+                             const int32_t* node_pos,
+                             int32_t n_nodes,
+                             int32_t start_pos,
+                             bool compute_full_lmhead = true);
+
+    // Commit accepted path `accept_nodes[0..n_accept-1]` (indices into the last forward_verify_tree batch)
+    // into DeltaNet S_0 (TreeWY commit), DeltaNet conv1d, QSA KV/indexer, and PLE Engram rolling history.
+    bool commit_verify_path(const int32_t* tokens,
+                            const int32_t* accept_nodes,
+                            int32_t n_accept,
+                            int32_t start_pos);
+
+    // Run one native MTP (blk.40) step at `mtp_pos` using `token_id` and `h_in_slot` (in sc.mtp_h_in),
+    // saving next `res_hc` into `h_out_slot` (in sc.mtp_h_in) and writing final hidden state into `sc.final_hidden[0]`.
+    // Returns top-1 and (optionally) top-2 token IDs + probabilities using shortlisted or full lm_head.
+    bool mtp_draft_step(int32_t token_id,
+                        int32_t mtp_pos,
+                        int32_t h_in_slot,
+                        int32_t h_out_slot,
+                        int32_t* out_top1,
+                        int32_t* out_top2 = nullptr,
+                        float* out_top1_prob = nullptr,
+                        float* out_top2_prob = nullptr);
+
+    // Accessors
+    VkRuntime&        vk_rt() { return rt_; }
+    VkKernelDispatch& vk_dispatch() { return vk_; }
+    const Qwen4Weights& weights() const { return weights_; }
+    const Qwen4Config&  config() const { return weights_.cfg; }
+    Qwen4Scratch&       scratch() { return scratch_; }
+    const RuntimeOptions& options() const { return opts_; }
+    PleEngramEngine&    ple() { return ple_; }
+    const Qwen4Tokenizer& tokenizer() const { return tokenizer_; }
+    ShortlistLmHead&    shortlist() { return shortlist_; }
+    CsvSvdLmHead&       csv_svd() { return csv_svd_; }
+    VkCommandBuffer     work_cb() const { return work_cb_; }
+
+    int32_t current_pos() const { return cur_pos_; }
+    void    set_current_pos(int32_t p) { cur_pos_ = p; }
+    int32_t mtp_kv_pos() const { return mtp_kv_pos_; }
+    void    set_mtp_kv_pos(int32_t p) { mtp_kv_pos_ = p; }
+
+    // Optional external GGUF override for blk.40.* MTP weights (e.g. external fine-tuned MTP rollout patch).
+    // Call before init(). Replaces matching blk.40.* (or blk.0.*) tensors without touching trunk weights.
+    void               set_mtp_override_path(const std::string& path) { mtp_override_path_ = path; }
+    const std::string& mtp_override_path() const { return mtp_override_path_; }
+
+    // Multi-turn GPU-resident Prefix State Cache (~1 ms save/restore via GPU cmd_copy_f32, zero CPU WC reads!).
+    // Saves 30x GDN states + 30x GDN conv1d + blk.1 PLE conv_hist + PLE prev window at cur_pos_.
+    void    save_prefix_checkpoint();
+    // Finds longest valid checkpoint strictly shorter than n_prompt matching both active GPU KV and prompt_tokens,
+    // restores recurrent/PLE states on GPU, and returns restored prefix length (0 on miss).
+    int32_t try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt);
+    void    clear_prefix_cache();
+
+    bool    hadamard_attn() const { return hadamard_attn_; }
+    bool    hadamard_moe_in() const { return hadamard_moe_in_; }
+
+    // Record a single trunk layer (shared by prefill, single-token pre-recorded CB, and verify).
+    void record_layer(VkCommandBuffer cb,
+                      const Qwen4LayerWeights& lw,
+                      uint32_t start_pos,
+                      uint32_t batch,
+                      bool use_ctrl_block,
+                      bool is_mtp,
+                      bool is_tree_verify);
+
+    void record_prerecorded_single_cb();
+
+private:
+    RuntimeOptions   opts_{};
+    VkRuntime        rt_{};
+    Qwen4Weights     weights_{};
+    Qwen4Scratch     scratch_{};
+    VkKernelDispatch vk_{};
+    PleEngramEngine  ple_{};
+    Qwen4Tokenizer   tokenizer_{};
+    ShortlistLmHead  shortlist_{};
+    CsvSvdLmHead     csv_svd_{};
+
+    VkCommandBuffer  work_cb_         = VK_NULL_HANDLE;
+    VkCommandBuffer  single_cb_       = VK_NULL_HANDLE;
+    VkCommandBuffer  single_nolm_cb_  = VK_NULL_HANDLE;
+    VkCommandBuffer  verify_cb_[4]    = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}; // K=2,3,4,5
+    bool             single_cb_valid_ = false;
+    bool             initialized_     = false;
+
+    int32_t          cur_pos_         = 0;
+    int32_t          mtp_kv_pos_      = 0;
+    bool             hadamard_attn_   = false;
+    bool             hadamard_moe_in_ = false;
+    std::string      mtp_override_path_;
+
+    // GPU-resident Multi-Turn Prefix State Cache (up to 4 full independent slots: QSA+MTP KV & Indexer + GDN + PLE!)
+    // Lazy per-slot QSA GPU backup buffers (~1.59 GiB/slot @ 64K ctx) via vkCmdCopyBuffer (~10-15 ms @ 32K tok, zero CPU WC reads!).
+    static constexpr int32_t kMaxPrefixCheckpoints = 4;
+    struct PrefixCheckpoint {
+        bool                   valid           = false;
+        uint64_t               lru_tick        = 0;
+        uint32_t               hit_count       = 0;
+        std::vector<int32_t>   tokens;
+        std::array<int32_t, 2> ple_prev_window = {-1, -1};
+        int32_t                mtp_kv_pos      = 0;
+        uint64_t               gpu_base_bda    = 0; // GDN + PLE state slice inside prefix_state_pool_
+        VkBufferRef            qsa_buf{};           // Lazy GPU-only backup of QSA + MTP KV & Lightning Indexer caches
+    };
+    VkBufferRef          prefix_state_pool_{};
+    size_t               prefix_slot_bytes_  = 0;
+    size_t               prefix_qsa_bytes_   = 0;
+    int32_t              prefix_max_slots_   = kMaxPrefixCheckpoints;
+    int32_t              high_water_pos_     = 0;
+    uint32_t             ple_conv_floats_    = 0;
+    uint32_t             gdn_conv_floats_    = 0;
+    uint32_t             gdn_rec_floats_     = 0;
+    uint64_t             prefix_lru_tick_    = 0;
+    std::vector<size_t>  qsa_k_off_;
+    std::vector<size_t>  qsa_v_off_;
+    std::vector<size_t>  qsa_raw_off_;
+    std::vector<size_t>  qsa_pool_off_;
+    std::array<PrefixCheckpoint, kMaxPrefixCheckpoints> prefix_ckpts_{};
+    std::vector<int32_t> active_kv_tokens_; // exact tokens[0..cur_pos_-1] currently in live QSA KV cache
+
+    // Host snapshots for zero-bug speculative rollback of tiny states (PLE prev/conv + GDN conv)
+    std::array<int32_t, 2> ple_prev_snap_ = {-1, -1};
+    std::vector<float>     ple_conv_backup_;              // [9 * 8192] = 288 KB
+    std::vector<float>     gdn_conv_backup_;              // [30 * 3 * 8192] = 2.9 MB
+    std::vector<uint16_t>  qsa_k_tmp_;                    // scratch for compacting accepted tree KV cells
+    std::vector<uint16_t>  qsa_v_tmp_;
+    std::vector<uint16_t>  qsa_idx_tmp_;
+    std::vector<float>     cpu_shortlist_logits_;
+};
+
+// ============================================================================
+// Native Embedded MTP Speculator (Chain D=2..4 & 5-Node Width-2 Depth-3 Tree)
+// Implemented in src/mtp_speculator.cpp
+// ============================================================================
+struct MtpStats {
+    int64_t rounds          = 0;
+    int64_t drafted_tokens  = 0;
+    int64_t accepted_tokens = 0; // draft tokens accepted (excl. bonus token)
+    int64_t emitted_tokens  = 0; // total tokens emitted (accepted + 1 bonus per round)
+    double  draft_ms        = 0.0;
+    double  verify_ms       = 0.0;
+    double  commit_ms       = 0.0;
+
+    double accept_rate() const {
+        return drafted_tokens > 0 ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens) : 0.0;
+    }
+    double mean_accept_len() const {
+        return rounds > 0 ? static_cast<double>(emitted_tokens) / static_cast<double>(rounds) : 0.0;
+    }
+};
+
+class MtpSpeculator {
+public:
+    explicit MtpSpeculator(Qwen4Runner* runner) : runner_(runner) {}
+
+    void reset_stats() {
+        stats_      = {};
+        ema_accept_ = 0.55f;
+        cur_depth_  = 0;
+    }
+    const MtpStats& stats() const { return stats_; }
+
+    void set_adaptive_depth(bool enabled, int32_t max_depth = 4) {
+        adaptive_depth_ = enabled;
+        max_depth_      = std::max<int32_t>(1, std::min<int32_t>(4, max_depth));
+    }
+    bool    adaptive_depth() const { return adaptive_depth_; }
+    int32_t current_depth() const { return cur_depth_; }
+
+    // Execute one speculative round starting from `cur_token` at sequence position `pos`.
+    // Emits 1..(depth+1) verified tokens into `out_tokens[0..max_out-1]` (strictly lossless under greedy or stochastic).
+    // Returns number of emitted tokens (>=1), or <0 on error.
+    int32_t step(int32_t cur_token,
+                 int32_t pos,
+                 const strix_gen_params_t& gen,
+                 uint64_t* rng_state,
+                 int32_t* out_tokens,
+                 int32_t max_out,
+                 float* out_first_logits = nullptr);
+
+private:
+    int32_t step_chain(int32_t cur_token,
+                       int32_t pos,
+                       const strix_gen_params_t& gen,
+                       uint64_t* rng_state,
+                       int32_t* out_tokens,
+                       int32_t max_out,
+                       float* out_first_logits);
+
+    int32_t step_tree5(int32_t cur_token,
+                       int32_t pos,
+                       const strix_gen_params_t& gen,
+                       uint64_t* rng_state,
+                       int32_t* out_tokens,
+                       int32_t max_out,
+                       float* out_first_logits);
+
+    Qwen4Runner* runner_         = nullptr;
+    MtpStats     stats_{};
+    bool         adaptive_depth_ = false;
+    int32_t      max_depth_      = 4;
+    int32_t      cur_depth_      = 0;
+    float        ema_accept_     = 0.55f;
+};
+
+// High-level facade wrapping Qwen4Runner + MtpSpeculator (backing strix_engine_t in strix_c_api.cpp)
+struct StrixEngineImpl {
+    using RoundFlushCb = void(*)(void*);
+
+    Qwen4Runner   runner;
+    MtpSpeculator speculator{&runner};
+    uint64_t      rng_state           = 0x9E3779B97F4A7C15ULL;
+    bool          enable_prefix_cache = false;
+    int32_t       last_cache_n        = 0;
+    RoundFlushCb  round_flush_cb      = nullptr;
+    void*         round_flush_ud      = nullptr;
+
+    int32_t generate(const int32_t* prompt_tokens,
+                     int32_t n_prompt,
+                     const strix_gen_params_t& gen,
+                     strix_token_cb_t callback,
+                     void* user_data,
+                     strix_metrics_t* out_metrics);
+};
+
+} // namespace strix

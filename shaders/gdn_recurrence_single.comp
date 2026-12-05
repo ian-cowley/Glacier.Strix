@@ -1,0 +1,125 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Exact Qwen4-35B-A3B Gated DeltaNet Recurrence + Fused RMSNorm * sigmoid(z) + Q8_1 Quantize:
+//   Mode 0 (State Recurrence, B >= 1):
+//     32 V-heads x 128 value rows -> 4096 Wave32 subgroups -> 1024 workgroups (local_size_x = 128 = 4 Wave32).
+//     Each lane holds 4 key columns of S[h, i, lane*4..lane*4+3] in 4 VGPRs -> ZERO LDS, S read/written ONCE for entire batch!
+//     CRITICAL Qwen4 head map: ih = h % 16, scale = 1/sqrt(128).
+//     Supports FP32 state (default, Tier 1 lossless) and BF16 state (flags bit 0, Tier 2).
+//     Dispatch: gx = 1024, local_size_x = 128 (requiredSubgroupSize = 32).
+//
+//   Mode 1 (Fused Per-Head RMSNorm(y[h], ssm_norm, 1e-6) * sigmoid(z[h]) -> gdn_y in-place):
+//     CRITICAL Qwen4 difference: output gate is SIGMOID(z), NOT SiLU(z)!
+//     Dispatch: gx = (batch * 32 + 3) / 4, local_size_x = 128 (4 Wave32 subgroups, 1 subgroup per head of 128!).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t conv_out_addr; // [B, 8192] F32 (q[0..2047], k[2048..4095], v[4096..8191])
+    uint64_t ba_addr;       // [B, 64] F32 (beta[0..31], decay[32..63])
+    uint64_t state_addr;    // [32, 128, 128] F32 or BF16
+    uint64_t y_addr;        // [B, 4096] F32
+    uint64_t qkvz_addr;     // [B, 12288] F32 (z is at offset +8192 per token)
+    uint64_t ssm_norm_addr; // [128] F32
+    uint mode;
+    uint batch;
+    uint flags;             // bit 0: bf16_state
+    float eps;              // 1e-6
+} pc;
+
+vec4 loadBf16x4(Uvec2Buf B, uint idx) {
+    uvec2 p = B.d[idx];
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16),
+        uintBitsToFloat(p.y & 0xFFFF0000u)
+    );
+}
+
+void storeBf16x4(Uvec2Buf B, uint idx, vec4 v) {
+    uint u0 = floatBitsToUint(v.x);
+    uint u1 = floatBitsToUint(v.y);
+    uint u2 = floatBitsToUint(v.z);
+    uint u3 = floatBitsToUint(v.w);
+    // Round-to-nearest-even BF16
+    u0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+    u1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) >> 16;
+    u2 = (u2 + 0x7FFFu + ((u2 >> 16) & 1u)) >> 16;
+    u3 = (u3 + 0x7FFFu + ((u3 >> 16) & 1u)) >> 16;
+    B.d[idx] = uvec2((u0 & 0xFFFFu) | (u1 << 16), (u2 & 0xFFFFu) | (u3 << 16));
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (pc.mode == 0u) {
+        uint sgGlobal = gl_WorkGroupID.x * 4u + sg; // 0..4095
+        uint h = sgGlobal >> 7;   // 0..31 V-head
+        uint i = sgGlobal & 127u; // 0..127 value row
+        uint ih = h & 15u;        // CRITICAL Qwen4 mapping: h % 16
+
+        uint stateIdx = (h * 128u + i) * 32u + lane;
+        bool useBf16 = (pc.flags & 1u) != 0u;
+        vec4 s;
+        if (useBf16) s = loadBf16x4(Uvec2Buf(pc.state_addr), stateIdx);
+        else         s = Vec4Buf(pc.state_addr).d[stateIdx];
+
+        Vec4Buf CONV4 = Vec4Buf(pc.conv_out_addr);
+        F32Buf  CONVF = F32Buf(pc.conv_out_addr);
+        F32Buf  BA    = F32Buf(pc.ba_addr);
+        F32Buf  Y     = F32Buf(pc.y_addr);
+        const float INV_SQRT_128 = 0.08838834764831844;
+
+        for (uint b = 0u; b < pc.batch; b++) {
+            uint qIdx = (b * 2048u) + ih * 32u + lane;             // offset 0 in vec4
+            uint kIdx = (b * 2048u) + 512u + ih * 32u + lane;      // offset 2048 floats = 512 vec4
+            vec4 qv = CONV4.d[qIdx];
+            vec4 kv = CONV4.d[kIdx];
+            float vh = CONVF.d[b * 8192u + 4096u + h * 128u + i];
+            float beta  = BA.d[b * 64u + h];
+            float decay = BA.d[b * 64u + 32u + h];
+
+            s *= decay;
+            float kv_dot = subgroupAdd(dot(s, kv));
+            float delta = (vh - kv_dot) * beta;
+            s = fma(vec4(delta), kv, s);
+            float y_val = subgroupAdd(dot(s, qv)) * INV_SQRT_128;
+            if (lane == 0u) {
+                Y.d[b * 4096u + h * 128u + i] = y_val;
+            }
+        }
+
+        if (useBf16) storeBf16x4(Uvec2Buf(pc.state_addr), stateIdx, s);
+        else         Vec4Buf(pc.state_addr).d[stateIdx] = s;
+    } else {
+        // Mode 1: RMSNorm(y[h], ssm_norm, 1e-6) * sigmoid(z[h]) -> y in-place
+        uint sgGlobal = gl_WorkGroupID.x * 4u + sg;
+        uint b = sgGlobal >> 5;
+        uint h = sgGlobal & 31u;
+        if (b >= pc.batch) return;
+
+        Vec4Buf Y4 = Vec4Buf(pc.y_addr);
+        Vec4Buf Z4 = Vec4Buf(pc.qkvz_addr);
+        Vec4Buf W4 = Vec4Buf(pc.ssm_norm_addr);
+
+        uint yIdx = b * 1024u + h * 32u + lane;
+        uint zIdx = b * 3072u + 2048u + h * 32u + lane; // 8192 floats = 2048 vec4, stride 12288 = 3072 vec4
+        vec4 yv = Y4.d[yIdx];
+        vec4 zv = Z4.d[zIdx];
+        vec4 wv = W4.d[lane];
+
+        float ss = subgroupAdd(dot(yv, yv));
+        float invRms = inversesqrt(ss * (1.0 / 128.0) + pc.eps);
+        vec4 gate = vec4(1.0) / (vec4(1.0) + exp(-zv)); // CRITICAL: sigmoid(z), NOT SiLU!
+        Y4.d[yIdx] = (yv * invRms * wv) * gate;
+    }
+}

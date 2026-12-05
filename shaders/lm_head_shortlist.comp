@@ -1,0 +1,81 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Wave32 BDA Contiguous Shortlist LM Head (16,384 x 2,048 Q4_K -> ~18.9 MB -> ~197 us on 890M!).
+// Used for zero-sync single-CB MTP draft steps.
+// Dispatch: gx = (n_shortlist + 3) / 4, gy = 1, gz = 1, local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;       // [n_shortlist, d_model] Q4_K
+    uint64_t xq_addr;      // [d_model/4] uint32
+    uint64_t xds_addr;     // [d_model/32] vec2
+    uint64_t out_addr;     // [n_shortlist] F32
+    uint K;                // 2048
+    uint N;                // n_shortlist (e.g. 16384)
+} pc;
+
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMin(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = gl_WorkGroupID.x * 4u + warp;
+    if (row >= pc.N) return;
+
+    uint nb = pc.K >> 8;
+    U32Buf W = U32Buf(pc.w_addr + uint64_t(row) * uint64_t(nb) * 144ul);
+    U32Buf XQ = U32Buf(pc.xq_addr);
+    Vec2Buf XDS = Vec2Buf(pc.xds_addr);
+
+    uint g = lane >> 3;
+    uint lb4 = lane & 7u;
+    float acc = 0.0;
+
+    for (uint blk = 0u; blk < nb; blk++) {
+        uint wi = blk * 36u;
+        vec2 dm = unpackHalf2x16(W.d[wi]);
+        uint s0 = W.d[wi + 1u], s1 = W.d[wi + 2u], s2 = W.d[wi + 3u];
+        float sc0, m0, sc1, m1;
+        scaleMin(2u * g, s0, s1, s2, sc0, m0);
+        scaleMin(2u * g + 1u, s0, s1, s2, sc1, m1);
+
+        uint q = W.d[wi + 4u + lane];
+        int ql = int(q & 0x0F0F0F0Fu);
+        int qh = int((q >> 4) & 0x0F0F0F0Fu);
+        uint xblk = blk * 8u + g * 2u;
+        uint xb = xblk * 8u + lb4;
+        vec2 ds0 = XDS.d[xblk];
+        vec2 ds1 = XDS.d[xblk + 1u];
+        int il = dotPacked4x8EXT(ql, int(XQ.d[xb]));
+        int ih = dotPacked4x8EXT(qh, int(XQ.d[xb + 8u]));
+        acc += dm.x * (sc0 * ds0.x * float(il) + sc1 * ds1.x * float(ih));
+        if (lb4 == 0u) acc -= dm.y * (m0 * ds0.y + m1 * ds1.y);
+    }
+
+    float s = subgroupAdd(acc);
+    if (lane == 0u) {
+        F32Buf OUT = F32Buf(pc.out_addr);
+        OUT.d[row] = s;
+    }
+}

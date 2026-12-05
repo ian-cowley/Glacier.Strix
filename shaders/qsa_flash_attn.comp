@@ -1,0 +1,233 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Turbo Qwen4-35B-A3B QSA Sparse/Dense FlashAttention + Fused * sigmoid(Gate) (Phase 4A):
+//   GQA 16 Q heads / 2 KV heads (8:1), head_dim = 256, kq_scale = 1/sqrt(256) = 0.0625.
+//   Vectorized 128-bit uvec4 FP16 KV loads (8 FP16 dims in ONE instruction!).
+//   Two specialized modes via GQA_SHARED:
+//     GQA_SHARED == 0 (B < 8, decode & verify, local_size_x = 128, gx = batch * 16):
+//       1 WG per (tok, q_head), 4 Wave32 split-KV + LDS online-softmax merge -> 100% CU utilization!
+//     GQA_SHARED == 1 (B >= 8, prefill, local_size_x = 256, gx = batch * 2):
+//       1 WG per (tok, kv_head), 8 Wave32 subgroups = all 8 GQA Q heads sharing K & V tiles in LDS!
+//       Cuts KV cache memory bandwidth by 8x on B=256 prefill!
+layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint GQA_SHARED = 0u;
+layout(constant_id = 1) const uint WG_SIZE = 128u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;           // [B, 16, 256] F32
+    uint64_t q_gate_addr;      // [B, 16, 256] F32
+    uint64_t k_cache_addr;     // [max_seq, 2, 256] F16
+    uint64_t v_cache_addr;     // [max_seq, 2, 256] F16
+    uint64_t sel_cells_addr;   // [B, 2051] uint32
+    uint64_t sel_count_addr;   // [B] uint32
+    uint64_t attn_out_addr;    // [B, 16, 256] F32
+    uint64_t ctrl_addr;        // StepControlBlock (when flags bit 0 == 1)
+    uint64_t tree_parents_addr;// [K] int32 (when flags bit 2 == 1)
+    uint start_pos;
+    uint batch;
+    uint flags;                // bit 0: use_ctrl, bit 1: is_mtp_ctrl, bit 2: is_tree_verify
+} pc;
+
+// Split-KV LDS (GQA_SHARED == 0)
+shared float sMax[4];
+shared float sSum[4];
+shared float sAcc[4][256];
+
+// 8:1 GQA-Shared KV tile LDS (GQA_SHARED == 1): 8 cells x 32 uvec4 (256 FP16) = 4 KB each
+shared uvec4 sK[8][32];
+shared uvec4 sV[8][32];
+
+void unpackF16x8(uvec4 p, out vec4 a, out vec4 b) {
+    vec2 h0 = unpackHalf2x16(p.x);
+    vec2 h1 = unpackHalf2x16(p.y);
+    vec2 h2 = unpackHalf2x16(p.z);
+    vec2 h3 = unpackHalf2x16(p.w);
+    a = vec4(h0, h1);
+    b = vec4(h2, h3);
+}
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    const float KQ_SCALE = 0.0625; // 1.0 / sqrt(256.0)
+
+    uint basePos = pc.start_pos;
+    if ((pc.flags & 1u) != 0u) {
+        U32Buf CTRL = U32Buf(pc.ctrl_addr);
+        basePos = ((pc.flags & 2u) != 0u) ? CTRL.d[6] : CTRL.d[0];
+    }
+
+    if (GQA_SHARED != 0u) {
+        // 8:1 GQA-Shared Mode (256 threads = 8 Wave32 subgroups, 1 WG per (tok, kvH))
+        uint wg = gl_WorkGroupID.x;
+        uint tok = wg >> 1;
+        uint kvH = wg & 1u;
+        if (tok >= pc.batch) return;
+
+        uint qh = kvH * 8u + sg; // 0..7 or 8..15
+        uint kvLen = basePos + tok + 1u;
+
+        U32Buf SCNT = U32Buf(pc.sel_count_addr);
+        U32Buf CELLS = U32Buf(pc.sel_cells_addr);
+        uint selCount = SCNT.d[tok];
+        bool isSparse = (selCount > 0u);
+        uint nSteps = isSparse ? selCount : kvLen;
+        uint cOff = tok * 2051u;
+
+        Vec4Buf Q4 = Vec4Buf(pc.q_addr);
+        uint qBase4 = (tok * 16u + qh) * 64u + lane * 2u;
+        vec4 q0 = Q4.d[qBase4 + 0u];
+        vec4 q1 = Q4.d[qBase4 + 1u];
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        float mVal = -1e30;
+        float lVal = 0.0;
+
+        Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
+        Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+
+        for (uint s0 = 0u; s0 < nSteps; s0 += 8u) {
+            uint tileLen = min(8u, nSteps - s0);
+            // Each of the 8 subgroups cooperatively loads 1 KV cell (32 uvec4 = 256 FP16)!
+            if (sg < tileLen) {
+                uint cell = isSparse ? CELLS.d[cOff + s0 + sg] : (s0 + sg);
+                uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
+                sK[sg][lane] = KC4.d[kvBase4];
+                sV[sg][lane] = VC4.d[kvBase4];
+            }
+            barrier();
+
+            for (uint ts = 0u; ts < tileLen; ts++) {
+                vec4 k0, k1, v0, v1;
+                unpackF16x8(sK[ts][lane], k0, k1);
+                float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * KQ_SCALE;
+                float mNew = max(mVal, score);
+                float alpha = exp(mVal - mNew);
+                float w = exp(score - mNew);
+                lVal = lVal * alpha + w;
+                unpackF16x8(sV[ts][lane], v0, v1);
+                acc0 = fma(vec4(w), v0, acc0 * alpha);
+                acc1 = fma(vec4(w), v1, acc1 * alpha);
+                mVal = mNew;
+            }
+            barrier();
+        }
+
+        float invL = 1.0 / max(lVal, 1e-30);
+        Vec4Buf GATE4 = Vec4Buf(pc.q_gate_addr);
+        Vec4Buf OUT4  = Vec4Buf(pc.attn_out_addr);
+        vec4 g0 = vec4(1.0) / (vec4(1.0) + exp(-GATE4.d[qBase4 + 0u]));
+        vec4 g1 = vec4(1.0) / (vec4(1.0) + exp(-GATE4.d[qBase4 + 1u]));
+        OUT4.d[qBase4 + 0u] = (acc0 * invL) * g0;
+        OUT4.d[qBase4 + 1u] = (acc1 * invL) * g1;
+        return;
+    }
+
+    // Split-KV Mode (GQA_SHARED == 0: B < 8, 128 threads = 4 Wave32 subgroups, 1 WG per (tok, qh))
+    uint wg = gl_WorkGroupID.x;
+    uint tok = wg >> 4;
+    uint qh = wg & 15u;
+    if (tok >= pc.batch) return;
+
+    uint kvH = qh >> 3;
+    uint kvLen = basePos + tok + 1u;
+
+    uint treeMask = 0xFFu;
+    bool isTree = (pc.flags & 4u) != 0u;
+    if (isTree) {
+        I32Buf TP = I32Buf(pc.tree_parents_addr);
+        treeMask = (1u << tok);
+        int anc = TP.d[tok];
+        while (anc >= 0) {
+            treeMask |= (1u << uint(anc));
+            anc = TP.d[uint(anc)];
+        }
+    }
+
+    U32Buf SCNT = U32Buf(pc.sel_count_addr);
+    U32Buf CELLS = U32Buf(pc.sel_cells_addr);
+    uint selCount = SCNT.d[tok];
+    bool isSparse = (selCount > 0u);
+    uint nSteps = isSparse ? selCount : kvLen;
+    uint cOff = tok * 2051u;
+
+    Vec4Buf Q4 = Vec4Buf(pc.q_addr);
+    uint qBase4 = (tok * 16u + qh) * 64u + lane * 2u;
+    vec4 q0 = Q4.d[qBase4 + 0u];
+    vec4 q1 = Q4.d[qBase4 + 1u];
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
+    Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+
+    float mVal = -1e30;
+    float lVal = 0.0;
+
+    for (uint s = sg; s < nSteps; s += 4u) {
+        uint cell = isSparse ? CELLS.d[cOff + s] : s;
+        if (isTree && cell >= basePos) {
+            uint rel = cell - basePos;
+            if (rel >= 8u || ((treeMask & (1u << rel)) == 0u)) continue;
+        }
+        uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
+        vec4 k0, k1, v0, v1;
+        unpackF16x8(KC4.d[kvBase4], k0, k1);
+        float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * KQ_SCALE;
+
+        float mNew = max(mVal, score);
+        float alpha = exp(mVal - mNew);
+        float w = exp(score - mNew);
+        lVal = lVal * alpha + w;
+        unpackF16x8(VC4.d[kvBase4], v0, v1);
+        acc0 = fma(vec4(w), v0, acc0 * alpha);
+        acc1 = fma(vec4(w), v1, acc1 * alpha);
+        mVal = mNew;
+    }
+
+    if (lane == 0u) {
+        sMax[sg] = mVal;
+        sSum[sg] = lVal;
+    }
+    uint ldsBase = lane * 8u;
+    sAcc[sg][ldsBase + 0u] = acc0.x;
+    sAcc[sg][ldsBase + 1u] = acc0.y;
+    sAcc[sg][ldsBase + 2u] = acc0.z;
+    sAcc[sg][ldsBase + 3u] = acc0.w;
+    sAcc[sg][ldsBase + 4u] = acc1.x;
+    sAcc[sg][ldsBase + 5u] = acc1.y;
+    sAcc[sg][ldsBase + 6u] = acc1.z;
+    sAcc[sg][ldsBase + 7u] = acc1.w;
+    barrier();
+
+    float mAll = max(max(sMax[0], sMax[1]), max(sMax[2], sMax[3]));
+    float w0 = (sSum[0] > 0.0) ? exp(sMax[0] - mAll) : 0.0;
+    float w1 = (sSum[1] > 0.0) ? exp(sMax[1] - mAll) : 0.0;
+    float w2 = (sSum[2] > 0.0) ? exp(sMax[2] - mAll) : 0.0;
+    float w3 = (sSum[3] > 0.0) ? exp(sMax[3] - mAll) : 0.0;
+    float invL = 1.0 / max(w0 * sSum[0] + w1 * sSum[1] + w2 * sSum[2] + w3 * sSum[3], 1e-30);
+
+    F32Buf GATE = F32Buf(pc.q_gate_addr);
+    F32Buf OUT  = F32Buf(pc.attn_out_addr);
+    uint t = gl_LocalInvocationID.x;
+    uint oBase = (tok * 16u + qh) * 256u;
+
+    for (uint pass = 0u; pass < 2u; pass++) {
+        uint d = t + pass * 128u;
+        float val = (w0 * sAcc[0][d] + w1 * sAcc[1][d] + w2 * sAcc[2][d] + w3 * sAcc[3][d]) * invL;
+        float g = 1.0 / (1.0 + exp(-GATE.d[oBase + d]));
+        OUT.d[oBase + d] = val * g;
+    }
+}

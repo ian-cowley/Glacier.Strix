@@ -1,0 +1,1044 @@
+#include "strix/gguf.h"
+#include "strix/qwen4_model.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+#include <sstream>
+
+namespace strix {
+
+// ============================================================================
+// GGML Type Geometry
+// ============================================================================
+uint32_t ggml_type_block_size(GgmlType t) {
+    switch (t) {
+        case GgmlType::F32:
+        case GgmlType::F16:
+        case GgmlType::BF16:
+        case GgmlType::I8:
+        case GgmlType::I16:
+        case GgmlType::I32:
+        case GgmlType::I64:
+        case GgmlType::F64:     return 1;
+        case GgmlType::Q4_0:
+        case GgmlType::Q4_1:
+        case GgmlType::Q5_0:
+        case GgmlType::Q5_1:
+        case GgmlType::Q8_0:
+        case GgmlType::Q8_1:
+        case GgmlType::IQ4_NL:
+        case GgmlType::MXFP4:   return 32;
+        case GgmlType::Q2_K:
+        case GgmlType::Q3_K:
+        case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
+        case GgmlType::Q6_K:
+        case GgmlType::Q8_K:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ1_S:
+        case GgmlType::IQ1_M:
+        case GgmlType::IQ4_XS:
+        case GgmlType::TRL2:
+        case GgmlType::TRL3:    return 256;
+        default:                return 1;
+    }
+}
+
+uint32_t ggml_type_byte_size(GgmlType t) {
+    switch (t) {
+        case GgmlType::F32:     return 4;
+        case GgmlType::F16:     return 2;
+        case GgmlType::BF16:    return 2;
+        case GgmlType::I8:      return 1;
+        case GgmlType::I16:     return 2;
+        case GgmlType::I32:     return 4;
+        case GgmlType::I64:     return 8;
+        case GgmlType::F64:     return 8;
+        case GgmlType::Q4_0:    return 18;   // fp16 d + 16B qs
+        case GgmlType::Q4_1:    return 20;   // fp16 d + fp16 m + 16B qs
+        case GgmlType::Q5_0:    return 22;   // fp16 d + 4B qh + 16B qs
+        case GgmlType::Q5_1:    return 24;   // fp16 d + fp16 m + 4B qh + 16B qs
+        case GgmlType::Q8_0:    return 34;   // fp16 d + 32B qs
+        case GgmlType::Q8_1:    return 36;   // fp16 d + fp16 s + 32B qs
+        case GgmlType::Q2_K:    return 84;
+        case GgmlType::Q3_K:    return 110;
+        case GgmlType::Q4_K:    return 144;
+        case GgmlType::Q5_K:    return 176;
+        case GgmlType::Q6_K:    return 210;
+        case GgmlType::Q8_K:    return 292;
+        case GgmlType::IQ2_XXS: return 66;
+        case GgmlType::IQ2_XS:  return 74;
+        case GgmlType::IQ2_S:   return 82;
+        case GgmlType::IQ3_XXS: return 98;
+        case GgmlType::IQ3_S:   return 110;
+        case GgmlType::IQ1_S:   return 50;
+        case GgmlType::IQ1_M:   return 56;
+        case GgmlType::IQ4_NL:  return 18;
+        case GgmlType::IQ4_XS:  return 136;
+        case GgmlType::MXFP4:   return 17;
+        case GgmlType::TRL2:    return 64;
+        case GgmlType::TRL3:    return 96;
+        default:                return 0;
+    }
+}
+
+const char* ggml_type_name(GgmlType t) {
+    switch (t) {
+        case GgmlType::F32:     return "F32";
+        case GgmlType::F16:     return "F16";
+        case GgmlType::BF16:    return "BF16";
+        case GgmlType::Q4_0:    return "Q4_0";
+        case GgmlType::Q4_1:    return "Q4_1";
+        case GgmlType::Q5_0:    return "Q5_0";
+        case GgmlType::Q5_1:    return "Q5_1";
+        case GgmlType::Q8_0:    return "Q8_0";
+        case GgmlType::Q8_1:    return "Q8_1";
+        case GgmlType::Q2_K:    return "Q2_K";
+        case GgmlType::Q3_K:    return "Q3_K";
+        case GgmlType::Q4_K:    return "Q4_K";
+        case GgmlType::Q5_K:    return "Q5_K";
+        case GgmlType::Q6_K:    return "Q6_K";
+        case GgmlType::Q8_K:    return "Q8_K";
+        case GgmlType::IQ4_NL:  return "IQ4_NL";
+        case GgmlType::IQ4_XS:  return "IQ4_XS";
+        case GgmlType::IQ2_XXS: return "IQ2_XXS";
+        case GgmlType::IQ2_XS:  return "IQ2_XS";
+        case GgmlType::IQ2_S:   return "IQ2_S";
+        case GgmlType::IQ3_XXS: return "IQ3_XXS";
+        case GgmlType::IQ3_S:   return "IQ3_S";
+        case GgmlType::MXFP4:   return "MXFP4";
+        case GgmlType::TRL2:    return "TRL2";
+        case GgmlType::TRL3:    return "TRL3";
+        default:                return "UNKNOWN";
+    }
+}
+
+size_t ggml_row_bytes(GgmlType t, uint64_t ne0) {
+    const uint64_t bs = ggml_type_block_size(t);
+    const uint64_t ts = ggml_type_byte_size(t);
+    return static_cast<size_t>(((ne0 + bs - 1) / bs) * ts);
+}
+
+size_t ggml_tensor_bytes(GgmlType t, uint64_t ne0, uint64_t ne1, uint64_t ne2, uint64_t ne3) {
+    return ggml_row_bytes(t, ne0) * static_cast<size_t>(ne1) * static_cast<size_t>(ne2) * static_cast<size_t>(ne3);
+}
+
+// ============================================================================
+// GgufArchive (mmap GGUF v3 parser)
+// ============================================================================
+namespace {
+
+class ByteReader {
+public:
+    ByteReader(const uint8_t* base, size_t len) : base_(base), len_(len) {}
+
+    size_t pos() const { return pos_; }
+    bool ok() const { return ok_; }
+
+    template <typename T>
+    T read() {
+        T val{};
+        if (!ok_ || pos_ + sizeof(T) > len_) {
+            ok_ = false;
+            return val;
+        }
+        std::memcpy(&val, base_ + pos_, sizeof(T));
+        pos_ += sizeof(T);
+        return val;
+    }
+
+    std::string read_string() {
+        uint64_t n = read<uint64_t>();
+        if (!ok_ || n > (64ULL * 1024ULL * 1024ULL) || pos_ + n > len_) {
+            ok_ = false;
+            return {};
+        }
+        std::string s(reinterpret_cast<const char*>(base_ + pos_), static_cast<size_t>(n));
+        pos_ += static_cast<size_t>(n);
+        return s;
+    }
+
+    void skip(size_t n) {
+        if (!ok_ || pos_ + n > len_) {
+            ok_ = false;
+            return;
+        }
+        pos_ += n;
+    }
+
+private:
+    const uint8_t* base_;
+    size_t         len_;
+    size_t         pos_ = 0;
+    bool           ok_  = true;
+};
+
+void skip_gguf_val(ByteReader& r, uint32_t vtype) {
+    switch (vtype) {
+        case 0: case 1: case 7: r.skip(1); break;
+        case 2: case 3:         r.skip(2); break;
+        case 4: case 5: case 6: r.skip(4); break;
+        case 10: case 11: case 12: r.skip(8); break;
+        case 8: (void)r.read_string(); break;
+        case 9: {
+            uint32_t et = r.read<uint32_t>();
+            uint64_t cnt = r.read<uint64_t>();
+            if (et == 8 || et == 9) {
+                for (uint64_t i = 0; i < cnt && r.ok(); ++i) skip_gguf_val(r, et);
+            } else {
+                size_t esz = (et == 0 || et == 1 || et == 7) ? 1 :
+                             (et == 2 || et == 3) ? 2 :
+                             (et == 4 || et == 5 || et == 6) ? 4 : 8;
+                r.skip(static_cast<size_t>(cnt) * esz);
+            }
+            break;
+        }
+        default: break;
+    }
+}
+
+bool read_gguf_kv(ByteReader& r, uint32_t vtype, GgufKvValue& out) {
+    switch (vtype) {
+        case 0:  out = static_cast<uint64_t>(r.read<uint8_t>());  return r.ok();
+        case 1:  out = static_cast<int64_t>(r.read<int8_t>());    return r.ok();
+        case 2:  out = static_cast<uint64_t>(r.read<uint16_t>()); return r.ok();
+        case 3:  out = static_cast<int64_t>(r.read<int16_t>());   return r.ok();
+        case 4:  out = static_cast<uint64_t>(r.read<uint32_t>()); return r.ok();
+        case 5:  out = static_cast<int64_t>(r.read<int32_t>());   return r.ok();
+        case 6:  out = static_cast<double>(r.read<float>());      return r.ok();
+        case 7:  out = (r.read<uint8_t>() != 0);                  return r.ok();
+        case 8:  out = r.read_string();                           return r.ok();
+        case 10: out = r.read<uint64_t>();                        return r.ok();
+        case 11: out = r.read<int64_t>();                         return r.ok();
+        case 12: out = r.read<double>();                          return r.ok();
+        case 9: {
+            uint32_t et = r.read<uint32_t>();
+            uint64_t cnt = r.read<uint64_t>();
+            if (!r.ok()) return false;
+            switch (et) {
+                case 4: {
+                    std::vector<uint32_t> v(static_cast<size_t>(cnt));
+                    for (uint64_t i = 0; i < cnt; ++i) v[i] = r.read<uint32_t>();
+                    out = std::move(v);
+                    return r.ok();
+                }
+                case 10: {
+                    std::vector<uint64_t> v(static_cast<size_t>(cnt));
+                    for (uint64_t i = 0; i < cnt; ++i) v[i] = r.read<uint64_t>();
+                    out = std::move(v);
+                    return r.ok();
+                }
+                case 5: {
+                    std::vector<int32_t> v(static_cast<size_t>(cnt));
+                    for (uint64_t i = 0; i < cnt; ++i) v[i] = r.read<int32_t>();
+                    out = std::move(v);
+                    return r.ok();
+                }
+                case 6: {
+                    std::vector<float> v(static_cast<size_t>(cnt));
+                    for (uint64_t i = 0; i < cnt; ++i) v[i] = r.read<float>();
+                    out = std::move(v);
+                    return r.ok();
+                }
+                case 7: {
+                    std::vector<bool> v(static_cast<size_t>(cnt));
+                    for (uint64_t i = 0; i < cnt; ++i) v[i] = (r.read<uint8_t>() != 0);
+                    out = std::move(v);
+                    return r.ok();
+                }
+                case 8: {
+                    std::vector<std::string> v;
+                    v.reserve(static_cast<size_t>(cnt));
+                    for (uint64_t i = 0; i < cnt && r.ok(); ++i) v.push_back(r.read_string());
+                    out = std::move(v);
+                    return r.ok();
+                }
+                default: {
+                    // Fallback: read numeric array as uint64 or skip
+                    for (uint64_t i = 0; i < cnt && r.ok(); ++i) skip_gguf_val(r, et);
+                    out = uint64_t{0};
+                    return r.ok();
+                }
+            }
+        }
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+GgufArchive::~GgufArchive() {
+    close();
+}
+
+GgufArchive::GgufArchive(GgufArchive&& other) noexcept
+    : files_(std::move(other.files_)),
+      tensors_(std::move(other.tensors_)),
+      tensor_index_(std::move(other.tensor_index_)),
+      kv_(std::move(other.kv_)) {}
+
+GgufArchive& GgufArchive::operator=(GgufArchive&& other) noexcept {
+    if (this != &other) {
+        close();
+        files_        = std::move(other.files_);
+        tensors_      = std::move(other.tensors_);
+        tensor_index_ = std::move(other.tensor_index_);
+        kv_           = std::move(other.kv_);
+    }
+    return *this;
+}
+
+void GgufArchive::close() {
+    for (auto& f : files_) {
+        if (f.mmap_base && f.mmap_base != MAP_FAILED && f.file_size > 0) {
+            munmap(f.mmap_base, f.file_size);
+        }
+        if (f.fd >= 0) {
+            ::close(f.fd);
+        }
+    }
+    files_.clear();
+    tensors_.clear();
+    tensor_index_.clear();
+    kv_.clear();
+}
+
+bool GgufArchive::open(const std::string& path, std::string* err) {
+    close();
+    return parse_file(path, /*load_metadata=*/true, /*overwrite_tensors=*/true, /*random_access=*/false, err);
+}
+
+bool GgufArchive::attach_shard(const std::string& path,
+                               bool overwrite_tensors,
+                               bool random_access,
+                               std::string* err) {
+    return parse_file(path, /*load_metadata=*/false, overwrite_tensors, random_access, err);
+}
+
+bool GgufArchive::parse_file(const std::string& path,
+                             bool load_metadata,
+                             bool overwrite_tensors,
+                             bool random_access,
+                             std::string* err) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err) *err = "Failed to open GGUF file: " + path;
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 24) {
+        ::close(fd);
+        if (err) *err = "Invalid GGUF file size: " + path;
+        return false;
+    }
+
+    size_t fsize = static_cast<size_t>(st.st_size);
+    void* base = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) {
+        ::close(fd);
+        if (err) *err = "mmap failed for GGUF file: " + path;
+        return false;
+    }
+    madvise(base, fsize, random_access ? MADV_RANDOM : MADV_SEQUENTIAL);
+
+    GgufMappedFile mf{};
+    mf.path      = path;
+    mf.fd        = fd;
+    mf.mmap_base = static_cast<uint8_t*>(base);
+    mf.file_size = fsize;
+
+    ByteReader r(mf.mmap_base, mf.file_size);
+    uint32_t magic = r.read<uint32_t>();
+    if (magic != 0x46554747u) { // "GGUF"
+        munmap(base, fsize);
+        ::close(fd);
+        if (err) *err = "Invalid GGUF magic in: " + path;
+        return false;
+    }
+
+    mf.version      = r.read<uint32_t>();
+    mf.tensor_count = r.read<uint64_t>();
+    mf.kv_count     = r.read<uint64_t>();
+    mf.alignment    = 32;
+
+    for (uint64_t i = 0; i < mf.kv_count && r.ok(); ++i) {
+        std::string key = r.read_string();
+        uint32_t vtype  = r.read<uint32_t>();
+        if (key == "general.alignment") {
+            GgufKvValue av;
+            if (read_gguf_kv(r, vtype, av)) {
+                if (auto* u = std::get_if<uint64_t>(&av)) mf.alignment = static_cast<uint32_t>(*u);
+                if (load_metadata) kv_[key] = std::move(av);
+            }
+        } else if (load_metadata) {
+            GgufKvValue val;
+            if (!read_gguf_kv(r, vtype, val)) {
+                munmap(base, fsize);
+                ::close(fd);
+                if (err) *err = "Failed reading GGUF KV key: " + key;
+                return false;
+            }
+            kv_[std::move(key)] = std::move(val);
+        } else {
+            skip_gguf_val(r, vtype);
+        }
+    }
+
+    std::vector<GgufTensorInfo> file_tensors;
+    file_tensors.reserve(static_cast<size_t>(mf.tensor_count));
+    const int file_idx = static_cast<int>(files_.size());
+
+    for (uint64_t i = 0; i < mf.tensor_count && r.ok(); ++i) {
+        GgufTensorInfo ti{};
+        ti.name   = r.read_string();
+        ti.n_dims = r.read<uint32_t>();
+        for (uint32_t d = 0; d < ti.n_dims && d < 4; ++d) {
+            ti.ne[d] = r.read<uint64_t>();
+        }
+        for (uint32_t d = 4; d < ti.n_dims; ++d) {
+            (void)r.read<uint64_t>();
+        }
+        ti.type     = static_cast<GgmlType>(r.read<uint32_t>());
+        ti.offset   = r.read<uint64_t>();
+        ti.file_idx = file_idx;
+        ti.byte_size = ggml_tensor_bytes(ti.type, ti.ne[0], ti.ne[1], ti.ne[2], ti.ne[3]);
+        file_tensors.push_back(std::move(ti));
+    }
+
+    if (!r.ok()) {
+        munmap(base, fsize);
+        ::close(fd);
+        if (err) *err = "Truncated or malformed GGUF header in: " + path;
+        return false;
+    }
+
+    const uint64_t align = std::max<uint32_t>(mf.alignment, 1);
+    mf.data_offset = (r.pos() + align - 1) & ~(align - 1);
+
+    for (auto& ti : file_tensors) {
+        const uint64_t abs_off = mf.data_offset + ti.offset;
+        if (abs_off + ti.byte_size > mf.file_size) {
+            munmap(base, fsize);
+            ::close(fd);
+            if (err) *err = "Tensor out of file bounds: " + ti.name;
+            return false;
+        }
+        ti.host_ptr = mf.mmap_base + abs_off;
+
+        auto it = tensor_index_.find(ti.name);
+        if (it != tensor_index_.end()) {
+            if (overwrite_tensors) {
+                tensors_[it->second] = std::move(ti);
+            }
+        } else {
+            size_t idx = tensors_.size();
+            tensor_index_[ti.name] = idx;
+            tensors_.push_back(std::move(ti));
+        }
+    }
+
+    files_.push_back(std::move(mf));
+    return true;
+}
+
+const GgufTensorInfo* GgufArchive::find_tensor(const std::string& name) const {
+    auto it = tensor_index_.find(name);
+    if (it == tensor_index_.end()) return nullptr;
+    return &tensors_[it->second];
+}
+
+bool GgufArchive::has_kv(const std::string& key) const {
+    return kv_.find(key) != kv_.end();
+}
+
+uint32_t GgufArchive::get_u32(const std::string& key, uint32_t def) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return def;
+    if (auto* u = std::get_if<uint64_t>(&it->second)) return static_cast<uint32_t>(*u);
+    if (auto* i = std::get_if<int64_t>(&it->second))  return static_cast<uint32_t>(*i);
+    return def;
+}
+
+int32_t GgufArchive::get_i32(const std::string& key, int32_t def) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return def;
+    if (auto* i = std::get_if<int64_t>(&it->second))  return static_cast<int32_t>(*i);
+    if (auto* u = std::get_if<uint64_t>(&it->second)) return static_cast<int32_t>(*u);
+    return def;
+}
+
+uint64_t GgufArchive::get_u64(const std::string& key, uint64_t def) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return def;
+    if (auto* u = std::get_if<uint64_t>(&it->second)) return *u;
+    if (auto* i = std::get_if<int64_t>(&it->second))  return static_cast<uint64_t>(*i);
+    return def;
+}
+
+float GgufArchive::get_f32(const std::string& key, float def) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return def;
+    if (auto* d = std::get_if<double>(&it->second)) return static_cast<float>(*d);
+    return def;
+}
+
+bool GgufArchive::get_bool(const std::string& key, bool def) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return def;
+    if (auto* b = std::get_if<bool>(&it->second)) return *b;
+    return def;
+}
+
+std::string GgufArchive::get_str(const std::string& key, const std::string& def) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return def;
+    if (auto* s = std::get_if<std::string>(&it->second)) return *s;
+    return def;
+}
+
+std::vector<uint32_t> GgufArchive::get_u32_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return {};
+    if (auto* v = std::get_if<std::vector<uint32_t>>(&it->second)) return *v;
+    if (auto* v = std::get_if<std::vector<uint64_t>>(&it->second)) {
+        std::vector<uint32_t> out(v->size());
+        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<uint32_t>((*v)[i]);
+        return out;
+    }
+    if (auto* v = std::get_if<std::vector<int32_t>>(&it->second)) {
+        std::vector<uint32_t> out(v->size());
+        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<uint32_t>((*v)[i]);
+        return out;
+    }
+    return {};
+}
+
+std::vector<uint64_t> GgufArchive::get_u64_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return {};
+    if (auto* v = std::get_if<std::vector<uint64_t>>(&it->second)) return *v;
+    if (auto* v = std::get_if<std::vector<uint32_t>>(&it->second)) {
+        std::vector<uint64_t> out(v->size());
+        for (size_t i = 0; i < v->size(); ++i) out[i] = (*v)[i];
+        return out;
+    }
+    return {};
+}
+
+std::vector<int32_t> GgufArchive::get_i32_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return {};
+    if (auto* v = std::get_if<std::vector<int32_t>>(&it->second)) return *v;
+    if (auto* v = std::get_if<std::vector<uint32_t>>(&it->second)) {
+        std::vector<int32_t> out(v->size());
+        for (size_t i = 0; i < v->size(); ++i) out[i] = static_cast<int32_t>((*v)[i]);
+        return out;
+    }
+    return {};
+}
+
+std::vector<bool> GgufArchive::get_bool_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return {};
+    if (auto* v = std::get_if<std::vector<bool>>(&it->second)) return *v;
+    return {};
+}
+
+std::vector<std::string> GgufArchive::get_str_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) return {};
+    if (auto* v = std::get_if<std::vector<std::string>>(&it->second)) return *v;
+    return {};
+}
+
+// ============================================================================
+// Qwen4-35B-A3B Weight Loader & Scratch Allocator
+// ============================================================================
+namespace {
+
+TensorRef upload_tensor(VkMegaArena& arena, const GgufArchive& arch, const std::string& name, bool required, std::string* err) {
+    const GgufTensorInfo* ti = arch.find_tensor(name);
+    if (!ti) {
+        if (required && err) *err = "Missing required GGUF tensor: " + name;
+        return {};
+    }
+    VkBufferRef buf = arena.alloc_copy(ti->host_ptr, ti->byte_size, 256);
+    if (!buf.valid()) {
+        if (err) *err = "GPU allocation failed for tensor: " + name;
+        return {};
+    }
+    TensorRef tr{};
+    tr.bda      = buf.bda;
+    tr.host_ptr = buf.host_ptr;
+    tr.type     = ti->type;
+    for (int d = 0; d < 4; ++d) tr.ne[d] = static_cast<uint32_t>(ti->ne[d]);
+    tr.bytes    = ti->byte_size;
+    return tr;
+}
+
+bool load_layer_weights(VkMegaArena& arena,
+                        const GgufArchive& arch,
+                        const Qwen4Config& cfg,
+                        int il,
+                        int gdn_slot,
+                        int qsa_slot,
+                        bool is_mtp,
+                        Qwen4LayerWeights& lw,
+                        std::string* err) {
+    const std::string pfx = "blk." + std::to_string(il) + ".";
+    lw.layer_idx    = il;
+    lw.is_recurrent = (!is_mtp && il < static_cast<int>(cfg.is_recurrent.size())) ? cfg.is_recurrent[il] : false;
+    lw.has_ple      = (!is_mtp && il == cfg.ple.ple_layer && arch.find_tensor(pfx + "ple_key.weight") != nullptr);
+    lw.gdn_slot     = lw.is_recurrent ? gdn_slot : -1;
+    lw.qsa_slot     = lw.is_recurrent ? -1 : qsa_slot;
+
+    // Hyper-Connections (pre-attn + pre-ffn)
+    lw.hc_attn_norm        = upload_tensor(arena, arch, pfx + "hc_attn_norm.weight", true, err);
+    if (!lw.hc_attn_norm.valid()) return false;
+    lw.hc_attn_down_inject = upload_tensor(arena, arch, pfx + "hc_attn_down_inject.weight", false, err);
+    if (!lw.hc_attn_down_inject.valid()) {
+        lw.hc_attn_down   = upload_tensor(arena, arch, pfx + "hc_attn_down.weight", true, err);
+        lw.hc_attn_inject = upload_tensor(arena, arch, pfx + "hc_attn_inject.weight", true, err);
+        if (!lw.hc_attn_down.valid() || !lw.hc_attn_inject.valid()) return false;
+    }
+    lw.hc_attn_up = upload_tensor(arena, arch, pfx + "hc_attn_up.weight", true, err);
+    if (!lw.hc_attn_up.valid()) return false;
+
+    lw.hc_ffn_norm        = upload_tensor(arena, arch, pfx + "hc_ffn_norm.weight", true, err);
+    if (!lw.hc_ffn_norm.valid()) return false;
+    lw.hc_ffn_down_inject = upload_tensor(arena, arch, pfx + "hc_ffn_down_inject.weight", false, err);
+    if (!lw.hc_ffn_down_inject.valid()) {
+        lw.hc_ffn_down   = upload_tensor(arena, arch, pfx + "hc_ffn_down.weight", true, err);
+        lw.hc_ffn_inject = upload_tensor(arena, arch, pfx + "hc_ffn_inject.weight", true, err);
+        if (!lw.hc_ffn_down.valid() || !lw.hc_ffn_inject.valid()) return false;
+    }
+    lw.hc_ffn_up = upload_tensor(arena, arch, pfx + "hc_ffn_up.weight", true, err);
+    if (!lw.hc_ffn_up.valid()) return false;
+
+    // PLE projections (blk.1)
+    if (lw.has_ple) {
+        lw.ple_key        = upload_tensor(arena, arch, pfx + "ple_key.weight", true, err);
+        lw.ple_value      = upload_tensor(arena, arch, pfx + "ple_value.weight", true, err);
+        lw.ple_norm_key   = upload_tensor(arena, arch, pfx + "ple_norm_key.weight", true, err);
+        lw.ple_norm_query = upload_tensor(arena, arch, pfx + "ple_norm_query.weight", true, err);
+        lw.ple_norm_conv  = upload_tensor(arena, arch, pfx + "ple_norm_conv.weight", true, err);
+        lw.ple_conv1d     = upload_tensor(arena, arch, pfx + "ple_conv1d.weight", true, err);
+        if (!lw.ple_key.valid() || !lw.ple_value.valid() || !lw.ple_conv1d.valid()) return false;
+    }
+
+    // Token mixer: Gated DeltaNet vs QSA
+    if (lw.is_recurrent) {
+        lw.attn_qkv_gate = upload_tensor(arena, arch, pfx + "attn_qkv_gate.weight", false, err);
+        if (!lw.attn_qkv_gate.valid()) {
+            lw.attn_qkv  = upload_tensor(arena, arch, pfx + "attn_qkv.weight", true, err);
+            lw.attn_gate = upload_tensor(arena, arch, pfx + "attn_gate.weight", true, err);
+            if (!lw.attn_qkv.valid() || !lw.attn_gate.valid()) return false;
+        }
+        lw.ssm_beta_alpha = upload_tensor(arena, arch, pfx + "ssm_beta_alpha.weight", false, err);
+        if (!lw.ssm_beta_alpha.valid()) {
+            lw.ssm_beta  = upload_tensor(arena, arch, pfx + "ssm_beta.weight", true, err);
+            lw.ssm_alpha = upload_tensor(arena, arch, pfx + "ssm_alpha.weight", true, err);
+            if (!lw.ssm_beta.valid() || !lw.ssm_alpha.valid()) return false;
+        }
+        lw.ssm_conv1d  = upload_tensor(arena, arch, pfx + "ssm_conv1d.weight", true, err);
+        lw.ssm_dt_bias = upload_tensor(arena, arch, pfx + "ssm_dt.bias", true, err);
+        lw.ssm_a       = upload_tensor(arena, arch, pfx + "ssm_a", true, err);
+        lw.ssm_norm    = upload_tensor(arena, arch, pfx + "ssm_norm.weight", true, err);
+        lw.ssm_out     = upload_tensor(arena, arch, pfx + "ssm_out.weight", true, err);
+        if (!lw.ssm_conv1d.valid() || !lw.ssm_dt_bias.valid() || !lw.ssm_a.valid() ||
+            !lw.ssm_norm.valid() || !lw.ssm_out.valid()) return false;
+    } else {
+        lw.attn_q      = upload_tensor(arena, arch, pfx + "attn_q.weight", true, err);
+        lw.attn_k      = upload_tensor(arena, arch, pfx + "attn_k.weight", true, err);
+        lw.attn_v      = upload_tensor(arena, arch, pfx + "attn_v.weight", true, err);
+        lw.attn_output = upload_tensor(arena, arch, pfx + "attn_output.weight", true, err);
+        lw.attn_q_norm = upload_tensor(arena, arch, pfx + "attn_q_norm.weight", true, err);
+        lw.attn_k_norm = upload_tensor(arena, arch, pfx + "attn_k_norm.weight", true, err);
+        lw.idx_q_proj  = upload_tensor(arena, arch, pfx + "indexer.q_proj.weight", true, err);
+        lw.idx_k_proj  = upload_tensor(arena, arch, pfx + "indexer.k_proj.weight", true, err);
+        lw.idx_q_norm  = upload_tensor(arena, arch, pfx + "indexer.q_norm.weight", true, err);
+        lw.idx_k_norm  = upload_tensor(arena, arch, pfx + "indexer.k_norm.weight", true, err);
+        if (!lw.attn_q.valid() || !lw.attn_k.valid() || !lw.attn_v.valid() ||
+            !lw.attn_output.valid() || !lw.idx_q_proj.valid() || !lw.idx_k_proj.valid()) return false;
+    }
+
+    // MoE FFN + Shared Expert
+    lw.ffn_gate_inp       = upload_tensor(arena, arch, pfx + "ffn_gate_inp.weight", true, err);
+    lw.ffn_gate_exps      = upload_tensor(arena, arch, pfx + "ffn_gate_exps.weight", true, err);
+    lw.ffn_up_exps        = upload_tensor(arena, arch, pfx + "ffn_up_exps.weight", true, err);
+    lw.ffn_down_exps      = upload_tensor(arena, arch, pfx + "ffn_down_exps.weight", true, err);
+    lw.ffn_gate_inp_shexp = upload_tensor(arena, arch, pfx + "ffn_gate_inp_shexp.weight", true, err);
+    lw.ffn_gate_shexp     = upload_tensor(arena, arch, pfx + "ffn_gate_shexp.weight", true, err);
+    lw.ffn_up_shexp       = upload_tensor(arena, arch, pfx + "ffn_up_shexp.weight", true, err);
+    lw.ffn_down_shexp     = upload_tensor(arena, arch, pfx + "ffn_down_shexp.weight", true, err);
+    if (!lw.ffn_gate_inp.valid() || !lw.ffn_gate_exps.valid() || !lw.ffn_up_exps.valid() ||
+        !lw.ffn_down_exps.valid() || !lw.ffn_gate_shexp.valid() || !lw.ffn_up_shexp.valid() ||
+        !lw.ffn_down_shexp.valid()) return false;
+
+    lw.gate_exp_stride = static_cast<uint64_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_gate_exps.type, cfg.d_model);
+    lw.up_exp_stride   = static_cast<uint64_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_up_exps.type, cfg.d_model);
+    lw.down_exp_stride = static_cast<uint64_t>(cfg.d_model) * ggml_row_bytes(lw.ffn_down_exps.type, cfg.moe_ffn);
+
+    // MTP nextn projections on blk.40
+    if (is_mtp) {
+        lw.nextn_eh_proj      = upload_tensor(arena, arch, pfx + "nextn.eh_proj.weight", true, err);
+        lw.nextn_enorm        = upload_tensor(arena, arch, pfx + "nextn.enorm.weight", true, err);
+        lw.nextn_hnorm        = upload_tensor(arena, arch, pfx + "nextn.hnorm.weight", true, err);
+        lw.nextn_hc_head_norm = upload_tensor(arena, arch, pfx + "nextn.hc_head_norm.weight", true, err);
+        lw.nextn_hc_head_down = upload_tensor(arena, arch, pfx + "nextn.hc_head_down.weight", true, err);
+        lw.nextn_hc_head_up   = upload_tensor(arena, arch, pfx + "nextn.hc_head_up.weight", true, err);
+        if (!lw.nextn_eh_proj.valid() || !lw.nextn_enorm.valid() || !lw.nextn_hnorm.valid() ||
+            !lw.nextn_hc_head_norm.valid() || !lw.nextn_hc_head_down.valid() || !lw.nextn_hc_head_up.valid()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool load_qwen4_weights(VkRuntime& rt,
+                        const std::string& trunk_gguf_path,
+                        const RuntimeOptions& opts,
+                        Qwen4Weights& out_weights,
+                        std::string* err) {
+    if (!out_weights.archive.open(trunk_gguf_path, err)) {
+        return false;
+    }
+
+    if (!opts.engram_gguf_path.empty()) {
+        if (!out_weights.archive.attach_shard(opts.engram_gguf_path, /*overwrite=*/false, /*random_access=*/true, err)) {
+            return false;
+        }
+    }
+
+    if (!opts.mtp_gguf_path.empty()) {
+        // Standalone MTP GGUF: attach without overwriting trunk output.weight / token_embd.weight,
+        // or overwrite blk.40.* only — note we only need embedded blk.40 unless caller explicitly asks.
+        if (!out_weights.archive.attach_shard(opts.mtp_gguf_path, /*overwrite=*/false, /*random_access=*/false, err)) {
+            return false;
+        }
+    }
+
+    const GgufArchive& a = out_weights.archive;
+    const std::string arch = a.get_str("general.architecture", "qwen4exp");
+    const std::string k = arch + ".";
+
+    Qwen4Config& c = out_weights.cfg;
+    c.n_layer_all     = static_cast<int32_t>(a.get_u32(k + "block_count", 41));
+    int32_t nextn_cnt = static_cast<int32_t>(a.get_u32(k + "nextn_predict_layers", 1));
+    c.n_layers        = std::max(1, c.n_layer_all - nextn_cnt);
+    c.d_model         = static_cast<int32_t>(a.get_u32(k + "embedding_length", 2048));
+    c.context_length  = static_cast<int32_t>(a.get_u32(k + "context_length", 1048576));
+    c.rms_eps         = a.get_f32(k + "attention.layer_norm_rms_epsilon", 1e-6f);
+    c.n_heads         = static_cast<int32_t>(a.get_u32(k + "attention.head_count", 16));
+    c.n_kv_heads      = static_cast<int32_t>(a.get_u32(k + "attention.head_count_kv", 2));
+    c.head_dim        = static_cast<int32_t>(a.get_u32(k + "attention.key_length", 256));
+    c.rope_dim        = static_cast<int32_t>(a.get_u32(k + "rope.dimension_count", 64));
+    c.rope_freq_base  = a.get_f32(k + "rope.freq_base", 10000000.0f);
+
+    auto rsec = a.get_i32_arr(k + "rope.dimension_sections");
+    for (size_t i = 0; i < 4 && i < rsec.size(); ++i) c.rope_sections[i] = rsec[i];
+
+    c.idx_n_heads     = static_cast<int32_t>(a.get_u32(k + "attention.indexer.head_count", 4));
+    c.idx_head_dim    = static_cast<int32_t>(a.get_u32(k + "attention.indexer.key_length", 128));
+    c.idx_top_k       = static_cast<int32_t>(a.get_u32(k + "attention.indexer.top_k", 2048));
+
+    c.ssm_conv_kernel = static_cast<int32_t>(a.get_u32(k + "ssm.conv_kernel", 4));
+    c.ssm_state_size  = static_cast<int32_t>(a.get_u32(k + "ssm.state_size", 128));
+    c.ssm_n_group     = static_cast<int32_t>(a.get_u32(k + "ssm.group_count", 16));
+    c.ssm_dt_rank     = static_cast<int32_t>(a.get_u32(k + "ssm.time_step_rank", 32));
+    c.ssm_inner_size  = static_cast<int32_t>(a.get_u32(k + "ssm.inner_size", 4096));
+
+    c.hc_count        = static_cast<int32_t>(a.get_u32(k + "hyper_connection.count", 4));
+    c.hc_low_rank     = static_cast<int32_t>(a.get_u32(k + "hyper_connection.low_rank", 256));
+
+    c.n_experts       = static_cast<int32_t>(a.get_u32(k + "expert_count", 256));
+    c.top_k           = static_cast<int32_t>(a.get_u32(k + "expert_used_count", 8));
+    c.moe_ffn         = static_cast<int32_t>(a.get_u32(k + "expert_feed_forward_length", 512));
+    c.shared_ffn      = static_cast<int32_t>(a.get_u32(k + "expert_shared_feed_forward_length", 512));
+
+    c.eos_token_id    = a.get_i32("tokenizer.ggml.eos_token_id", 248046);
+    c.pad_token_id    = a.get_i32("tokenizer.ggml.padding_token_id", 248044);
+
+    // PLE metadata
+    auto ple_layers = a.get_u32_arr(k + "ple.layers");
+    if (!ple_layers.empty()) c.ple.ple_layer = static_cast<int32_t>(ple_layers[0]);
+    c.ple.ngram_size      = static_cast<int32_t>(a.get_u32(k + "ple.ngram_size", 3));
+    c.ple.heads_per_ngram = static_cast<int32_t>(a.get_u32(k + "ple.heads_per_ngram", 8));
+    c.ple.head_dim        = static_cast<int32_t>(a.get_u32(k + "embedding_length_per_layer_input", 128));
+    c.ple.conv_kernel     = static_cast<int32_t>(a.get_u32(k + "ple.conv_kernel", 4));
+    c.ple.eos_token_id    = a.get_i32(k + "ple.eos_token_id", 248044);
+    c.ple.image_token_id  = a.get_i32(k + "ple.image_token_id", 248056);
+
+    auto mults = a.get_u64_arr(k + "ple.layer_multipliers");
+    for (size_t i = 0; i < 3 && i < mults.size(); ++i) c.ple.multipliers[i] = mults[i];
+    auto h_offs = a.get_u64_arr(k + "ple.head_offsets");
+    for (size_t i = 0; i < 16 && i < h_offs.size(); ++i) c.ple.head_offsets[i] = h_offs[i];
+    auto h_voc = a.get_u64_arr(k + "ple.head_vocab_sizes");
+    for (size_t i = 0; i < 16 && i < h_voc.size(); ++i) c.ple.head_vocab_sizes[i] = h_voc[i];
+
+    c.is_recurrent = a.get_bool_arr(k + "attention.recurrent_layers");
+    if (static_cast<int32_t>(c.is_recurrent.size()) < c.n_layer_all) {
+        c.is_recurrent.resize(c.n_layer_all, false);
+        int32_t interval = static_cast<int32_t>(a.get_u32(k + "full_attention_interval", 4));
+        for (int i = 0; i < c.n_layers; ++i) {
+            c.is_recurrent[i] = ((i + 1) % interval != 0);
+        }
+    }
+    c.compress_ratios = a.get_u32_arr(k + "attention.compress_ratios");
+    for (uint32_t r : c.compress_ratios) {
+        if (r > 0) { c.idx_kpool = static_cast<int32_t>(r); break; }
+    }
+
+    // Tier 2 GGUF metadata auto-detection (strix.hadamard*, strix.tier2)
+    c.strix_hadamard          = a.get_bool("strix.hadamard", false);
+    c.strix_hadamard_attn     = a.get_bool("strix.hadamard_attn", c.strix_hadamard);
+    c.strix_hadamard_moe_in   = a.get_bool("strix.hadamard_moe_in", c.strix_hadamard);
+    c.strix_hadamard_moe_down = a.get_bool("strix.hadamard_moe_down", false);
+    c.strix_tier2_mode        = a.get_str("strix.tier2", "");
+
+    c.max_seq_len = std::min(opts.max_seq_len, c.context_length);
+    c.max_batch   = std::max(8, opts.max_batch);
+
+    // Vocab size from output.weight or token_embd.weight
+    const GgufTensorInfo* out_ti = a.find_tensor("output.weight");
+    const GgufTensorInfo* emb_ti = a.find_tensor("token_embd.weight");
+    if (!emb_ti) {
+        if (err) *err = "Missing token_embd.weight in GGUF";
+        return false;
+    }
+    c.vocab_size = static_cast<int32_t>(emb_ti->ne[1]);
+    out_weights.tok_embd_host_ptr = emb_ti->host_ptr;
+    out_weights.tok_embd_type     = emb_ti->type;
+
+    // Initialize 2 MiB-aligned 1 GiB-slab Vulkan UMA mega-arena for static weights
+    out_weights.weight_arena.init(&rt, 1024ULL * 1024ULL * 1024ULL, /*host_cached=*/false);
+
+    // Upload final HC mixer + output head first (hot every token)
+    out_weights.output_hc_norm = upload_tensor(out_weights.weight_arena, a, "output_hc_norm.weight", true, err);
+    out_weights.output_hc_down = upload_tensor(out_weights.weight_arena, a, "output_hc_down.weight", true, err);
+    out_weights.output_hc_up   = upload_tensor(out_weights.weight_arena, a, "output_hc_up.weight", true, err);
+    out_weights.output         = upload_tensor(out_weights.weight_arena, a, out_ti ? "output.weight" : "token_embd.weight", true, err);
+    if (!out_weights.output_hc_norm.valid() || !out_weights.output_hc_down.valid() ||
+        !out_weights.output_hc_up.valid() || !out_weights.output.valid()) {
+        return false;
+    }
+
+    // Upload all 40 trunk layers
+    out_weights.layers.resize(c.n_layers);
+    int gdn_slot = 0;
+    int qsa_slot = 0;
+    for (int il = 0; il < c.n_layers; ++il) {
+        bool is_recr = c.is_recurrent[il];
+        if (!load_layer_weights(out_weights.weight_arena, a, c, il,
+                                is_recr ? gdn_slot : -1,
+                                is_recr ? -1 : qsa_slot,
+                                /*is_mtp=*/false,
+                                out_weights.layers[il], err)) {
+            return false;
+        }
+        if (is_recr) gdn_slot++; else qsa_slot++;
+    }
+    out_weights.n_gdn_layers = gdn_slot;
+    out_weights.n_qsa_layers = qsa_slot;
+
+    // Upload embedded MTP blk.40 if present
+    const std::string mtp_pfx = "blk." + std::to_string(c.n_layers) + ".";
+    if (a.find_tensor(mtp_pfx + "nextn.eh_proj.weight") != nullptr) {
+        if (!load_layer_weights(out_weights.weight_arena, a, c, c.n_layers,
+                                -1, qsa_slot, /*is_mtp=*/true,
+                                out_weights.mtp_layer, err)) {
+            return false;
+        }
+        out_weights.has_mtp_layer = true;
+        c.has_mtp = true;
+    } else {
+        out_weights.has_mtp_layer = false;
+        c.has_mtp = false;
+    }
+
+    return true;
+}
+
+bool alloc_qwen4_scratch(VkRuntime& rt,
+                         const Qwen4Config& cfg,
+                         const RuntimeOptions& opts,
+                         Qwen4Scratch& sc,
+                         std::string* err) {
+    sc.state_arena.init(&rt, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false);
+
+    auto alloc_z = [&](size_t bytes) -> VkBufferRef {
+        return sc.state_arena.alloc_zeroed(bytes, 256);
+    };
+
+    const size_t B    = static_cast<size_t>(cfg.max_batch);
+    const size_t Kver = static_cast<size_t>(cfg.max_verify_k);
+    const size_t D    = static_cast<size_t>(cfg.d_model);
+    const size_t HC   = static_cast<size_t>(cfg.hc_count);
+    const size_t HCD  = static_cast<size_t>(cfg.hc_dim());
+    const size_t nGDN = 30;
+    const size_t nQSA = 11; // 10 trunk + 1 MTP blk.40
+
+    sc.step_ctrl = alloc_z(sizeof(StepControlBlock));
+    sc.tok_ids   = alloc_z(B * sizeof(int32_t));
+    sc.emb_in    = alloc_z(B * D * sizeof(float));
+    sc.res_hc    = alloc_z(B * HCD * sizeof(float));
+    sc.hc_xn     = alloc_z(B * HCD * sizeof(float));
+    sc.hc_lo_inj = alloc_z(B * (cfg.hc_low_rank + HC) * sizeof(float));
+    sc.hc_up     = alloc_z(B * HCD * sizeof(float));
+    sc.mixed     = alloc_z(B * D * sizeof(float));
+    sc.proj_out  = alloc_z(B * D * sizeof(float));
+
+    const size_t max_q8_cols = 12288;
+    sc.q8_act_q  = alloc_z(B * max_q8_cols);
+    sc.q8_act_ds = alloc_z(B * (max_q8_cols / 32) * 2 * sizeof(float));
+
+    // PLE scratch & history (blk.1)
+    const size_t ple_hist_slots = static_cast<size_t>(cfg.ple.conv_history_slots());
+    sc.ple_emb       = alloc_z(B * cfg.ple.emb_dim() * sizeof(float));
+    sc.ple_key       = alloc_z(B * HCD * sizeof(float));
+    sc.ple_val       = alloc_z(B * D * sizeof(float));
+    sc.ple_gated     = alloc_z(B * HCD * sizeof(float));
+    sc.ple_normed    = alloc_z(B * HCD * sizeof(float));
+    sc.ple_conv_hist = alloc_z(ple_hist_slots * HCD * sizeof(float));
+    sc.ple_conv_snap = alloc_z(Kver * ple_hist_slots * HCD * sizeof(float));
+
+    // Gated DeltaNet scratch + persistent states + TreeWY verify state
+    const size_t conv_ch = static_cast<size_t>(cfg.gdn_conv_channels()); // 8192
+    const size_t inner   = static_cast<size_t>(cfg.ssm_inner_size);      // 4096
+    const size_t state_elem_bytes = opts.use_bf16_deltanet_state ? 2u : 4u;
+
+    sc.gdn_qkvz      = alloc_z(B * (conv_ch + inner) * sizeof(float));
+    sc.gdn_ba        = alloc_z(B * 2 * cfg.ssm_dt_rank * sizeof(float));
+    sc.gdn_conv_out  = alloc_z(B * conv_ch * sizeof(float));
+    sc.gdn_y         = alloc_z(B * inner * sizeof(float));
+    sc.gdn_out_q8_q  = alloc_z(B * inner);
+    sc.gdn_out_q8_ds = alloc_z(B * (inner / 32) * 2 * sizeof(float));
+
+    sc.gdn_conv_state.resize(nGDN);
+    sc.gdn_rec_state.resize(nGDN);
+    for (size_t i = 0; i < nGDN; ++i) {
+        sc.gdn_conv_state[i] = alloc_z((cfg.ssm_conv_kernel - 1) * conv_ch * sizeof(float));
+        sc.gdn_rec_state[i]  = alloc_z(static_cast<size_t>(cfg.ssm_dt_rank) * cfg.ssm_state_size * cfg.ssm_state_size * state_elem_bytes);
+    }
+
+    sc.tree_u           = alloc_z(nGDN * Kver * cfg.ssm_dt_rank * cfg.ssm_state_size * sizeof(float));
+    sc.tree_k           = alloc_z(nGDN * Kver * cfg.ssm_n_group * cfg.ssm_state_size * sizeof(float));
+    sc.tree_gamma       = alloc_z(nGDN * Kver * cfg.ssm_dt_rank * sizeof(float));
+    sc.tree_parents     = alloc_z(Kver * sizeof(int32_t));
+    sc.tree_accept_path = alloc_z(Kver * sizeof(int32_t));
+    sc.gdn_conv_snap    = alloc_z(nGDN * Kver * (cfg.ssm_conv_kernel - 1) * conv_ch * sizeof(float));
+
+    // QSA + Lightning Indexer scratch & KV caches (10 trunk + 1 MTP)
+    const size_t q_dim     = static_cast<size_t>(cfg.n_heads) * cfg.head_dim;       // 4096
+    const size_t kv_dim    = static_cast<size_t>(cfg.n_kv_heads) * cfg.head_dim;    // 512
+    const size_t max_seq   = static_cast<size_t>(cfg.max_seq_len);
+    const size_t max_blks  = static_cast<size_t>(cfg.qsa_max_blocks());
+    const size_t max_sel   = static_cast<size_t>(cfg.qsa_max_sel());                // 2051
+
+    sc.q_full        = alloc_z(B * 2 * q_dim * sizeof(float));
+    sc.q             = alloc_z(B * q_dim * sizeof(float));
+    sc.q_gate        = alloc_z(B * q_dim * sizeof(float));
+    sc.k_cur         = alloc_z(B * kv_dim * sizeof(float));
+    sc.v_cur         = alloc_z(B * kv_dim * sizeof(float));
+    sc.attn_out      = alloc_z(B * q_dim * sizeof(float));
+    sc.idx_q         = alloc_z(B * cfg.idx_n_heads * cfg.idx_head_dim * sizeof(float));
+    sc.idx_k_raw     = alloc_z(B * cfg.idx_head_dim * sizeof(float));
+    sc.idx_scores    = alloc_z(B * max_blks * sizeof(float));
+    sc.idx_sel_cells = alloc_z(B * max_sel * sizeof(uint32_t));
+    sc.idx_sel_count = alloc_z(B * sizeof(uint32_t));
+
+    sc.k_cache.resize(nQSA);
+    sc.v_cache.resize(nQSA);
+    sc.idx_k_raw_cache.resize(nQSA);
+    sc.idx_k_pool_cache.resize(nQSA);
+    for (size_t i = 0; i < nQSA; ++i) {
+        sc.k_cache[i]          = alloc_z(max_seq * kv_dim * sizeof(uint16_t));
+        sc.v_cache[i]          = alloc_z(max_seq * kv_dim * sizeof(uint16_t));
+        sc.idx_k_raw_cache[i]  = alloc_z(max_seq * cfg.idx_head_dim * sizeof(uint16_t));
+        sc.idx_k_pool_cache[i] = alloc_z(max_blks * cfg.idx_head_dim * sizeof(uint16_t));
+    }
+
+    // MoE scratch + token-grouped indirect dispatch buffers
+    const size_t topk = static_cast<size_t>(cfg.top_k);
+    const size_t mffn = static_cast<size_t>(cfg.moe_ffn);
+    const size_t sffn = static_cast<size_t>(cfg.shared_ffn);
+
+    sc.router_logits    = alloc_z(B * cfg.n_experts * sizeof(float));
+    sc.topk_ids         = alloc_z(B * topk * sizeof(uint32_t));
+    sc.topk_weights     = alloc_z(B * topk * sizeof(float));
+    sc.topk_active_k    = alloc_z(B * sizeof(uint32_t));
+    sc.shared_gate      = alloc_z(B * sizeof(float));
+    sc.moe_act_f32      = alloc_z(B * topk * mffn * sizeof(float));
+    sc.moe_act_q8_q     = alloc_z(B * topk * mffn);
+    sc.moe_act_q8_ds    = alloc_z(B * topk * (mffn / 32) * 2 * sizeof(float));
+    sc.moe_down         = alloc_z(B * topk * D * sizeof(float));
+    sc.sh_act_f32       = alloc_z(B * sffn * sizeof(float));
+    sc.sh_act_q8_q      = alloc_z(B * sffn);
+    sc.sh_act_q8_ds     = alloc_z(B * (sffn / 32) * 2 * sizeof(float));
+    sc.sh_down          = alloc_z(B * D * sizeof(float));
+
+    sc.moe_sorted_pairs = alloc_z(B * topk * sizeof(uint32_t));
+    sc.moe_sorted_toks  = alloc_z(B * topk * sizeof(uint32_t));
+    sc.moe_group_expert = alloc_z(cfg.n_experts * sizeof(uint32_t));
+    sc.moe_group_start  = alloc_z(cfg.n_experts * sizeof(uint32_t));
+    sc.moe_group_count  = alloc_z(cfg.n_experts * sizeof(uint32_t));
+    sc.moe_group_meta   = alloc_z(4 * sizeof(uint32_t));
+    sc.moe_indirect_cmd = alloc_z(8 * sizeof(uint32_t));
+
+    // MTP + LM Head + Shortlist + CSV-SVD buffers
+    sc.mtp_h_in         = alloc_z(Kver * HCD * sizeof(float));
+    sc.mtp_res_hc       = alloc_z(Kver * HCD * sizeof(float));
+    sc.mtp_e_norm       = alloc_z(Kver * D * sizeof(float));
+    sc.mtp_h_norm       = alloc_z(Kver * HCD * sizeof(float));
+    sc.mtp_eh_concat    = alloc_z(Kver * HC * (2 * D) * sizeof(float));
+    sc.final_hidden     = alloc_z(Kver * D * sizeof(float));
+    sc.logits           = alloc_z(Kver * cfg.vocab_size * sizeof(float));
+    sc.shortlist_logits = alloc_z(16384 * sizeof(float));
+    sc.csv_cand_ids     = alloc_z(Kver * 4096 * sizeof(uint32_t));
+    sc.csv_cand_logits  = alloc_z(Kver * 4096 * sizeof(float));
+    sc.argmax_out       = alloc_z(Kver * sizeof(uint32_t));
+    sc.argmax_val       = alloc_z(Kver * sizeof(float));
+
+    if (!sc.step_ctrl.valid() || !sc.logits.valid() || !sc.k_cache.back().valid()) {
+        if (err) *err = "Failed to allocate Qwen4 scratch/state buffers";
+        return false;
+    }
+
+    reset_qwen4_state(rt, sc);
+    return true;
+}
+
+void reset_qwen4_state(VkRuntime& /*rt*/, Qwen4Scratch& sc) {
+    if (sc.step_ctrl.host_ptr) {
+        *static_cast<StepControlBlock*>(sc.step_ctrl.host_ptr) = StepControlBlock{};
+    }
+    if (sc.ple_conv_hist.host_ptr) {
+        std::memset(sc.ple_conv_hist.host_ptr, 0, sc.ple_conv_hist.size);
+    }
+    for (auto& b : sc.gdn_conv_state) {
+        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
+    }
+    for (auto& b : sc.gdn_rec_state) {
+        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
+    }
+    for (auto& b : sc.idx_k_raw_cache) {
+        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
+    }
+    for (auto& b : sc.idx_k_pool_cache) {
+        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
+    }
+}
+
+} // namespace strix

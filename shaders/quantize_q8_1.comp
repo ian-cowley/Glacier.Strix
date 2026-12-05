@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fast BDA per-32-element activation quantizer to Q8_1 SOA:
+//   xQ[B * (K/4)]  : packed 4 x int8 per uint32 (symmetric [-127, 127], d = max_abs / 127)
+//   xDS[B * (K/32)]: vec2(d, sum_of_32_floats) for exact Q4_K/Q5_K min*sum(x) compensation
+// Dispatch: gx = ((B * (K >> 5)) + 31) / 32, gy = 1, gz = 1, local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2Buf { vec2 d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t xq_addr;
+    uint64_t xds_addr;
+    uint K;
+    uint B;
+} pc;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x * 32u + (t >> 3);
+    uint lane8 = t & 7u;
+    uint nb32 = pc.K >> 5;
+    uint totalBlk = pc.B * nb32;
+    if (blk >= totalBlk) return;
+
+    Vec4Buf X = Vec4Buf(pc.x_addr);
+    vec4 v = X.d[blk * 8u + lane8];
+    float m = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    float s = (v.x + v.y) + (v.z + v.w);
+
+    m = max(m, subgroupShuffleXor(m, 1u));
+    m = max(m, subgroupShuffleXor(m, 2u));
+    m = max(m, subgroupShuffleXor(m, 4u));
+    s += subgroupShuffleXor(s, 1u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 4u);
+
+    float d = m * (1.0 / 127.0);
+    float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+    int q0 = clamp(int(roundEven(v.x * invD)), -127, 127);
+    int q1 = clamp(int(roundEven(v.y * invD)), -127, 127);
+    int q2 = clamp(int(roundEven(v.z * invD)), -127, 127);
+    int q3 = clamp(int(roundEven(v.w * invD)), -127, 127);
+    uint packed = (uint(q0) & 0xFFu)
+                | ((uint(q1) & 0xFFu) << 8)
+                | ((uint(q2) & 0xFFu) << 16)
+                | ((uint(q3) & 0xFFu) << 24);
+
+    U32Buf XQ = U32Buf(pc.xq_addr);
+    XQ.d[blk * 8u + lane8] = packed;
+    if (lane8 == 0u) {
+        Vec2Buf XDS = Vec2Buf(pc.xds_addr);
+        XDS.d[blk] = vec2(d, s);
+    }
+}

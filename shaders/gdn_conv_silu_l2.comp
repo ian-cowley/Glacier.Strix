@@ -1,0 +1,132 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Exact Qwen4-35B-A3B Gated DeltaNet Pre-Recurrence:
+//   Mode 0 (Causal Depthwise Conv1d k=4 + SiLU + History Update / Tree Snapshot):
+//     Reads qkv_raw from gdn_qkvz[b * 12288 + ch] (ch = 0..8191), ssm_conv1d[ch * 4 + k],
+//     conv_state[0..2, ch] (stores [t-3, t-2, t-1]). Writes SiLU(conv) -> gdn_conv_out[b * 8192 + ch].
+//     When flags bit 0 == 1 (update_conv_state): rolls sequentially and updates conv_state in-place.
+//     When flags bit 0 == 0 (speculative verify, batch <= 8): follows tree_parents[b] (-1 -> conv_state,
+//       else parent's post-conv [h0,h1,h2]) so branching trees never mix branches, leaves conv_state
+//       untouched, and writes each node b's post-conv [h0,h1,h2] into conv_snap[b, 0..2, ch]!
+//     Dispatch: gx = (8192 + 255) / 256, local_size_x = 256.
+//
+//   Mode 1 (Per-Head L2 Norm on Q[16,128] & K[16,128] + Beta/Decay Gate Transform):
+//     Dispatch: gx = (batch * 33 + 7) / 8, local_size_x = 256 (8 Wave32 subgroups per WG).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qkvz_addr;         // [B, 12288]
+    uint64_t conv_w_addr;       // [8192, 4] F32 (ne[0]=4)
+    uint64_t conv_st_addr;      // [3, 8192] F32
+    uint64_t conv_out_addr;     // [B, 8192] F32
+    uint64_t ba_addr;           // [B, 64] F32
+    uint64_t ssm_a_addr;        // [32] F32
+    uint64_t ssm_dt_addr;       // [32] F32
+    uint64_t conv_snap_addr;    // [max_verify_k, 3, 8192] F32 (offset to this layer's gdn_slot!)
+    uint64_t tree_parents_addr; // [max_verify_k] int32 (0 => linear chain b-1)
+    uint mode;
+    uint batch;
+    uint flags;                 // bit 0: update_conv_state
+    float eps;                  // 1e-6
+} pc;
+
+void main() {
+    if (pc.mode == 0u) {
+        uint ch = gl_GlobalInvocationID.x;
+        const uint C = 8192u;
+        const uint QKVZ_STRIDE = 12288u;
+        if (ch >= C) return;
+
+        F32Buf QKVZ = F32Buf(pc.qkvz_addr);
+        F32Buf CW   = F32Buf(pc.conv_w_addr);
+        F32Buf ST   = F32Buf(pc.conv_st_addr);
+        F32Buf OUT  = F32Buf(pc.conv_out_addr);
+
+        float w0 = CW.d[ch * 4u + 0u];
+        float w1 = CW.d[ch * 4u + 1u];
+        float w2 = CW.d[ch * 4u + 2u];
+        float w3 = CW.d[ch * 4u + 3u];
+
+        float bh0 = ST.d[0u * C + ch];
+        float bh1 = ST.d[1u * C + ch];
+        float bh2 = ST.d[2u * C + ch];
+
+        if ((pc.flags & 1u) != 0u) {
+            float h0 = bh0, h1 = bh1, h2 = bh2;
+            for (uint b = 0u; b < pc.batch; b++) {
+                float cur = QKVZ.d[b * QKVZ_STRIDE + ch];
+                float cv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+                OUT.d[b * C + ch] = cv / (1.0 + exp(-cv));
+                h0 = h1;
+                h1 = h2;
+                h2 = cur;
+            }
+            ST.d[0u * C + ch] = h0;
+            ST.d[1u * C + ch] = h1;
+            ST.d[2u * C + ch] = h2;
+        } else {
+            // Tree-aware non-mutating verify: save each node b's post-conv [h0,h1,h2] into conv_snap[b]
+            uint K = min(pc.batch, 8u);
+            float nh0[8], nh1[8], nh2[8];
+            for (uint b = 0u; b < K; b++) {
+                int p = (pc.tree_parents_addr != 0ul) ? I32Buf(pc.tree_parents_addr).d[b] : (int(b) - 1);
+                float h0 = (p < 0) ? bh0 : nh0[uint(p)];
+                float h1 = (p < 0) ? bh1 : nh1[uint(p)];
+                float h2 = (p < 0) ? bh2 : nh2[uint(p)];
+                float cur = QKVZ.d[b * QKVZ_STRIDE + ch];
+                float cv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+                OUT.d[b * C + ch] = cv / (1.0 + exp(-cv));
+                nh0[b] = h1;
+                nh1[b] = h2;
+                nh2[b] = cur;
+                if (pc.conv_snap_addr != 0ul) {
+                    F32Buf SNAP = F32Buf(pc.conv_snap_addr);
+                    uint sBase = b * 3u * C;
+                    SNAP.d[sBase + 0u * C + ch] = h1;
+                    SNAP.d[sBase + 1u * C + ch] = h2;
+                    SNAP.d[sBase + 2u * C + ch] = cur;
+                }
+            }
+        }
+    } else {
+        uint sgGlobal = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint b = sgGlobal / 33u;
+        uint sub = sgGlobal % 33u;
+        if (b >= pc.batch) return;
+
+        if (sub < 32u) {
+            F32Buf OUT = F32Buf(pc.conv_out_addr);
+            uint base = b * 8192u + sub * 128u + lane * 4u;
+            float v0 = OUT.d[base + 0u];
+            float v1 = OUT.d[base + 1u];
+            float v2 = OUT.d[base + 2u];
+            float v3 = OUT.d[base + 3u];
+            float ss = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+            float inv = inversesqrt(subgroupAdd(ss) + pc.eps);
+            OUT.d[base + 0u] = v0 * inv;
+            OUT.d[base + 1u] = v1 * inv;
+            OUT.d[base + 2u] = v2 * inv;
+            OUT.d[base + 3u] = v3 * inv;
+        } else {
+            F32Buf BA = F32Buf(pc.ba_addr);
+            F32Buf SA = F32Buf(pc.ssm_a_addr);
+            F32Buf DT = F32Buf(pc.ssm_dt_addr);
+            uint base = b * 64u;
+            float br = BA.d[base + lane];
+            float ar = BA.d[base + 32u + lane];
+            float beta = 1.0 / (1.0 + exp(-br));
+            float x = ar + DT.d[lane];
+            float sp = (x > 20.0) ? x : log(1.0 + exp(x));
+            float decay = exp(SA.d[lane] * sp);
+            BA.d[base + lane]       = beta;
+            BA.d[base + 32u + lane] = decay;
+        }
+    }
+}

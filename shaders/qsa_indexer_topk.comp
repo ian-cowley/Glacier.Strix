@@ -1,0 +1,282 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Exact Deterministic Qwen4-35B-A3B QSA Lightning Indexer Scoring & Top-512 Block Selection:
+//   Mode 0: score[tok, blk] = sum_{h=0..3} (1/sqrt(128)) * max(0.0, dot(idx_q[tok, h], k_pool[blk]))
+//   Mode 1: Exact Top-512 blocks with 100% DETERMINISTIC smallest-blk-index tie-breaking.
+//   Tree-Verify Aware (StepControlBlock.flags bit 0 == 1):
+//     - Uses true logical position ropePos = node_pos[tok] (sc.tok_ids) and ancestor chain from tree_parents!
+//     - Pools any newly completed tree block (blk >= basePos >> 2) on-the-fly in Wave32 registers from
+//       idx_k_raw_cache along tok's exact ancestor branch (ZERO mutation to idx_k_pool_cache!).
+//     - Emits exact cache cell indices for both newly completed blocks and tail cells (bit-identical to Plain!).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t idx_q_addr;       // [B, 4, 128] F32
+    uint64_t k_pool_addr;      // [max_blocks, 128] F16
+    uint64_t scores_addr;      // [B, max_blocks] F32
+    uint64_t sel_cells_addr;   // [B, 2051] uint32
+    uint64_t sel_count_addr;   // [B] uint32
+    uint64_t ctrl_addr;        // StepControlBlock
+    uint64_t k_raw_cache_addr; // [max_seq, 128] F16 (for tree on-the-fly block pooling)
+    uint64_t k_norm_addr;      // [128] F32 (idx_k_norm)
+    uint64_t tree_parents_addr;// [max_verify_k] int32
+    uint64_t node_pos_addr;    // [max_verify_k] uint32 (sc.tok_ids)
+    uint mode;
+    uint start_pos;
+    uint batch;
+    uint max_blocks;
+    uint flags;                // bit 0: use_ctrl_block, bit 1: is_mtp_ctrl
+    float rope_base;
+    float eps;
+    uint _pad;
+} pc;
+
+shared uint sRedU[4];
+shared uint sWriteCursor;
+
+bool isTreeMode() {
+    if ((pc.flags & 2u) != 0u || pc.ctrl_addr == 0ul) return false;
+    return (U32Buf(pc.ctrl_addr).d[9] & 1u) != 0u;
+}
+
+uint resolveBasePos() {
+    if ((pc.flags & 1u) != 0u) {
+        U32Buf CTRL = U32Buf(pc.ctrl_addr);
+        return ((pc.flags & 2u) != 0u) ? CTRL.d[6] : CTRL.d[0];
+    }
+    return pc.start_pos;
+}
+
+uint resolveKvLen(uint tok, bool tree, out uint basePos) {
+    basePos = resolveBasePos();
+    if (tree && pc.node_pos_addr != 0ul) {
+        return U32Buf(pc.node_pos_addr).d[tok] + 1u;
+    }
+    return basePos + tok + 1u;
+}
+
+void buildTreeChain(uint tok, out uint chain[8], out uint chainLen) {
+    uint rev[8];
+    chainLen = 0u;
+    I32Buf TP = I32Buf(pc.tree_parents_addr);
+    int cur = int(tok);
+    while (cur >= 0 && chainLen < 8u) {
+        rev[chainLen++] = uint(cur);
+        cur = TP.d[uint(cur)];
+    }
+    for (uint i = 0u; i < chainLen; i++) {
+        chain[i] = rev[chainLen - 1u - i];
+    }
+}
+
+uint mapCell(uint logicalPos, uint basePos, bool tree, uint chain[8], uint chainLen) {
+    if (!tree || logicalPos < basePos) return logicalPos;
+    uint rel = logicalPos - basePos;
+    if (rel < chainLen) return basePos + chain[rel];
+    return logicalPos;
+}
+
+vec4 loadF16x4(U16Buf B, uint baseIdx) {
+    return vec4(
+        unpackHalf2x16(uint(B.d[baseIdx + 0u])).x,
+        unpackHalf2x16(uint(B.d[baseIdx + 1u])).x,
+        unpackHalf2x16(uint(B.d[baseIdx + 2u])).x,
+        unpackHalf2x16(uint(B.d[baseIdx + 3u])).x
+    );
+}
+
+uint wgSumU(uint v, uint t) {
+    uint s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRedU[gl_SubgroupID] = s;
+    barrier();
+    uint tot = (t < 4u) ? sRedU[t] : 0u;
+    tot = subgroupAdd(tot);
+    if (t == 0u) sRedU[0] = tot;
+    barrier();
+    return sRedU[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    const float INV_SQRT_128 = 0.08838834764831844;
+    bool tree = isTreeMode();
+
+    if (pc.mode == 0u) {
+        uint tok = gl_WorkGroupID.y;
+        if (tok >= pc.batch) return;
+        uint basePos;
+        uint kvLen = resolveKvLen(tok, tree, basePos);
+        if (kvLen <= 2051u) return;
+
+        uint nComplete = kvLen >> 2;
+        uint blk = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+        if (blk >= nComplete) return;
+
+        uint lane = gl_SubgroupInvocationID;
+        uint nCommittedBlks = basePos >> 2;
+        vec4 kv;
+
+        if (!tree || blk < nCommittedBlks) {
+            U16Buf KP = U16Buf(pc.k_pool_addr);
+            kv = loadF16x4(KP, blk * 128u + lane * 4u);
+        } else {
+            // On-the-fly Wave32 pooling of newly completed tree block along tok's exact ancestor path!
+            uint chain[8];
+            uint chainLen;
+            buildTreeChain(tok, chain, chainLen);
+            uint p0 = blk * 4u;
+            uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
+            uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
+            uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
+            uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
+
+            U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
+            vec4 avg = 0.25 * (
+                loadF16x4(KRC, c0 * 128u + lane * 4u) +
+                loadF16x4(KRC, c1 * 128u + lane * 4u) +
+                loadF16x4(KRC, c2 * 128u + lane * 4u) +
+                loadF16x4(KRC, c3 * 128u + lane * 4u)
+            );
+            float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
+            vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
+            vec4 v = avg * invRms * wn;
+
+            // NeoX partial RoPE on dims [0..63] at position p0 = 4*blk via Wave32 shuffle (lane ^ 8)
+            vec4 partner = subgroupShuffle(v, lane ^ 8u);
+            if (lane < 16u) {
+                uint pairBase = (lane & 7u) * 4u;
+                bool isHi = (lane >= 8u);
+                vec4 vRot;
+                for (uint j = 0u; j < 4u; j++) {
+                    float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
+                    float ct = cos(theta);
+                    float st = sin(theta);
+                    float x0 = isHi ? partner[j] : v[j];
+                    float x1 = isHi ? v[j] : partner[j];
+                    vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
+                }
+                v = vRot;
+            }
+            // Match FP16 pool cache precision bit-for-bit
+            vec2 h01 = unpackHalf2x16(packHalf2x16(v.xy));
+            vec2 h23 = unpackHalf2x16(packHalf2x16(v.zw));
+            kv = vec4(h01, h23);
+        }
+
+        F32Buf IQ = F32Buf(pc.idx_q_addr);
+        float totalScore = 0.0;
+        for (uint h = 0u; h < 4u; h++) {
+            uint qBase = (tok * 4u + h) * 128u + lane * 4u;
+            vec4 qv = vec4(IQ.d[qBase + 0u], IQ.d[qBase + 1u], IQ.d[qBase + 2u], IQ.d[qBase + 3u]);
+            float d = subgroupAdd(dot(qv, kv));
+            totalScore += max(0.0, d);
+        }
+        if (lane == 0u) {
+            F32Buf SC = F32Buf(pc.scores_addr);
+            SC.d[tok * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+        }
+    } else {
+        uint tok = gl_WorkGroupID.x;
+        if (tok >= pc.batch) return;
+
+        uint basePos;
+        uint kvLen = resolveKvLen(tok, tree, basePos);
+        U32Buf SCNT = U32Buf(pc.sel_count_addr);
+        if (kvLen <= 2051u) {
+            if (t == 0u) SCNT.d[tok] = 0u;
+            return;
+        }
+
+        uint chain[8];
+        uint chainLen = 0u;
+        if (tree) buildTreeChain(tok, chain, chainLen);
+
+        uint nComplete = kvLen >> 2;
+        uint tailStart = nComplete << 2;
+        uint tailLen = kvLen - tailStart;
+        const uint TOP_BLKS = 512u;
+
+        F32Buf SC = F32Buf(pc.scores_addr);
+        U32Buf CELLS = U32Buf(pc.sel_cells_addr);
+        uint sOff = tok * pc.max_blocks;
+        uint cOff = tok * 2051u;
+
+        // 1. Exact 31-bit binary search for score threshold T where count(score >= T) >= TOP_BLKS
+        uint lo = 0u;
+        for (uint bit = 30u; bit < 31u; bit--) {
+            uint mid = lo | (1u << bit);
+            uint cnt = 0u;
+            for (uint blk = t; blk < nComplete; blk += 128u) {
+                uint u = floatBitsToUint(max(0.0, SC.d[sOff + blk]));
+                if (u >= mid) cnt++;
+            }
+            if (wgSumU(cnt, t) >= TOP_BLKS) lo = mid;
+        }
+        uint thresh = lo;
+
+        // 2. Count strictly greater than thresh
+        uint gtCnt = 0u;
+        for (uint blk = t; blk < nComplete; blk += 128u) {
+            uint u = floatBitsToUint(max(0.0, SC.d[sOff + blk]));
+            if (u > thresh) gtCnt++;
+        }
+        uint totalGt = wgSumU(gtCnt, t);
+        uint needTies = (totalGt < TOP_BLKS) ? (TOP_BLKS - totalGt) : 0u;
+
+        // 3. Deterministic smallest-blk-index cutoff for ties (u == thresh)
+        uint tieCut = 0u;
+        if (needTies > 0u) {
+            uint cutLo = 0u;
+            uint cutHi = nComplete;
+            for (uint iter = 0u; iter < 19u; iter++) {
+                if (cutLo >= cutHi) break;
+                uint mid = (cutLo + cutHi) >> 1;
+                uint cnt = 0u;
+                for (uint blk = t; blk < mid; blk += 128u) {
+                    uint u = floatBitsToUint(max(0.0, SC.d[sOff + blk]));
+                    if (u == thresh) cnt++;
+                }
+                if (wgSumU(cnt, t) < needTies) cutLo = mid + 1u;
+                else cutHi = mid;
+            }
+            tieCut = cutLo;
+        }
+
+        if (t == 0u) sWriteCursor = 0u;
+        barrier();
+
+        // 4. Emit EXACT deterministic set mapped to actual cache cells!
+        for (uint blk = t; blk < nComplete; blk += 128u) {
+            uint u = floatBitsToUint(max(0.0, SC.d[sOff + blk]));
+            if (u > thresh || (u == thresh && blk < tieCut)) {
+                uint slot = atomicAdd(sWriteCursor, 1u);
+                if (slot < TOP_BLKS) {
+                    uint baseCell = blk << 2;
+                    CELLS.d[cOff + slot * 4u + 0u] = mapCell(baseCell + 0u, basePos, tree, chain, chainLen);
+                    CELLS.d[cOff + slot * 4u + 1u] = mapCell(baseCell + 1u, basePos, tree, chain, chainLen);
+                    CELLS.d[cOff + slot * 4u + 2u] = mapCell(baseCell + 2u, basePos, tree, chain, chainLen);
+                    CELLS.d[cOff + slot * 4u + 3u] = mapCell(baseCell + 3u, basePos, tree, chain, chainLen);
+                }
+            }
+        }
+        barrier();
+
+        if (t < tailLen) {
+            CELLS.d[cOff + TOP_BLKS * 4u + t] = mapCell(tailStart + t, basePos, tree, chain, chainLen);
+        }
+        if (t == 0u) {
+            SCNT.d[tok] = TOP_BLKS * 4u + tailLen;
+        }
+    }
+}

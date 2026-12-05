@@ -1,0 +1,169 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Multi-mode Hyper-Connection, MTP EH-Prep, and Copy utility shader (pure BDA, Wave32).
+// Mode 0: Per-stream RMSNorm: xn[b, c, d] = RMSNorm(R[b, c, d], w_norm[c, d], eps)
+//         Dispatch: gx = batch * hc, local_size_x = 256
+// Mode 1: Scale + SiLU on down_inject output:
+//         u[0..low_rank-1] = SiLU(u * (1/hc)); u[low_rank..stride-1] = u * (1/hc)
+//         Dispatch: gx = (batch * stride + 255) / 256, local_size_x = 256
+// Mode 2: Sigmoid-gated stream mean:
+//         mixed[b, d] = (1/hc) * sum_{c=0..hc-1} xn[b, c, d] * sigmoid(up[b, c, d])
+//         Dispatch: gx = (batch * d_model + 255) / 256, local_size_x = 256
+// Mode 3: Broadcast emb[b, d] -> res_hc[b, c, d] for c=0..hc-1
+//         Dispatch: gx = (batch * hc * d_model + 255) / 256, local_size_x = 256
+// Mode 4: MTP EH-Prep:
+//         e_norm[b, d] = RMSNorm(emb[b, d], enorm[d], eps) -> eh_concat[b, c, 0..d_model-1]
+//         h_norm[b, c, d] = RMSNorm(h[b, c, d], hnorm[c, d], eps) -> eh_concat[b, c, d_model..2*d_model-1]
+//         Dispatch: gx = batch * (hc + 1), local_size_x = 256  (wgIdx % (hc+1) == hc does e_norm -> broadcast)
+//         Wait: simpler 2-pass or single-pass per (b, c): gx = batch * hc, compute both e_norm & h_norm[c] directly!
+// Mode 5: Copy F32: dst[i] = src[i]
+//         Dispatch: gx = (p0 + 255) / 256, local_size_x = 256
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;  // R / u / xn / emb / h_in / src
+    uint64_t b_addr;  // w_norm / unused / up / res_hc / emb_in / dst
+    uint64_t c_addr;  // xn / unused / mixed / unused / enorm / unused
+    uint64_t d_addr;  // unused / unused / unused / unused / hnorm / unused
+    uint64_t e_addr;  // unused / unused / unused / unused / eh_concat / unused
+    uint mode;
+    uint p0;          // d_model / stride / n_floats
+    uint p1;          // hc / low_rank
+    uint p2;          // batch
+    float eps;        // rms_eps or inv_hc
+} pc;
+
+shared float sRed[8]; // 256 / 32 = 8 Wave32 subgroups
+
+float wgSumSq(float v, uint t) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    if (t < 8u) tot = sRed[t];
+    tot = subgroupAdd(tot);
+    if (t == 0u) sRed[0] = tot;
+    barrier();
+    return sRed[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // Per-stream RMSNorm: gx = batch * hc
+        uint b = gl_WorkGroupID.x / pc.p1;
+        uint c = gl_WorkGroupID.x % pc.p1;
+        if (b >= pc.p2) return;
+        uint D = pc.p0;
+        F32Buf R = F32Buf(pc.a_addr);
+        F32Buf W = F32Buf(pc.b_addr);
+        F32Buf XN = F32Buf(pc.c_addr);
+        uint base = (b * pc.p1 + c) * D;
+        uint wbase = c * D;
+        float ss = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float v = R.d[base + i];
+            ss += v * v;
+        }
+        float invRms = inversesqrt(wgSumSq(ss, t) / float(D) + pc.eps);
+        for (uint i = t; i < D; i += 256u) {
+            XN.d[base + i] = R.d[base + i] * invRms * W.d[wbase + i];
+        }
+    } else if (pc.mode == 1u) {
+        // Scale by 1/hc on ALL elements [0..stride-1], SiLU on [0..low_rank-1].
+        // If b_addr != 0, also pack contiguous lo[b, 0..low_rank-1] into b_addr for batch > 1!
+        uint stride = pc.p0;
+        uint low_rank = pc.p1;
+        uint total = pc.p2 * stride;
+        if (gid >= total) return;
+        uint b = gid / stride;
+        uint col = gid % stride;
+        F32Buf U = F32Buf(pc.a_addr);
+        float v = U.d[gid] * pc.eps; // pc.eps holds 1.0 / hc
+        if (col < low_rank) {
+            v = v / (1.0 + exp(-v));
+            if (pc.b_addr != 0ul) {
+                F32Buf LOPACK = F32Buf(pc.b_addr);
+                LOPACK.d[b * low_rank + col] = v;
+            }
+        }
+        U.d[gid] = v;
+    } else if (pc.mode == 2u) {
+        // Sigmoid-gated stream mean: mixed[b, d] = (1/hc) * sum_c xn[b, c, d] * sigmoid(up[b, c, d])
+        uint D = pc.p0;
+        uint hc = pc.p1;
+        uint total = pc.p2 * D;
+        if (gid >= total) return;
+        uint b = gid / D;
+        uint d = gid % D;
+        F32Buf XN = F32Buf(pc.a_addr);
+        F32Buf UP = F32Buf(pc.b_addr);
+        F32Buf MX = F32Buf(pc.c_addr);
+        float acc = 0.0;
+        for (uint c = 0u; c < hc; c++) {
+            uint idx = (b * hc + c) * D + d;
+            float g = 1.0 / (1.0 + exp(-UP.d[idx]));
+            acc += XN.d[idx] * g;
+        }
+        MX.d[gid] = acc * (1.0 / float(hc));
+    } else if (pc.mode == 3u) {
+        // Broadcast emb[b, d] -> res_hc[b, c, d]
+        uint D = pc.p0;
+        uint hc = pc.p1;
+        uint total = pc.p2 * hc * D;
+        if (gid >= total) return;
+        uint b = gid / (hc * D);
+        uint d = gid % D;
+        F32Buf EMB = F32Buf(pc.a_addr);
+        F32Buf RES = F32Buf(pc.b_addr);
+        RES.d[gid] = EMB.d[b * D + d];
+    } else if (pc.mode == 4u) {
+        // MTP EH-Prep: gx = batch * hc
+        // a=h_in [B, hc, D], b=emb_in [B, D], c=enorm [D], d=hnorm [hc, D], e=eh_concat [B, hc, 2*D]
+        uint b = gl_WorkGroupID.x / pc.p1;
+        uint c = gl_WorkGroupID.x % pc.p1;
+        if (b >= pc.p2) return;
+        uint D = pc.p0;
+        F32Buf H = F32Buf(pc.a_addr);
+        F32Buf E = F32Buf(pc.b_addr);
+        F32Buf EW = F32Buf(pc.c_addr);
+        F32Buf HW = F32Buf(pc.d_addr);
+        F32Buf OUT = F32Buf(pc.e_addr);
+
+        uint eBase = b * D;
+        float ess = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float v = E.d[eBase + i];
+            ess += v * v;
+        }
+        float invE = inversesqrt(wgSumSq(ess, t) / float(D) + pc.eps);
+
+        uint hBase = (b * pc.p1 + c) * D;
+        float hss = 0.0;
+        for (uint i = t; i < D; i += 256u) {
+            float v = H.d[hBase + i];
+            hss += v * v;
+        }
+        float invH = inversesqrt(wgSumSq(hss, t) / float(D) + pc.eps);
+
+        uint oBase = (b * pc.p1 + c) * (2u * D);
+        uint hwBase = c * D;
+        for (uint i = t; i < D; i += 256u) {
+            OUT.d[oBase + i]     = E.d[eBase + i] * invE * EW.d[i];
+            OUT.d[oBase + D + i] = H.d[hBase + i] * invH * HW.d[hwBase + i];
+        }
+    } else if (pc.mode == 5u) {
+        // Copy F32: p0 = n_floats
+        if (gid >= pc.p0) return;
+        F32Buf SRC = F32Buf(pc.a_addr);
+        F32Buf DST = F32Buf(pc.b_addr);
+        DST.d[gid] = SRC.d[gid];
+    }
+}

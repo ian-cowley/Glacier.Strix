@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// In-place Normalized Fast Walsh-Hadamard Transform (FWHT) for Tier 2 Block-Hadamard Rotations.
+// Supports power-of-two block sizes up to 2048 (H_512, H_2048, H_256) in Wave32 LDS with shift-only indexing.
+// Dispatch: gx = total_elems / block_size, gy = 1, gz = 1, local_size_x = 256 (requiredSubgroupSize = 32).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t data_addr;
+    uint block_size;   // 256, 512, 1024, or 2048
+    uint total_elems;
+} pc;
+
+shared float sBuf[2048];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint B = pc.block_size;
+    uint base = gl_WorkGroupID.x * B;
+    if (base >= pc.total_elems) return;
+
+    F32Buf D = F32Buf(pc.data_addr);
+    for (uint i = t; i < B; i += 256u) {
+        sBuf[i] = D.d[base + i];
+    }
+    barrier();
+
+    uint halfCount = B >> 1;
+    uint shift = 0u;
+    for (uint stride = 1u; stride < B; stride <<= 1, shift++) {
+        uint mask = stride - 1u;
+        for (uint p = t; p < halfCount; p += 256u) {
+            uint blk = p >> shift;
+            uint off = p & mask;
+            uint i0 = (blk << (shift + 1u)) + off;
+            uint i1 = i0 + stride;
+            float a = sBuf[i0];
+            float b = sBuf[i1];
+            sBuf[i0] = a + b;
+            sBuf[i1] = a - b;
+        }
+        barrier();
+    }
+
+    float scale = inversesqrt(float(B));
+    for (uint i = t; i < B; i += 256u) {
+        D.d[base + i] = sBuf[i] * scale;
+    }
+}

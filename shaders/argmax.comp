@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Deterministic GPU-side Greedy ArgMax over [batch, n_cols] -> out_ids[batch], out_vals[batch].
+// Tie-breaks by smallest column index.
+// Dispatch: gx = batch, gy = 1, gz = 1, local_size_x = 256 (requiredSubgroupSize = 32).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutF32 { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;
+    uint64_t out_ids_addr;
+    uint64_t out_vals_addr;
+    uint n_cols;
+    uint batch;
+} pc;
+
+shared float sVal[8];
+shared uint  sIdx[8];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    if (b >= pc.batch) return;
+    uint t = gl_LocalInvocationID.x;
+
+    F32Buf LOG = F32Buf(pc.logits_addr);
+    uint base = b * pc.n_cols;
+
+    float bestV = -3.402823466e+38;
+    uint  bestI = 0u;
+
+    for (uint i = t; i < pc.n_cols; i += 256u) {
+        float v = LOG.d[base + i];
+        if (v > bestV) {
+            bestV = v;
+            bestI = i;
+        }
+    }
+
+    float sgMax = subgroupMax(bestV);
+    uint sgCand = (bestV == sgMax) ? bestI : 0xFFFFFFFFu;
+    uint sgIdx  = subgroupMin(sgCand);
+
+    if (gl_SubgroupInvocationID == 0u) {
+        sVal[gl_SubgroupID] = sgMax;
+        sIdx[gl_SubgroupID] = sgIdx;
+    }
+    barrier();
+
+    if (t == 0u) {
+        float gMax = sVal[0];
+        uint  gIdx = sIdx[0];
+        for (uint j = 1u; j < 8u; j++) {
+            if (sVal[j] > gMax || (sVal[j] == gMax && sIdx[j] < gIdx)) {
+                gMax = sVal[j];
+                gIdx = sIdx[j];
+            }
+        }
+        U32Buf OIDS = U32Buf(pc.out_ids_addr);
+        OutF32 OVAL = OutF32(pc.out_vals_addr);
+        OIDS.d[b] = gIdx;
+        OVAL.d[b] = gMax;
+    }
+}

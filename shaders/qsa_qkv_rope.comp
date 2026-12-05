@@ -1,0 +1,240 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Exact Qwen4-35B-A3B QSA Attention Prep + KV Cache Write + Lightning Indexer Prep & 4-Token Block Pooling:
+//   StepControlBlock layout (at ctrl_addr):
+//     [0]=pos, [1]=kv_len, [2]=n_complete_blks, [3]=tail_start, [4]=tail_len,
+//     [5]=qsa_active, [6]=mtp_pos, [7]=mtp_kv_len, [8]=batch_size, [9]=flags
+//   StepControlBlock.flags ([9]) protocol (ignored when is_mtp_ctrl / pc.flags bit 1 == 1):
+//     bit 0 (1): is_tree_verify -> cache slot = basePos + b, RoPE pos = tok_ids[b] (k_addr), Mode 2 skipped!
+//     bit 1 (2): commit_pool_only -> Mode 0 & Mode 1 skipped; Mode 2 pools newly committed blocks on GPU!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;     // mode0: q_full     | mode1: idx_q          | mode2: idx_k_raw_cache (F16)
+    uint64_t b_addr;     // mode0: q_out      | mode1: idx_q_norm     | mode2: idx_k_norm (F32)
+    uint64_t c_addr;     // mode0: q_gate_out | mode1: idx_k_raw      | mode2: idx_k_pool_cache (F16)
+    uint64_t d_addr;     // mode0: k_cur      | mode1: idx_k_raw_cache| mode2: ctrl_addr
+    uint64_t e_addr;     // mode0: v_cur      | mode1: ctrl_addr      | mode2: unused
+    uint64_t f_addr;     // mode0: attn_q_norm
+    uint64_t g_addr;     // mode0: attn_k_norm
+    uint64_t h_addr;     // mode0: k_cache (F16)
+    uint64_t i_addr;     // mode0: v_cache (F16)
+    uint64_t j_addr;     // mode0: ctrl_addr
+    uint64_t k_addr;     // mode0/mode1: node_pos_addr (sc.tok_ids for tree verify!)
+    uint mode;
+    uint start_pos;
+    uint batch;
+    uint flags;          // bit 0: use_ctrl_block, bit 1: is_mtp_ctrl
+    float rope_base;     // 10000000.0
+    float eps;           // 1e-6
+} pc;
+
+shared float sVec[256];
+shared float sRed[4];
+
+float wgSum(float v, uint t) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sRed[gl_SubgroupID] = s;
+    barrier();
+    float tot = (t < 4u) ? sRed[t] : 0.0;
+    tot = subgroupAdd(tot);
+    if (t == 0u) sRed[0] = tot;
+    barrier();
+    return sRed[0];
+}
+
+uint16_t f32ToF16(float v) {
+    return uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu);
+}
+
+float f16ToF32(uint16_t h) {
+    return unpackHalf2x16(uint(h)).x;
+}
+
+uint readCtrlFlags(uint64_t ctrl_addr) {
+    if ((pc.flags & 2u) != 0u || ctrl_addr == 0ul) return 0u;
+    return U32Buf(ctrl_addr).d[9];
+}
+
+uint resolveBasePos(uint64_t ctrl_addr) {
+    if ((pc.flags & 1u) != 0u) {
+        U32Buf CTRL = U32Buf(ctrl_addr);
+        return ((pc.flags & 2u) != 0u) ? CTRL.d[6] : CTRL.d[0];
+    }
+    return pc.start_pos;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..127
+
+    if (pc.mode == 0u) {
+        uint ctrlFlags = readCtrlFlags(pc.j_addr);
+        if ((ctrlFlags & 2u) != 0u) return; // commit_pool_only skips Mode 0
+
+        const uint NH = 16u;
+        const uint NKV = 2u;
+        const uint HD = 256u;
+        uint totalH = NH + NKV; // 18
+        uint b = gl_WorkGroupID.x / totalH;
+        uint sub = gl_WorkGroupID.x % totalH;
+        if (b >= pc.batch) return;
+
+        uint basePos = resolveBasePos(pc.j_addr);
+        uint cachePos = basePos + b;
+        uint ropePos = ((ctrlFlags & 1u) != 0u && pc.k_addr != 0ul) ? U32Buf(pc.k_addr).d[b] : cachePos;
+
+        if (sub < NH) {
+            F32Buf QF = F32Buf(pc.a_addr);
+            F32Buf QO = F32Buf(pc.b_addr);
+            F32Buf GO = F32Buf(pc.c_addr);
+            F32Buf WN = F32Buf(pc.f_addr);
+
+            uint inBase = (b * NH + sub) * 512u;
+            uint outBase = (b * NH + sub) * HD;
+
+            float v0 = QF.d[inBase + t];
+            float v1 = QF.d[inBase + t + 128u];
+            GO.d[outBase + t]        = QF.d[inBase + 256u + t];
+            GO.d[outBase + t + 128u] = QF.d[inBase + 256u + t + 128u];
+
+            float ss = v0 * v0 + v1 * v1;
+            float invRms = inversesqrt(wgSum(ss, t) * (1.0 / 256.0) + pc.eps);
+            sVec[t]        = v0 * invRms * WN.d[t];
+            sVec[t + 128u] = v1 * invRms * WN.d[t + 128u];
+            barrier();
+
+            if (t < 32u) {
+                float theta = float(ropePos) * pow(pc.rope_base, -2.0 * float(t) / 64.0);
+                float ct = cos(theta);
+                float st = sin(theta);
+                float x0 = sVec[t];
+                float x1 = sVec[t + 32u];
+                sVec[t]       = x0 * ct - x1 * st;
+                sVec[t + 32u] = x0 * st + x1 * ct;
+            }
+            barrier();
+
+            QO.d[outBase + t]        = sVec[t];
+            QO.d[outBase + t + 128u] = sVec[t + 128u];
+        } else {
+            uint kv = sub - NH; // 0..1
+            F32Buf KC  = F32Buf(pc.d_addr);
+            F32Buf VC  = F32Buf(pc.e_addr);
+            F32Buf WN  = F32Buf(pc.g_addr);
+            U16Buf KCA = U16Buf(pc.h_addr);
+            U16Buf VCA = U16Buf(pc.i_addr);
+
+            uint inBase = (b * NKV + kv) * HD;
+            uint cacheBase = (cachePos * NKV + kv) * HD;
+
+            float k0 = KC.d[inBase + t];
+            float k1 = KC.d[inBase + t + 128u];
+            float ss = k0 * k0 + k1 * k1;
+            float invRms = inversesqrt(wgSum(ss, t) * (1.0 / 256.0) + pc.eps);
+            sVec[t]        = k0 * invRms * WN.d[t];
+            sVec[t + 128u] = k1 * invRms * WN.d[t + 128u];
+            barrier();
+
+            if (t < 32u) {
+                float theta = float(ropePos) * pow(pc.rope_base, -2.0 * float(t) / 64.0);
+                float ct = cos(theta);
+                float st = sin(theta);
+                float x0 = sVec[t];
+                float x1 = sVec[t + 32u];
+                sVec[t]       = x0 * ct - x1 * st;
+                sVec[t + 32u] = x0 * st + x1 * ct;
+            }
+            barrier();
+
+            KCA.d[cacheBase + t]        = f32ToF16(sVec[t]);
+            KCA.d[cacheBase + t + 128u] = f32ToF16(sVec[t + 128u]);
+            VCA.d[cacheBase + t]        = f32ToF16(VC.d[inBase + t]);
+            VCA.d[cacheBase + t + 128u] = f32ToF16(VC.d[inBase + t + 128u]);
+        }
+    } else if (pc.mode == 1u) {
+        uint ctrlFlags = readCtrlFlags(pc.e_addr);
+        if ((ctrlFlags & 2u) != 0u) return; // commit_pool_only skips Mode 1
+
+        const uint IH = 4u;
+        uint totalH = IH + 1u; // 5
+        uint b = gl_WorkGroupID.x / totalH;
+        uint sub = gl_WorkGroupID.x % totalH;
+        if (b >= pc.batch) return;
+
+        uint basePos = resolveBasePos(pc.e_addr);
+        uint cachePos = basePos + b;
+        uint ropePos = ((ctrlFlags & 1u) != 0u && pc.k_addr != 0ul) ? U32Buf(pc.k_addr).d[b] : cachePos;
+
+        if (sub < IH) {
+            F32Buf IQ = F32Buf(pc.a_addr);
+            F32Buf WN = F32Buf(pc.b_addr);
+            uint base = (b * IH + sub) * 128u;
+            float v = IQ.d[base + t];
+            float invRms = inversesqrt(wgSum(v * v, t) * (1.0 / 128.0) + pc.eps);
+            sVec[t] = v * invRms * WN.d[t];
+            barrier();
+            if (t < 32u) {
+                float theta = float(ropePos) * pow(pc.rope_base, -2.0 * float(t) / 64.0);
+                float ct = cos(theta);
+                float st = sin(theta);
+                float x0 = sVec[t];
+                float x1 = sVec[t + 32u];
+                sVec[t]       = x0 * ct - x1 * st;
+                sVec[t + 32u] = x0 * st + x1 * ct;
+            }
+            barrier();
+            IQ.d[base + t] = sVec[t];
+        } else {
+            // Store raw K (NO norm, NO RoPE!) into idx_k_raw_cache[cachePos, 0..127]
+            F32Buf KR  = F32Buf(pc.c_addr);
+            U16Buf KRC = U16Buf(pc.d_addr);
+            KRC.d[cachePos * 128u + t] = f32ToF16(KR.d[b * 128u + t]);
+        }
+    } else {
+        // Mode 2: 4-token block pooling when (pos & 3) == 3 -> rotated at first member pos = 4*blk!
+        // CRITICAL: Never mutate idx_k_pool_cache during speculative tree verify (ctrlFlags bit 0)!
+        uint ctrlFlags = readCtrlFlags(pc.d_addr);
+        if ((ctrlFlags & 1u) != 0u) return;
+
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.batch) return;
+        uint pos = resolveBasePos(pc.d_addr) + b;
+        if ((pos & 3u) != 3u) return;
+
+        uint blk = pos >> 2;
+        uint p0 = blk * 4u;
+        U16Buf KRC = U16Buf(pc.a_addr);
+        F32Buf WN  = F32Buf(pc.b_addr);
+        U16Buf KPC = U16Buf(pc.c_addr);
+
+        float avg = 0.25 * (
+            f16ToF32(KRC.d[(p0 + 0u) * 128u + t]) +
+            f16ToF32(KRC.d[(p0 + 1u) * 128u + t]) +
+            f16ToF32(KRC.d[(p0 + 2u) * 128u + t]) +
+            f16ToF32(KRC.d[(p0 + 3u) * 128u + t])
+        );
+        float invRms = inversesqrt(wgSum(avg * avg, t) * (1.0 / 128.0) + pc.eps);
+        sVec[t] = avg * invRms * WN.d[t];
+        barrier();
+
+        if (t < 32u) {
+            float theta = float(p0) * pow(pc.rope_base, -2.0 * float(t) / 64.0);
+            float ct = cos(theta);
+            float st = sin(theta);
+            float x0 = sVec[t];
+            float x1 = sVec[t + 32u];
+            sVec[t]       = x0 * ct - x1 * st;
+            sVec[t + 32u] = x0 * st + x1 * ct;
+        }
+        barrier();
+        KPC.d[blk * 128u + t] = f32ToF16(sVec[t]);
+    }
+}

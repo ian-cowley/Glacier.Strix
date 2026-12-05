@@ -1,0 +1,40 @@
+# Build outputs
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+*.spv
+
+# Model weights, sidecars, and quantized caches
+*.gguf
+*.gguf_file
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# Logs and local environment files
+*.log
+*.jsonl
+.env
+.env.*
+appsettings*.json
+
+# Editors and OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
