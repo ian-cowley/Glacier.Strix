@@ -41,7 +41,7 @@ All measurements were taken on the same 64 GiB **[GMKtec NucBox EVO-X1](https://
 | `Glacier.Strix` (`Strix-Q3K-Hadamard`) | 15.29 GiB | 1.76 s | **33.10 tok/s (+78%)** | **38.0–43.8 tok/s (+47–69%)** | 432 tok/s | 149 / 200 | 120 / 180 | 0.22 s |
 
 Profile details:
-- **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended)**: 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`ian-cowley/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/ian-cowley/Qwen4-35B-A3B-Glacier-Strix-GGUF).
+- **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended)**: 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF).
 - **`Strix-Q3K-Hadamard` (`15.29 GiB`, max speed)**: 256-slice `imatrix` `Q3_K` routed MoE experts + `H_2048` Attn/GDN inputs. Fastest raw token rate (`33.1` plain / `43.8` peak MTP) with modest coding-accuracy trade-off relative to `Strix-Q4K-Hadamard` and `UD-Q4_K_XL`.
 
 ### Multi-Slot Cross-Session GPU Prefix Cache Proof (`--ctx 65536`)
@@ -93,7 +93,7 @@ Build outputs in `build/`:
 
 ### 1. Obtain Model Weights & Companion Files
 
-- **Trunk GGUF**: Download `Qwen4-35B-A3B-Strix-Q4K-Hadamard.gguf` + `strix_shortlist_16k.bin` from [`ian-cowley/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/ian-cowley/Qwen4-35B-A3B-Glacier-Strix-GGUF) (or use standard `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL`).
+- **Trunk GGUF**: Download `Qwen4-35B-A3B-Strix-Q4K-Hadamard.gguf` + `strix_shortlist_16k.bin` from [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF) (or use standard `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL`).
 - **PLE Engram Table**: Download `Qwen4-35B-A3B-engram-Q8_0.gguf_file` from `unsloth/Qwen4-35B-A3B-GGUF`.
 - **Optional**: Rebuild the 16K `Q4_K` MTP shortlist sidecar from any `Qwen4-35B-A3B` GGUF with `python3 tools/build_lmhead_sidecar.py`.
 
@@ -164,7 +164,7 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
 
 - [`ian-cowley/Glacier.MemEx`](https://github.com/ian-cowley/Glacier.MemEx) — Episodic memory engine and `Glacier.MemEx.Gateway` transparent OpenAI proxy (Turn-1 frozen recall, idle sleep consolidation, utility-gated domain filtering)
 - [`ian-cowley/Glacier.Inference`](https://github.com/ian-cowley/Glacier.Inference) — .NET 10 inference host with P/Invoke bindings to `libglacier_strix.so` (`Qwen4StrixNativeModel.cs`)
-- [`ian-cowley/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/ian-cowley/Qwen4-35B-A3B-Glacier-Strix-GGUF) — Pre-built `Strix-Q4K-Hadamard` GGUF and 16K shortlist sidecar
+- [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF) — Pre-built `Strix-Q4K-Hadamard` GGUF and 16K shortlist sidecar
 
 ## Known Limits & Trade-Offs
 
