@@ -30,7 +30,7 @@ void strix_default_load_params(strix_load_params_t* params) {
     std::memset(params, 0, sizeof(*params));
     params->device_ordinal       = 0;
     params->max_seq_len          = 8192;
-    params->max_batch            = 256;
+    params->max_batch            = 512;
     params->use_mtp              = 1;
     params->mtp_depth            = 2;
     params->use_tree_mtp         = 0;
@@ -39,6 +39,7 @@ void strix_default_load_params(strix_load_params_t* params) {
     params->adaptive_k_threshold = 1.0f;
     params->adaptive_k_min       = 8;
     params->moe_spec_budget      = 0;
+    params->use_int8_kv          = 0;
 }
 
 void strix_default_gen_params(strix_gen_params_t* params) {
@@ -64,7 +65,8 @@ strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, siz
         strix::RuntimeOptions opts{};
         opts.device_ordinal       = params->device_ordinal;
         opts.max_seq_len          = params->max_seq_len > 0 ? params->max_seq_len : 8192;
-        opts.max_batch            = params->max_batch > 0 ? params->max_batch : 256;
+        opts.max_batch            = params->max_batch > 0 ? params->max_batch : 512;
+        opts.use_int8_kv          = params->use_int8_kv != 0;
         if (params->shader_dir && params->shader_dir[0] != '\0') opts.shader_dir = params->shader_dir;
         if (params->engram_gguf_path && params->engram_gguf_path[0] != '\0') opts.engram_gguf_path = params->engram_gguf_path;
         if (params->mtp_gguf_path && params->mtp_gguf_path[0] != '\0') opts.mtp_gguf_path = params->mtp_gguf_path;

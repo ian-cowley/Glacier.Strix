@@ -19,7 +19,7 @@ typedef struct strix_load_params_t {
     const char* shader_dir;           // Optional SPIR-V directory (NULL = compiled default)
     int32_t     device_ordinal;       // Vulkan GPU ordinal (0 = Radeon 890M)
     int32_t     max_seq_len;          // KV cache capacity (e.g. 8192 or 32768)
-    int32_t     max_batch;            // Prefill chunk size (e.g. 256)
+    int32_t     max_batch;            // Prefill chunk size (e.g. 512)
     int32_t     use_mtp;              // 1 = enable native MTP drafting
     int32_t     mtp_depth;            // Draft depth (2..4)
     int32_t     use_tree_mtp;         // 1 = 5-node Width-2 Depth-3 tree + TreeWY
@@ -28,6 +28,7 @@ typedef struct strix_load_params_t {
     float       adaptive_k_threshold; // 1.0f = lossless off; e.g. 0.88f for Tier 2
     int32_t     adaptive_k_min;       // 8 = lossless off; e.g. 5 for Tier 2
     int32_t     moe_spec_budget;      // 0 = lossless off; e.g. 16 for Tier 2
+    int32_t     use_int8_kv;          // 0 = FP16 KV (default), 1 = per-64 INT8 QSA+MTP KV
 } strix_load_params_t;
 
 typedef struct strix_gen_params_t {

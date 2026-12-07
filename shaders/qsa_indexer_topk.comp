@@ -4,9 +4,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Exact Deterministic Qwen4-35B-A3B QSA Lightning Indexer Scoring & Top-512 Block Selection:
-//   Mode 0: score[tok, blk] = sum_{h=0..3} (1/sqrt(128)) * max(0.0, dot(idx_q[tok, h], k_pool[blk]))
+//   Mode 0 (Multi-Query QSA_ROWS + 16 blks/sg):
+//     Reads k_pool[blk] ONCE per QSA_ROWS queries (1, 8, or 16) via 64-bit uvec2 loads!
+//     score[tok, blk] = sum_{h=0..3} (1/sqrt(128)) * max(0.0, dot(idx_q[tok, h], k_pool[blk]))
 //   Mode 1: Exact Top-512 blocks with 100% DETERMINISTIC smallest-blk-index tie-breaking.
 //   Tree-Verify Aware (StepControlBlock.flags bit 0 == 1):
 //     - Uses true logical position ropePos = node_pos[tok] (sc.tok_ids) and ancestor chain from tree_parents!
@@ -15,10 +18,13 @@
 //     - Emits exact cache cell indices for both newly completed blocks and tail cells (bit-identical to Plain!).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint QSA_ROWS = 1u; // 1 (B=1), 8 (B=2..8), 16 (B>=9)
+
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 
 layout(push_constant) uniform PC {
@@ -44,6 +50,7 @@ layout(push_constant) uniform PC {
 
 shared uint sRedU[4];
 shared uint sWriteCursor;
+shared float sIQ[16 * 4 * 128]; // 32 KB LDS for up to 16 query rows x 4 heads x 128 dims
 
 bool isTreeMode() {
     if ((pc.flags & 2u) != 0u || pc.ctrl_addr == 0ul) return false;
@@ -113,78 +120,177 @@ void main() {
     bool tree = isTreeMode();
 
     if (pc.mode == 0u) {
-        uint tok = gl_WorkGroupID.y;
-        if (tok >= pc.batch) return;
-        uint basePos;
-        uint kvLen = resolveKvLen(tok, tree, basePos);
-        if (kvLen <= 2051u) return;
+        const uint BLKS_PER_SG = 16u;
+        uint tokBase = gl_WorkGroupID.y * QSA_ROWS;
+        if (tokBase >= pc.batch) return;
+        uint nQ = min(QSA_ROWS, pc.batch - tokBase);
 
-        uint nComplete = kvLen >> 2;
-        uint blk = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-        if (blk >= nComplete) return;
+        uint basePos = resolveBasePos();
+        uint maxKvLen = 0u;
+        uint qKvLen[16];
+        for (uint q = 0u; q < nQ; q++) {
+            uint bp;
+            uint kl = resolveKvLen(tokBase + q, tree, bp);
+            qKvLen[q] = kl;
+            if (kl > maxKvLen) maxKvLen = kl;
+        }
+        if (maxKvLen <= 2051u) return;
 
+        uint maxComplete = maxKvLen >> 2;
+        uint blkStart = gl_WorkGroupID.x * (4u * BLKS_PER_SG) + gl_SubgroupID * BLKS_PER_SG;
         uint lane = gl_SubgroupInvocationID;
         uint nCommittedBlks = basePos >> 2;
-        vec4 kv;
-
-        if (!tree || blk < nCommittedBlks) {
-            U16Buf KP = U16Buf(pc.k_pool_addr);
-            kv = loadF16x4(KP, blk * 128u + lane * 4u);
-        } else {
-            // On-the-fly Wave32 pooling of newly completed tree block along tok's exact ancestor path!
-            uint chain[8];
-            uint chainLen;
-            buildTreeChain(tok, chain, chainLen);
-            uint p0 = blk * 4u;
-            uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
-            uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
-            uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
-            uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
-
-            U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
-            vec4 avg = 0.25 * (
-                loadF16x4(KRC, c0 * 128u + lane * 4u) +
-                loadF16x4(KRC, c1 * 128u + lane * 4u) +
-                loadF16x4(KRC, c2 * 128u + lane * 4u) +
-                loadF16x4(KRC, c3 * 128u + lane * 4u)
-            );
-            float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
-            vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
-            vec4 v = avg * invRms * wn;
-
-            // NeoX partial RoPE on dims [0..63] at position p0 = 4*blk via Wave32 shuffle (lane ^ 8)
-            vec4 partner = subgroupShuffle(v, lane ^ 8u);
-            if (lane < 16u) {
-                uint pairBase = (lane & 7u) * 4u;
-                bool isHi = (lane >= 8u);
-                vec4 vRot;
-                for (uint j = 0u; j < 4u; j++) {
-                    float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
-                    float ct = cos(theta);
-                    float st = sin(theta);
-                    float x0 = isHi ? partner[j] : v[j];
-                    float x1 = isHi ? v[j] : partner[j];
-                    vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
-                }
-                v = vRot;
-            }
-            // Match FP16 pool cache precision bit-for-bit
-            vec2 h01 = unpackHalf2x16(packHalf2x16(v.xy));
-            vec2 h23 = unpackHalf2x16(packHalf2x16(v.zw));
-            kv = vec4(h01, h23);
-        }
 
         F32Buf IQ = F32Buf(pc.idx_q_addr);
-        float totalScore = 0.0;
-        for (uint h = 0u; h < 4u; h++) {
-            uint qBase = (tok * 4u + h) * 128u + lane * 4u;
-            vec4 qv = vec4(IQ.d[qBase + 0u], IQ.d[qBase + 1u], IQ.d[qBase + 2u], IQ.d[qBase + 3u]);
-            float d = subgroupAdd(dot(qv, kv));
-            totalScore += max(0.0, d);
+        F32Buf SC = F32Buf(pc.scores_addr);
+        Uvec2Buf KP2 = Uvec2Buf(pc.k_pool_addr);
+
+        if (QSA_ROWS == 1u) {
+            if (blkStart >= maxComplete) return;
+            uint qBase0 = (tokBase * 4u + 0u) * 128u + lane * 4u;
+            vec4 iq0 = vec4(IQ.d[qBase0 + 0u], IQ.d[qBase0 + 1u], IQ.d[qBase0 + 2u], IQ.d[qBase0 + 3u]);
+            vec4 iq1 = vec4(IQ.d[qBase0 + 128u], IQ.d[qBase0 + 129u], IQ.d[qBase0 + 130u], IQ.d[qBase0 + 131u]);
+            vec4 iq2 = vec4(IQ.d[qBase0 + 256u], IQ.d[qBase0 + 257u], IQ.d[qBase0 + 258u], IQ.d[qBase0 + 259u]);
+            vec4 iq3 = vec4(IQ.d[qBase0 + 384u], IQ.d[qBase0 + 385u], IQ.d[qBase0 + 386u], IQ.d[qBase0 + 387u]);
+
+            uint blkEnd = min(blkStart + BLKS_PER_SG, maxComplete);
+            for (uint blk = blkStart; blk < blkEnd; blk++) {
+                vec4 kv;
+                if (!tree || blk < nCommittedBlks) {
+                    uvec2 kp = KP2.d[blk * 32u + lane];
+                    kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+                } else {
+                    uint chain[8];
+                    uint chainLen;
+                    buildTreeChain(tokBase, chain, chainLen);
+                    uint p0 = blk * 4u;
+                    uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
+                    uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
+                    uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
+                    uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
+
+                    U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
+                    vec4 avg = 0.25 * (
+                        loadF16x4(KRC, c0 * 128u + lane * 4u) +
+                        loadF16x4(KRC, c1 * 128u + lane * 4u) +
+                        loadF16x4(KRC, c2 * 128u + lane * 4u) +
+                        loadF16x4(KRC, c3 * 128u + lane * 4u)
+                    );
+                    float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
+                    vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
+                    vec4 v = avg * invRms * wn;
+
+                    vec4 partner = subgroupShuffle(v, lane ^ 8u);
+                    if (lane < 16u) {
+                        uint pairBase = (lane & 7u) * 4u;
+                        bool isHi = (lane >= 8u);
+                        vec4 vRot;
+                        for (uint j = 0u; j < 4u; j++) {
+                            float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
+                            float ct = cos(theta);
+                            float st = sin(theta);
+                            float x0 = isHi ? partner[j] : v[j];
+                            float x1 = isHi ? v[j] : partner[j];
+                            vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
+                        }
+                        v = vRot;
+                    }
+                    kv = vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+                }
+                float totalScore = max(0.0, subgroupAdd(dot(iq0, kv)))
+                                 + max(0.0, subgroupAdd(dot(iq1, kv)))
+                                 + max(0.0, subgroupAdd(dot(iq2, kv)))
+                                 + max(0.0, subgroupAdd(dot(iq3, kv)));
+                if (lane == 0u) {
+                    SC.d[tokBase * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                }
+            }
+            return;
         }
-        if (lane == 0u) {
-            F32Buf SC = F32Buf(pc.scores_addr);
-            SC.d[tok * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+
+        // Multi-query tile (QSA_ROWS = 8 or 16): cooperatively load idx_q into LDS ONCE per WG!
+        uint totalQFloats = nQ * 512u;
+        uint qOffBase = tokBase * 512u;
+        for (uint idx = t; idx < totalQFloats; idx += 128u) {
+            sIQ[idx] = IQ.d[qOffBase + idx];
+        }
+        barrier();
+
+        if (blkStart >= maxComplete) return;
+        uint blkEnd = min(blkStart + BLKS_PER_SG, maxComplete);
+
+        for (uint blk = blkStart; blk < blkEnd; blk++) {
+            if (!tree || blk < nCommittedBlks) {
+                uvec2 kp = KP2.d[blk * 32u + lane];
+                vec4 kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+
+                for (uint q = 0u; q < nQ; q++) {
+                    uint kl = qKvLen[q];
+                    if (kl <= 2051u || blk >= (kl >> 2)) continue;
+                    uint sBase = q * 512u + lane * 4u;
+                    float totalScore = 0.0;
+                    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                        uint qb = sBase + h * 128u;
+                        vec4 qv = vec4(sIQ[qb + 0u], sIQ[qb + 1u], sIQ[qb + 2u], sIQ[qb + 3u]);
+                        totalScore += max(0.0, subgroupAdd(dot(qv, kv)));
+                    }
+                    if (lane == 0u) {
+                        SC.d[(tokBase + q) * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                    }
+                }
+            } else {
+                for (uint q = 0u; q < nQ; q++) {
+                    uint kl = qKvLen[q];
+                    if (kl <= 2051u || blk >= (kl >> 2)) continue;
+                    uint tok = tokBase + q;
+                    uint chain[8];
+                    uint chainLen;
+                    buildTreeChain(tok, chain, chainLen);
+                    uint p0 = blk * 4u;
+                    uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
+                    uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
+                    uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
+                    uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
+
+                    U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
+                    vec4 avg = 0.25 * (
+                        loadF16x4(KRC, c0 * 128u + lane * 4u) +
+                        loadF16x4(KRC, c1 * 128u + lane * 4u) +
+                        loadF16x4(KRC, c2 * 128u + lane * 4u) +
+                        loadF16x4(KRC, c3 * 128u + lane * 4u)
+                    );
+                    float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
+                    vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
+                    vec4 v = avg * invRms * wn;
+
+                    vec4 partner = subgroupShuffle(v, lane ^ 8u);
+                    if (lane < 16u) {
+                        uint pairBase = (lane & 7u) * 4u;
+                        bool isHi = (lane >= 8u);
+                        vec4 vRot;
+                        for (uint j = 0u; j < 4u; j++) {
+                            float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
+                            float ct = cos(theta);
+                            float st = sin(theta);
+                            float x0 = isHi ? partner[j] : v[j];
+                            float x1 = isHi ? v[j] : partner[j];
+                            vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
+                        }
+                        v = vRot;
+                    }
+                    vec4 kv = vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+                    uint sBase = q * 512u + lane * 4u;
+                    float totalScore = 0.0;
+                    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                        uint qb = sBase + h * 128u;
+                        vec4 qv = vec4(sIQ[qb + 0u], sIQ[qb + 1u], sIQ[qb + 2u], sIQ[qb + 3u]);
+                        totalScore += max(0.0, subgroupAdd(dot(qv, kv)));
+                    }
+                    if (lane == 0u) {
+                        SC.d[tok * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                    }
+                }
+            }
         }
     } else {
         uint tok = gl_WorkGroupID.x;
@@ -256,11 +362,28 @@ void main() {
         if (t == 0u) sWriteCursor = 0u;
         barrier();
 
-        // 4. Emit EXACT deterministic set mapped to actual cache cells!
-        for (uint blk = t; blk < nComplete; blk += 128u) {
-            uint u = floatBitsToUint(max(0.0, SC.d[sOff + blk]));
-            if (u > thresh || (u == thresh && blk < tieCut)) {
-                uint slot = atomicAdd(sWriteCursor, 1u);
+        // 4. Emit EXACT deterministic set in strictly ascending blk order (zero atomic jitter + sequential KV DRAM access!).
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        for (uint blk0 = 0u; blk0 < nComplete; blk0 += 128u) {
+            uint blk = blk0 + t;
+            bool keep = false;
+            if (blk < nComplete) {
+                uint u = floatBitsToUint(max(0.0, SC.d[sOff + blk]));
+                keep = (u > thresh || (u == thresh && blk < tieCut));
+            }
+            uint myBit = keep ? 1u : 0u;
+            uint sgOff = subgroupExclusiveAdd(myBit);
+            uint sgCnt = subgroupAdd(myBit);
+            if (lane == 0u) sRedU[sg] = sgCnt;
+            barrier();
+
+            uint sgPrefix = 0u;
+            if (sg > 0u) sgPrefix += sRedU[0];
+            if (sg > 1u) sgPrefix += sRedU[1];
+            if (sg > 2u) sgPrefix += sRedU[2];
+            if (keep) {
+                uint slot = sWriteCursor + sgPrefix + sgOff;
                 if (slot < TOP_BLKS) {
                     uint baseCell = blk << 2;
                     CELLS.d[cOff + slot * 4u + 0u] = mapCell(baseCell + 0u, basePos, tree, chain, chainLen);
@@ -269,8 +392,10 @@ void main() {
                     CELLS.d[cOff + slot * 4u + 3u] = mapCell(baseCell + 3u, basePos, tree, chain, chainLen);
                 }
             }
+            barrier();
+            if (t == 0u) sWriteCursor += sRedU[0] + sRedU[1] + sRedU[2] + sRedU[3];
+            barrier();
         }
-        barrier();
 
         if (t < tailLen) {
             CELLS.d[cOff + TOP_BLKS * 4u + t] = mapCell(tailStart + t, basePos, tree, chain, chainLen);

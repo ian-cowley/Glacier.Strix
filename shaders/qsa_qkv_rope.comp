@@ -3,8 +3,9 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
-// Exact Qwen4-35B-A3B QSA Attention Prep + KV Cache Write + Lightning Indexer Prep & 4-Token Block Pooling:
+// Exact Qwen4-35B-A3B QSA Attention Prep + KV Cache Write (FP16 or per-64 INT8) + Lightning Indexer Prep & 4-Token Block Pooling:
 //   StepControlBlock layout (at ctrl_addr):
 //     [0]=pos, [1]=kv_len, [2]=n_complete_blks, [3]=tail_start, [4]=tail_len,
 //     [5]=qsa_active, [6]=mtp_pos, [7]=mtp_kv_len, [8]=batch_size, [9]=flags
@@ -13,8 +14,11 @@
 //     bit 1 (2): commit_pool_only -> Mode 0 & Mode 1 skipped; Mode 2 pools newly committed blocks on GPU!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint KV_INT8 = 0u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32RWBuf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
 
 layout(push_constant) uniform PC {
@@ -38,7 +42,15 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float sVec[256];
-shared float sRed[4];
+shared float sRed[8];
+
+uint packI8x4(int q, uint lane) {
+    uint bL = lane & ~3u;
+    int q1 = subgroupShuffle(q, bL + 1u);
+    int q2 = subgroupShuffle(q, bL + 2u);
+    int q3 = subgroupShuffle(q, bL + 3u);
+    return (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+}
 
 float wgSum(float v, uint t) {
     float s = subgroupAdd(v);
@@ -154,10 +166,84 @@ void main() {
             }
             barrier();
 
-            KCA.d[cacheBase + t]        = f32ToF16(sVec[t]);
-            KCA.d[cacheBase + t + 128u] = f32ToF16(sVec[t + 128u]);
-            VCA.d[cacheBase + t]        = f32ToF16(VC.d[inBase + t]);
-            VCA.d[cacheBase + t + 128u] = f32ToF16(VC.d[inBase + t + 128u]);
+            if (KV_INT8 == 0u) {
+                KCA.d[cacheBase + t]        = f32ToF16(sVec[t]);
+                KCA.d[cacheBase + t + 128u] = f32ToF16(sVec[t + 128u]);
+                VCA.d[cacheBase + t]        = f32ToF16(VC.d[inBase + t]);
+                VCA.d[cacheBase + t + 128u] = f32ToF16(VC.d[inBase + t + 128u]);
+            } else {
+                // Per-64 symmetric INT8: [512 int8 | 8 fp16_scales] = 528 bytes/tok (dims [0..63] RoPE isolated in block 0)
+                uint sg = gl_SubgroupID;
+                uint lane = gl_SubgroupInvocationID;
+                uint b0 = sg >> 1;
+
+                // 1. Quantize & write K
+                float kx0 = sVec[t];
+                float kx1 = sVec[t + 128u];
+                float mk0 = subgroupMax(abs(kx0));
+                float mk1 = subgroupMax(abs(kx1));
+                if (lane == 0u) {
+                    sRed[sg]      = mk0;
+                    sRed[sg + 4u] = mk1;
+                }
+                barrier();
+                float maxK0 = max(sRed[b0 * 2u], sRed[b0 * 2u + 1u]);
+                float maxK1 = max(sRed[4u + b0 * 2u], sRed[4u + b0 * 2u + 1u]);
+                uint16_t dK0h = f32ToF16(maxK0 * (1.0 / 127.0));
+                uint16_t dK1h = f32ToF16(maxK1 * (1.0 / 127.0));
+                float dK0 = f16ToF32(dK0h);
+                float dK1 = f16ToF32(dK1h);
+                float invK0 = (dK0 > 0.0) ? (1.0 / dK0) : 0.0;
+                float invK1 = (dK1 > 0.0) ? (1.0 / dK1) : 0.0;
+                uint pk0 = packI8x4(clamp(int(roundEven(kx0 * invK0)), -127, 127), lane);
+                uint pk1 = packI8x4(clamp(int(roundEven(kx1 * invK1)), -127, 127), lane);
+                U32RWBuf KU32 = U32RWBuf(pc.h_addr);
+                if ((lane & 3u) == 0u) {
+                    KU32.d[cachePos * 132u + kv * 64u + (t >> 2)]       = pk0;
+                    KU32.d[cachePos * 132u + kv * 64u + 32u + (t >> 2)] = pk1;
+                }
+                if (t == 0u) {
+                    KCA.d[cachePos * 264u + 256u + kv * 4u + 0u] = dK0h;
+                    KCA.d[cachePos * 264u + 256u + kv * 4u + 2u] = dK1h;
+                } else if (t == 64u) {
+                    KCA.d[cachePos * 264u + 256u + kv * 4u + 1u] = dK0h;
+                    KCA.d[cachePos * 264u + 256u + kv * 4u + 3u] = dK1h;
+                }
+                barrier();
+
+                // 2. Quantize & write V
+                float vx0 = VC.d[inBase + t];
+                float vx1 = VC.d[inBase + t + 128u];
+                float mv0 = subgroupMax(abs(vx0));
+                float mv1 = subgroupMax(abs(vx1));
+                if (lane == 0u) {
+                    sRed[sg]      = mv0;
+                    sRed[sg + 4u] = mv1;
+                }
+                barrier();
+                float maxV0 = max(sRed[b0 * 2u], sRed[b0 * 2u + 1u]);
+                float maxV1 = max(sRed[4u + b0 * 2u], sRed[4u + b0 * 2u + 1u]);
+                uint16_t dV0h = f32ToF16(maxV0 * (1.0 / 127.0));
+                uint16_t dV1h = f32ToF16(maxV1 * (1.0 / 127.0));
+                float dV0 = f16ToF32(dV0h);
+                float dV1 = f16ToF32(dV1h);
+                float invV0 = (dV0 > 0.0) ? (1.0 / dV0) : 0.0;
+                float invV1 = (dV1 > 0.0) ? (1.0 / dV1) : 0.0;
+                uint pv0 = packI8x4(clamp(int(roundEven(vx0 * invV0)), -127, 127), lane);
+                uint pv1 = packI8x4(clamp(int(roundEven(vx1 * invV1)), -127, 127), lane);
+                U32RWBuf VU32 = U32RWBuf(pc.i_addr);
+                if ((lane & 3u) == 0u) {
+                    VU32.d[cachePos * 132u + kv * 64u + (t >> 2)]       = pv0;
+                    VU32.d[cachePos * 132u + kv * 64u + 32u + (t >> 2)] = pv1;
+                }
+                if (t == 0u) {
+                    VCA.d[cachePos * 264u + 256u + kv * 4u + 0u] = dV0h;
+                    VCA.d[cachePos * 264u + 256u + kv * 4u + 2u] = dV1h;
+                } else if (t == 64u) {
+                    VCA.d[cachePos * 264u + 256u + kv * 4u + 1u] = dV0h;
+                    VCA.d[cachePos * 264u + 256u + kv * 4u + 3u] = dV1h;
+                }
+            }
         }
     } else if (pc.mode == 1u) {
         uint ctrlFlags = readCtrlFlags(pc.e_addr);

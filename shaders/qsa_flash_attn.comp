@@ -18,9 +18,11 @@ layout(local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint GQA_SHARED = 0u;
 layout(constant_id = 1) const uint WG_SIZE = 128u;
+layout(constant_id = 2) const uint KV_INT8 = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
@@ -48,6 +50,10 @@ shared float sAcc[4][256];
 // 8:1 GQA-Shared KV tile LDS (GQA_SHARED == 1): 8 cells x 32 uvec4 (256 FP16) = 4 KB each
 shared uvec4 sK[8][32];
 shared uvec4 sV[8][32];
+shared uvec2 sKi[8][32];
+shared uvec2 sVi[8][32];
+shared uvec2 sKSc[8];
+shared uvec2 sVSc[8];
 
 void unpackF16x8(uvec4 p, out vec4 a, out vec4 b) {
     vec2 h0 = unpackHalf2x16(p.x);
@@ -56,6 +62,21 @@ void unpackF16x8(uvec4 p, out vec4 a, out vec4 b) {
     vec2 h3 = unpackHalf2x16(p.w);
     a = vec4(h0, h1);
     b = vec4(h2, h3);
+}
+
+float pickScale64(uvec2 sc2, uint lane) {
+    uint word = ((lane & 16u) != 0u) ? sc2.y : sc2.x;
+    vec2 pair = unpackHalf2x16(word);
+    return ((lane & 8u) != 0u) ? pair.y : pair.x;
+}
+
+void unpackI8x8Raw(uvec2 p, out vec4 a, out vec4 b) {
+    int i0 = int(p.x);
+    int i1 = int(p.y);
+    a = vec4(float(bitfieldExtract(i0, 0, 8)),  float(bitfieldExtract(i0, 8, 8)),
+             float(bitfieldExtract(i0, 16, 8)), float(bitfieldExtract(i0, 24, 8)));
+    b = vec4(float(bitfieldExtract(i1, 0, 8)),  float(bitfieldExtract(i1, 8, 8)),
+             float(bitfieldExtract(i1, 16, 8)), float(bitfieldExtract(i1, 24, 8)));
 }
 
 void main() {
@@ -97,29 +118,57 @@ void main() {
 
         Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
         Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+        Uvec2Buf KC2 = Uvec2Buf(pc.k_cache_addr);
+        Uvec2Buf VC2 = Uvec2Buf(pc.v_cache_addr);
 
         for (uint s0 = 0u; s0 < nSteps; s0 += 8u) {
             uint tileLen = min(8u, nSteps - s0);
-            // Each of the 8 subgroups cooperatively loads 1 KV cell (32 uvec4 = 256 FP16)!
+            // Each of the 8 subgroups cooperatively loads 1 KV cell!
             if (sg < tileLen) {
                 uint cell = isSparse ? CELLS.d[cOff + s0 + sg] : (s0 + sg);
-                uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
-                sK[sg][lane] = KC4.d[kvBase4];
-                sV[sg][lane] = VC4.d[kvBase4];
+                if (KV_INT8 == 0u) {
+                    uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
+                    sK[sg][lane] = KC4.d[kvBase4];
+                    sV[sg][lane] = VC4.d[kvBase4];
+                } else {
+                    uint kvBase2 = (cell * 66u + kvH * 32u) + lane;
+                    sKi[sg][lane] = KC2.d[kvBase2];
+                    sVi[sg][lane] = VC2.d[kvBase2];
+                    if (lane == 0u) {
+                        uint scIdx = cell * 66u + 64u + kvH;
+                        sKSc[sg] = KC2.d[scIdx];
+                        sVSc[sg] = VC2.d[scIdx];
+                    }
+                }
             }
             barrier();
 
             for (uint ts = 0u; ts < tileLen; ts++) {
                 vec4 k0, k1, v0, v1;
-                unpackF16x8(sK[ts][lane], k0, k1);
-                float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * KQ_SCALE;
+                float score;
+                if (KV_INT8 == 0u) {
+                    unpackF16x8(sK[ts][lane], k0, k1);
+                    score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * KQ_SCALE;
+                } else {
+                    float scK = pickScale64(sKSc[ts], lane);
+                    unpackI8x8Raw(sKi[ts][lane], k0, k1);
+                    score = subgroupAdd((dot(q0, k0) + dot(q1, k1)) * scK) * KQ_SCALE;
+                }
                 float mNew = max(mVal, score);
                 float alpha = exp(mVal - mNew);
                 float w = exp(score - mNew);
                 lVal = lVal * alpha + w;
-                unpackF16x8(sV[ts][lane], v0, v1);
-                acc0 = fma(vec4(w), v0, acc0 * alpha);
-                acc1 = fma(vec4(w), v1, acc1 * alpha);
+                if (KV_INT8 == 0u) {
+                    unpackF16x8(sV[ts][lane], v0, v1);
+                    acc0 = fma(vec4(w), v0, acc0 * alpha);
+                    acc1 = fma(vec4(w), v1, acc1 * alpha);
+                } else {
+                    float scV = pickScale64(sVSc[ts], lane);
+                    unpackI8x8Raw(sVi[ts][lane], v0, v1);
+                    float ws = w * scV;
+                    acc0 = fma(vec4(ws), v0, acc0 * alpha);
+                    acc1 = fma(vec4(ws), v1, acc1 * alpha);
+                }
                 mVal = mNew;
             }
             barrier();
@@ -172,6 +221,8 @@ void main() {
 
     Uvec4Buf KC4 = Uvec4Buf(pc.k_cache_addr);
     Uvec4Buf VC4 = Uvec4Buf(pc.v_cache_addr);
+    Uvec2Buf KC2 = Uvec2Buf(pc.k_cache_addr);
+    Uvec2Buf VC2 = Uvec2Buf(pc.v_cache_addr);
 
     float mVal = -1e30;
     float lVal = 0.0;
@@ -182,19 +233,37 @@ void main() {
             uint rel = cell - basePos;
             if (rel >= 8u || ((treeMask & (1u << rel)) == 0u)) continue;
         }
-        uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
         vec4 k0, k1, v0, v1;
-        unpackF16x8(KC4.d[kvBase4], k0, k1);
-        float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * KQ_SCALE;
+        if (KV_INT8 == 0u) {
+            uint kvBase4 = (cell * 2u + kvH) * 32u + lane;
+            unpackF16x8(KC4.d[kvBase4], k0, k1);
+            float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * KQ_SCALE;
 
-        float mNew = max(mVal, score);
-        float alpha = exp(mVal - mNew);
-        float w = exp(score - mNew);
-        lVal = lVal * alpha + w;
-        unpackF16x8(VC4.d[kvBase4], v0, v1);
-        acc0 = fma(vec4(w), v0, acc0 * alpha);
-        acc1 = fma(vec4(w), v1, acc1 * alpha);
-        mVal = mNew;
+            float mNew = max(mVal, score);
+            float alpha = exp(mVal - mNew);
+            float w = exp(score - mNew);
+            lVal = lVal * alpha + w;
+            unpackF16x8(VC4.d[kvBase4], v0, v1);
+            acc0 = fma(vec4(w), v0, acc0 * alpha);
+            acc1 = fma(vec4(w), v1, acc1 * alpha);
+            mVal = mNew;
+        } else {
+            uint kvBase2 = (cell * 66u + kvH * 32u) + lane;
+            uint scIdx = cell * 66u + 64u + kvH;
+            unpackI8x8Raw(KC2.d[kvBase2], k0, k1);
+            float scK = pickScale64(KC2.d[scIdx], lane);
+            float score = subgroupAdd((dot(q0, k0) + dot(q1, k1)) * scK) * KQ_SCALE;
+
+            float mNew = max(mVal, score);
+            float alpha = exp(mVal - mNew);
+            float w = exp(score - mNew);
+            lVal = lVal * alpha + w;
+            unpackI8x8Raw(VC2.d[kvBase2], v0, v1);
+            float ws = w * pickScale64(VC2.d[scIdx], lane);
+            acc0 = fma(vec4(ws), v0, acc0 * alpha);
+            acc1 = fma(vec4(ws), v1, acc1 * alpha);
+            mVal = mNew;
+        }
     }
 
     if (lane == 0u) {

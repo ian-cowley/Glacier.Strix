@@ -233,7 +233,7 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
     const int32_t n_gdn = weights_.n_gdn_layers;
     ple_conv_backup_.resize(9ULL * 8192ULL, 0.0f);
     gdn_conv_backup_.resize(static_cast<size_t>(n_gdn) * 3ULL * 8192ULL, 0.0f);
-    qsa_k_tmp_.resize(static_cast<size_t>(weights_.cfg.max_verify_k) * weights_.cfg.n_kv_heads * weights_.cfg.head_dim);
+    qsa_k_tmp_.resize(static_cast<size_t>(weights_.cfg.max_verify_k) * weights_.cfg.qsa_kv_stride_bytes());
     qsa_v_tmp_.resize(qsa_k_tmp_.size());
     qsa_idx_tmp_.resize(static_cast<size_t>(weights_.cfg.max_verify_k) * weights_.cfg.idx_head_dim);
     cpu_shortlist_logits_.resize(16384);
@@ -247,10 +247,6 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
             ? static_cast<uint32_t>(scratch_.gdn_conv_state[0].size / sizeof(float)) : 0u;
         gdn_rec_floats_  = (n_gdn > 0 && scratch_.gdn_rec_state[0].valid())
             ? static_cast<uint32_t>(scratch_.gdn_rec_state[0].size / sizeof(float)) : 0u;
-
-        // Allow 4 full independent slots on >=48 GiB UMA hosts (e.g. 64 GiB Strix Point), else 3 slots
-        prefix_max_slots_ = (rt_.caps().device_local_bytes >= (48ULL << 30) || weights_.cfg.max_seq_len <= 32768)
-            ? kMaxPrefixCheckpoints : 3;
 
         size_t slot_bytes = 0;
         slot_bytes += align256(static_cast<size_t>(ple_conv_floats_) * sizeof(float));
@@ -272,6 +268,16 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
             qsa_pool_off_[q] = qoff; qoff += align256(scratch_.idx_k_pool_cache[q].size);
         }
         prefix_qsa_bytes_ = align256(qoff);
+
+        // Memory-aware slot count: allow 4 slots when per-slot QSA backup <= 2 GiB (e.g. 128K INT8 or 64K FP16),
+        // 3 slots up to 4 GiB/slot (e.g. 128K FP16 or 256K INT8), and 2 slots above 4 GiB/slot (e.g. 256K FP16).
+        if (rt_.caps().device_local_bytes >= (48ULL << 30) || prefix_qsa_bytes_ <= (2ULL << 30)) {
+            prefix_max_slots_ = kMaxPrefixCheckpoints;
+        } else if (prefix_qsa_bytes_ <= (4ULL << 30)) {
+            prefix_max_slots_ = 3;
+        } else {
+            prefix_max_slots_ = 2;
+        }
 
         if (prefix_slot_bytes_ > 0) {
             prefix_state_pool_ = rt_.alloc_buffer(prefix_slot_bytes_ * static_cast<size_t>(prefix_max_slots_), /*host_cached=*/false);
@@ -349,6 +355,14 @@ void Qwen4Runner::clear_prefix_cache() {
     }
 }
 
+size_t Qwen4Runner::prefix_cache_allocated_bytes() const {
+    size_t total = prefix_state_pool_.valid() ? prefix_state_pool_.size : 0;
+    for (const auto& c : prefix_ckpts_) {
+        if (c.qsa_buf.valid()) total += c.qsa_buf.size;
+    }
+    return total;
+}
+
 void Qwen4Runner::save_prefix_checkpoint() {
     if (!initialized_ || !prefix_state_pool_.valid() || cur_pos_ <= 0) return;
     if (static_cast<int32_t>(active_kv_tokens_.size()) != cur_pos_) return;
@@ -385,10 +399,12 @@ void Qwen4Runner::save_prefix_checkpoint() {
         }
     }
 
-    // 2. Pick target slot with same-session cap (<=2 slots/session) + longest/multi-turn protection!
+    // 2. Pick target slot with same-session cap (<=3 slots/session when >=3 slots available so
+    //    L_prev_msg + L_prompt + L_turn_end coexist) + longest/multi-turn protection!
+    const int32_t same_sess_cap = (n_slots >= 3) ? 3 : 2;
     int32_t slot_idx = -1;
-    if (same_sess_count >= 2 && same_sess_shortest >= 0) {
-        // Supersede older shorter checkpoint of the SAME active session (keeps latest L_prompt + L_end!)
+    if (same_sess_count >= same_sess_cap && same_sess_shortest >= 0) {
+        // Supersede older shorter checkpoint of the SAME active session
         slot_idx = same_sess_shortest;
     }
     if (slot_idx < 0) {
@@ -427,7 +443,7 @@ void Qwen4Runner::save_prefix_checkpoint() {
     const int32_t n_gdn = weights_.n_gdn_layers;
     const size_t n_qsa_total = sc.k_cache.size();
     const size_t L = static_cast<size_t>(cur_pos_);
-    const size_t kv_bytes   = L * static_cast<size_t>(cfg.n_kv_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+    const size_t kv_bytes   = L * cfg.qsa_kv_stride_bytes();
     const size_t raw_bytes  = L * static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t);
     const size_t pool_blks  = L / static_cast<size_t>(cfg.idx_kpool);
     const size_t pool_bytes = pool_blks * static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t);
@@ -490,7 +506,7 @@ void Qwen4Runner::save_prefix_checkpoint() {
     rt_.end_cmd(work_cb_);
     rt_.submit_and_wait(work_cb_);
 
-    const bool replacing_same_session = (same_sess_count >= 2 && slot_idx == same_sess_shortest);
+    const bool replacing_same_session = (same_sess_count >= same_sess_cap && slot_idx == same_sess_shortest);
     dst.tokens          = active_kv_tokens_;
     dst.ple_prev_window = ple_.save_prev_window();
     dst.mtp_kv_pos      = mtp_kv_pos_;
@@ -534,7 +550,7 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
     const int32_t n_gdn = weights_.n_gdn_layers;
     const size_t n_qsa_total = sc.k_cache.size();
     const size_t L = static_cast<size_t>(best_len);
-    const size_t kv_stride_b  = static_cast<size_t>(cfg.n_kv_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+    const size_t kv_stride_b  = cfg.qsa_kv_stride_bytes();
     const size_t raw_stride_b = static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t);
     const size_t kv_bytes     = L * kv_stride_b;
     const size_t raw_bytes    = L * raw_stride_b;
@@ -869,7 +885,8 @@ void Qwen4Runner::record_prerecorded_single_cb() {
     single_cb_valid_ = true;
 }
 
-bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits) {
+bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits,
+                          bool compute_logits) {
     if (!initialized_ || !tokens || n_tokens <= 0) return false;
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
@@ -901,7 +918,9 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
             ple_.gather_batch(tokens + offset, chunk, static_cast<float*>(sc.ple_emb.host_ptr), /*advance_state=*/true);
         }
 
-        // Record & submit prefill chunk
+        // Record & submit prefill chunk; split large chunks (>=512) across 10-layer CBs so no single
+        // GPU submission ever exceeds Linux amdgpu's ~2s compute TDR timeout (even at 128K-256K ctx!).
+        const int32_t layers_per_cb = (chunk >= 512) ? 10 : cfg.n_layers;
         rt_.begin_cmd(work_cb_, true);
         rt_.cmd_barrier_transfer_to_compute(work_cb_);
 
@@ -914,9 +933,16 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
         for (int32_t il = 0; il < cfg.n_layers; ++il) {
             record_layer(work_cb_, weights_.layers[il], chunk_pos, static_cast<uint32_t>(chunk),
                          /*use_ctrl_block=*/false, /*is_mtp=*/false, /*is_tree_verify=*/false);
+            if ((il + 1) < cfg.n_layers && ((il + 1) % layers_per_cb) == 0) {
+                rt_.cmd_barrier_host_read(work_cb_);
+                rt_.end_cmd(work_cb_);
+                rt_.submit_and_wait(work_cb_);
+                rt_.begin_cmd(work_cb_, true);
+                rt_.cmd_barrier_transfer_to_compute(work_cb_);
+            }
         }
 
-        if (is_last_chunk) {
+        if (is_last_chunk && compute_logits) {
             // Tap final prompt token's res_hc [4, 2048] into sc.mtp_h_in[0] for immediate MTP drafting!
             const uint64_t last_hc_off = static_cast<uint64_t>(chunk - 1) * cfg.hc_dim() * sizeof(float);
             vk_.cmd_copy_f32(work_cb_, sc.res_hc.bda + last_hc_off, sc.mtp_h_in.bda, static_cast<uint32_t>(cfg.hc_dim()));
@@ -953,7 +979,7 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
         active_kv_tokens_.resize(static_cast<size_t>(start_pos));
     }
     active_kv_tokens_.insert(active_kv_tokens_.end(), tokens, tokens + n_tokens);
-    if (out_logits) {
+    if (out_logits && compute_logits) {
         std::memcpy(out_logits, sc.logits.host_ptr, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
     }
     return true;
@@ -1164,20 +1190,20 @@ bool Qwen4Runner::commit_verify_path(const int32_t* tokens,
 
     // 3. If branching tree took a non-contiguous path, compact QSA KV & raw indexer cells into [start_pos .. start_pos+n_accept-1]
     if (!contiguous) {
-        const size_t kv_stride  = static_cast<size_t>(cfg.n_kv_heads) * cfg.head_dim; // 512 f16
-        const size_t idx_stride = static_cast<size_t>(cfg.idx_head_dim);              // 128 f16
+        const size_t kv_stride_b = cfg.qsa_kv_stride_bytes();
+        const size_t idx_stride  = static_cast<size_t>(cfg.idx_head_dim); // 128 f16
         for (int32_t q = 0; q < weights_.n_qsa_layers; ++q) {
-            auto* k_base = static_cast<uint16_t*>(sc.k_cache[q].host_ptr);
-            auto* v_base = static_cast<uint16_t*>(sc.v_cache[q].host_ptr);
+            auto* k_base = static_cast<uint8_t*>(sc.k_cache[q].host_ptr);
+            auto* v_base = static_cast<uint8_t*>(sc.v_cache[q].host_ptr);
             auto* r_base = static_cast<uint16_t*>(sc.idx_k_raw_cache[q].host_ptr);
             for (int32_t i = 0; i < n_accept; ++i) {
                 const int32_t src_slot = start_pos + accept_nodes[i];
-                std::memcpy(qsa_k_tmp_.data() + i * kv_stride, k_base + src_slot * kv_stride, kv_stride * sizeof(uint16_t));
-                std::memcpy(qsa_v_tmp_.data() + i * kv_stride, v_base + src_slot * kv_stride, kv_stride * sizeof(uint16_t));
+                std::memcpy(qsa_k_tmp_.data() + i * kv_stride_b, k_base + src_slot * kv_stride_b, kv_stride_b);
+                std::memcpy(qsa_v_tmp_.data() + i * kv_stride_b, v_base + src_slot * kv_stride_b, kv_stride_b);
                 std::memcpy(qsa_idx_tmp_.data() + i * idx_stride, r_base + src_slot * idx_stride, idx_stride * sizeof(uint16_t));
             }
-            std::memcpy(k_base + start_pos * kv_stride, qsa_k_tmp_.data(), n_accept * kv_stride * sizeof(uint16_t));
-            std::memcpy(v_base + start_pos * kv_stride, qsa_v_tmp_.data(), n_accept * kv_stride * sizeof(uint16_t));
+            std::memcpy(k_base + start_pos * kv_stride_b, qsa_k_tmp_.data(), n_accept * kv_stride_b);
+            std::memcpy(v_base + start_pos * kv_stride_b, qsa_v_tmp_.data(), n_accept * kv_stride_b);
             std::memcpy(r_base + start_pos * idx_stride, qsa_idx_tmp_.data(), n_accept * idx_stride * sizeof(uint16_t));
         }
     }

@@ -883,7 +883,7 @@ int main(int argc, char** argv) {
 
     strix::RuntimeOptions opts{};
     opts.max_seq_len = 16384;
-    opts.max_batch   = 256;
+    opts.max_batch   = 512;
     opts.use_mtp     = true;
     opts.mtp_depth   = 2;
 
@@ -918,6 +918,12 @@ int main(int argc, char** argv) {
         else if (a == "--moe-spec")               opts.moe_spec_budget = std::atoi(next_val().c_str());
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
+        else if (a == "--kv") {
+            std::string kv = next_val();
+            if (kv == "int8" || kv == "q8" || kv == "q8_0") opts.use_int8_kv = true;
+            else if (kv == "fp16" || kv == "f16") opts.use_int8_kv = false;
+            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8)\n", kv.c_str()); return 2; }
+        }
         else if (a == "--no-prefix-cache")        prefix_cache = false;
     }
 
@@ -953,8 +959,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, MTP=%s%s, Lookup=%s(max=%d), PrefixCache=%s, Hadamard=%s)\n",
+    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, Lookup=%s(max=%d), PrefixCache=%s, Hadamard=%s)\n",
                 host.c_str(), port,
+                opts.use_int8_kv ? "INT8" : "FP16",
+                engine.runner.config().max_batch,
                 opts.use_mtp ? "ON" : "OFF",
                 mtp_adaptive ? "(adaptive)" : "",
                 engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
@@ -1011,12 +1019,11 @@ int main(int argc, char** argv) {
             const auto tools  = parse_tools(body);
             const bool stream = get_json_bool(body, "stream", false);
 
-            // Support both max_tokens and OpenAI max_completion_tokens (default 4096 for agentic coding!)
+            // Support both max_tokens and OpenAI max_completion_tokens; dynamically default to min(32768, remaining_ctx)
             double raw_max_tok = get_json_num(body, "max_tokens", -1.0);
             if (raw_max_tok <= 0.0) {
-                raw_max_tok = get_json_num(body, "max_completion_tokens", 4096.0);
+                raw_max_tok = get_json_num(body, "max_completion_tokens", -1.0);
             }
-            int32_t max_tok = std::max<int32_t>(1, static_cast<int32_t>(raw_max_tok));
 
             const float temp    = static_cast<float>(get_json_num(body, "temperature", 0.0));
             const float top_p   = static_cast<float>(get_json_num(body, "top_p", 0.95));
@@ -1057,7 +1064,10 @@ int main(int argc, char** argv) {
                 ::close(cfd);
                 continue;
             }
-            max_tok = std::min<int32_t>(max_tok, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+            const int32_t remaining_ctx = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+            const int32_t max_tok = (raw_max_tok <= 0.0)
+                ? std::min<int32_t>(32768, remaining_ctx)
+                : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(raw_max_tok)), remaining_ctx);
 
             strix_gen_params_t gp{};
             gp.max_tokens      = max_tok;
@@ -1192,7 +1202,9 @@ int main(int argc, char** argv) {
                 const int32_t cache_n  = engine.last_cache_n;
                 const int32_t prompt_n = std::max<int32_t>(0, metrics.prompt_tokens - cache_n);
 
-                std::string finish_reason = "stop";
+                const bool hit_limit = (metrics.generated_tokens >= gp.max_tokens)
+                                    || (static_cast<int32_t>(prompt_ids.size()) + metrics.generated_tokens >= max_ctx - 8);
+                std::string finish_reason = hit_limit ? "length" : "stop";
                 if (!tools.compact_defs.empty()) {
                     auto parsed = parse_qwen4_response(sctx.full_text, tools.param_types, req_seq);
                     if (!parsed.tool_calls.empty()) {
@@ -1208,6 +1220,11 @@ int main(int argc, char** argv) {
                         }
                         tcs << "]},\"finish_reason\":null}]}\n\n";
                         send_all(cfd, tcs.str());
+                    } else if (sctx.in_tool_call && hit_limit) {
+                        sctx.emit_content("\n\n[Truncated at max_tokens=" + std::to_string(gp.max_tokens)
+                            + " before </tool_call> closed — split large writes or raise output limit.]");
+                        sctx.flush_utf8_tail();
+                        flush_cb(&sctx);
                     }
                 }
 
@@ -1275,7 +1292,11 @@ int main(int argc, char** argv) {
                     }
                     js << "]";
                 }
-                const std::string finish_reason = parsed.tool_calls.empty() ? "stop" : "tool_calls";
+                const bool hit_limit = (metrics.generated_tokens >= gp.max_tokens)
+                                    || (static_cast<int32_t>(prompt_ids.size()) + metrics.generated_tokens >= max_ctx - 8);
+                const std::string finish_reason = !parsed.tool_calls.empty()
+                    ? "tool_calls"
+                    : (hit_limit ? "length" : "stop");
                 js << "},\"finish_reason\":\"" << finish_reason << "\"}],"
                    << "\"usage\":{\"prompt_tokens\":" << metrics.prompt_tokens
                    << ",\"completion_tokens\":" << metrics.generated_tokens

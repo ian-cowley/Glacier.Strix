@@ -810,6 +810,7 @@ bool load_qwen4_weights(VkRuntime& rt,
 
     c.max_seq_len = std::min(opts.max_seq_len, c.context_length);
     c.max_batch   = std::max(8, opts.max_batch);
+    c.kv_int8     = opts.use_int8_kv;
 
     // Vocab size from output.weight or token_embd.weight
     const GgufTensorInfo* out_ti = a.find_tensor("output.weight");
@@ -963,9 +964,10 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     sc.v_cache.resize(nQSA);
     sc.idx_k_raw_cache.resize(nQSA);
     sc.idx_k_pool_cache.resize(nQSA);
+    const size_t kv_stride_bytes = cfg.qsa_kv_stride_bytes();
     for (size_t i = 0; i < nQSA; ++i) {
-        sc.k_cache[i]          = alloc_z(max_seq * kv_dim * sizeof(uint16_t));
-        sc.v_cache[i]          = alloc_z(max_seq * kv_dim * sizeof(uint16_t));
+        sc.k_cache[i]          = alloc_z(max_seq * kv_stride_bytes);
+        sc.v_cache[i]          = alloc_z(max_seq * kv_stride_bytes);
         sc.idx_k_raw_cache[i]  = alloc_z(max_seq * cfg.idx_head_dim * sizeof(uint16_t));
         sc.idx_k_pool_cache[i] = alloc_z(max_blks * cfg.idx_head_dim * sizeof(uint16_t));
     }

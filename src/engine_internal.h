@@ -127,7 +127,8 @@ public:
 
     // Batched prompt prefill (chunks by cfg.max_batch). Writes final token logits if out_logits != nullptr.
     // Also leaves sc.mtp_h_in[0] populated with the final prompt token's trunk res_hc for immediate MTP!
-    bool prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits = nullptr);
+    bool prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits = nullptr,
+                 bool compute_logits = true);
 
     // Single-token decode step at `pos` (uses pre-recorded BDA CB when enabled!).
     // Writes logits into sc.logits (and copies to out_logits if non-null), returns greedy argmax token.
@@ -193,6 +194,7 @@ public:
     // restores recurrent/PLE states on GPU, and returns restored prefix length (0 on miss).
     int32_t try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt);
     void    clear_prefix_cache();
+    size_t  prefix_cache_allocated_bytes() const;
 
     bool    hadamard_attn() const { return hadamard_attn_; }
     bool    hadamard_moe_in() const { return hadamard_moe_in_; }
@@ -267,8 +269,8 @@ private:
     std::array<int32_t, 2> ple_prev_snap_ = {-1, -1};
     std::vector<float>     ple_conv_backup_;              // [9 * 8192] = 288 KB
     std::vector<float>     gdn_conv_backup_;              // [30 * 3 * 8192] = 2.9 MB
-    std::vector<uint16_t>  qsa_k_tmp_;                    // scratch for compacting accepted tree KV cells
-    std::vector<uint16_t>  qsa_v_tmp_;
+    std::vector<uint8_t>   qsa_k_tmp_;                    // scratch for compacting accepted tree KV cells
+    std::vector<uint8_t>   qsa_v_tmp_;
     std::vector<uint16_t>  qsa_idx_tmp_;
     std::vector<float>     cpu_shortlist_logits_;
 };

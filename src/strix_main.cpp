@@ -118,7 +118,8 @@ void print_usage(const char* prog) {
         "  --csv-svd <path>       CSV-SVD exact verify sidecar (.bin)\n"
         "  --shader-dir <dir>     SPIR-V shader directory\n"
         "  --ctx <N>              Max sequence length (default: 8192)\n"
-        "  --batch <N>            Max prefill chunk size (default: 256)\n"
+        "  --batch <N>            Max prefill chunk size (default: 512)\n"
+        "  --kv <fp16|int8>       QSA + MTP KV cache precision (default: fp16)\n"
         "  --mtp <0|1>            Enable native MTP drafting (default: 1)\n"
         "  --mtp-depth <1..4>     MTP chain draft depth (default: 2)\n"
         "  --mtp-adaptive         Dynamically adapt MTP depth (1..4) from rolling acceptance rate\n"
@@ -136,6 +137,9 @@ void print_usage(const char* prog) {
         "  --moe-spec <B>         Tier 2: MoE-Spec verify expert budget per layer (e.g. 16)\n"
         "  --verify-golden <dir>  Verify Stage 0 parity against golden JSON dir (e.g. /tmp/strix_golden)\n"
         "  --bench                Run controlled pp715/pp2608 + tg128 benchmark\n"
+        "  --needle-bench         Run 3-needle long-context verification benchmark (default: 32K,128K)\n"
+        "  --needle-ctx <list>    Comma-separated context lengths for --needle-bench (e.g. 32768,131072)\n"
+        "  --prefix-bench         Benchmark prefix save/restore & near-tail turn-edit cache hit\n"
         "  --prompt <text>        Run interactive generation on prompt\n"
         "  --prompt-file <path>   Read interactive prompt text from file\n"
         "  --max-tokens <N>       Max tokens to generate (default: 128)\n",
@@ -151,6 +155,9 @@ int main(int argc, char** argv) {
     std::string prompt_text;
     std::string prompt_file;
     bool run_bench = false;
+    bool run_needle_bench = false;
+    bool run_prefix_bench = false;
+    std::vector<int32_t> needle_ctxs;
     bool mtp_adaptive = false;
     int  prompt_lookup_flag = -1; // -1 = auto (ON when use_mtp=true), 0 = force OFF, 1 = force ON
     int32_t lookup_max = 6;
@@ -158,7 +165,7 @@ int main(int argc, char** argv) {
 
     strix::RuntimeOptions opts{};
     opts.max_seq_len = 8192;
-    opts.max_batch   = 256;
+    opts.max_batch   = 512;
     opts.use_mtp     = true;
     opts.mtp_depth   = 2;
 
@@ -177,6 +184,12 @@ int main(int argc, char** argv) {
         else if (a == "--shader-dir")              opts.shader_dir = next_val();
         else if (a == "--ctx" || a == "-c")        opts.max_seq_len = std::atoi(next_val().c_str());
         else if (a == "--batch" || a == "-b")      opts.max_batch = std::atoi(next_val().c_str());
+        else if (a == "--kv") {
+            std::string kv = next_val();
+            if (kv == "int8" || kv == "q8" || kv == "q8_0") opts.use_int8_kv = true;
+            else if (kv == "fp16" || kv == "f16") opts.use_int8_kv = false;
+            else { std::fprintf(stderr, "Invalid --kv value '%s' (expected fp16|int8)\n", kv.c_str()); return 2; }
+        }
         else if (a == "--mtp")                     opts.use_mtp = (std::atoi(next_val().c_str()) != 0);
         else if (a == "--mtp-depth")               opts.mtp_depth = std::atoi(next_val().c_str());
         else if (a == "--mtp-adaptive")            { opts.use_mtp = true; mtp_adaptive = true; }
@@ -195,6 +208,17 @@ int main(int argc, char** argv) {
         else if (a == "--moe-spec")                opts.moe_spec_budget = std::atoi(next_val().c_str());
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--bench")                   run_bench = true;
+        else if (a == "--needle-bench")            run_needle_bench = true;
+        else if (a == "--prefix-bench")            run_prefix_bench = true;
+        else if (a == "--needle-ctx") {
+            run_needle_bench = true;
+            std::stringstream ss(next_val());
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                int32_t v = std::atoi(item.c_str());
+                if (v > 0) needle_ctxs.push_back(v);
+            }
+        }
         else if (a == "--prompt" || a == "-p")     prompt_text = next_val();
         else if (a == "--prompt-file")             prompt_file = next_val();
         else if (a == "--max-tokens" || a == "-n") max_tokens = std::atoi(next_val().c_str());
@@ -205,6 +229,17 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         print_usage(argv[0]);
         return 2;
+    }
+
+    if (run_needle_bench) {
+        if (needle_ctxs.empty()) {
+            needle_ctxs = {32768, 131072};
+        }
+        int32_t max_need = 0;
+        for (int32_t c : needle_ctxs) max_need = std::max(max_need, c);
+        if (opts.max_seq_len < max_need + 512) {
+            opts.max_seq_len = max_need + 512;
+        }
     }
 
     strix::StrixEngineImpl engine;
@@ -221,12 +256,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | PLE=%s | Shortlist=%s | CSV-SVD=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d)\n",
+    const double weight_gib = static_cast<double>(engine.runner.weights().weight_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    const double state_gib  = static_cast<double>(engine.runner.scratch().state_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
+    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | KV=%s | Batch=%d | Ctx=%d | UMA=%.2f GiB (W=%.2f + S=%.2f) | PLE=%s | Shortlist=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d)\n",
                 model_path.c_str(), load_s,
                 engine.runner.vk_rt().caps().device_name.c_str(),
+                opts.use_int8_kv ? "INT8" : "FP16",
+                engine.runner.config().max_batch,
+                engine.runner.config().max_seq_len,
+                weight_gib + state_gib, weight_gib, state_gib,
                 engine.runner.ple().is_enabled() ? "ON" : "OFF",
                 engine.runner.shortlist().valid() ? "ON" : "OFF",
-                engine.runner.csv_svd().valid() ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
                 opts.use_mtp ? "ON" : "OFF", opts.mtp_depth, opts.use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0,
                 engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF", engine.speculator.lookup_max());
@@ -371,7 +411,184 @@ int main(int argc, char** argv) {
         };
         run_case(715, max_tokens);
         run_case(2608, max_tokens);
-        return 0;
+        if (!run_needle_bench && !run_prefix_bench) return 0;
+    }
+
+    // ── Mode 2B: 3-Needle Long-Context Verification Benchmark ───────────────
+    if (run_needle_bench) {
+        const std::string needle1 = "cobalt-falcon-7492";
+        const std::string needle2 = "amber-glacier-3851";
+        const std::string needle3 = "crimson-prism-9164";
+        const char* nodes[4] = {"alpha-1", "beta-2", "gamma-3", "delta-4"};
+        bool all_needles_ok = true;
+
+        for (int32_t target_ctx : needle_ctxs) {
+            const int32_t usable_budget = std::min<int32_t>(target_ctx, engine.runner.config().max_seq_len - 256);
+            const std::string q_tail =
+                "\nRead the archive log above carefully and output ONLY the exact values of "
+                "ARCHIVE_ALPHA_KEY, ARCHIVE_BETA_KEY, and ARCHIVE_GAMMA_KEY in the format:\n"
+                "ALPHA=<value>\nBETA=<value>\nGAMMA=<value>";
+
+            // Build varied non-repetitive log lines up to ~usable_budget tokens
+            std::vector<std::string> lines;
+            lines.reserve(8192);
+            const int32_t approx_lines = std::max<int32_t>(64, (usable_budget - 128) / 28);
+            const int32_t pos1 = std::max<int32_t>(1, approx_lines * 15 / 100);
+            const int32_t pos2 = std::max<int32_t>(pos1 + 1, approx_lines * 50 / 100);
+            const int32_t pos3 = std::max<int32_t>(pos2 + 1, approx_lines * 85 / 100);
+
+            std::string body;
+            body.reserve(static_cast<size_t>(usable_budget) * 5);
+            for (int32_t li = 0; li < approx_lines; ++li) {
+                char buf[256];
+                if (li == pos1) {
+                    std::snprintf(buf, sizeof(buf), "RECORD #%05d [CRITICAL_SECRET]: ARCHIVE_ALPHA_KEY=\"%s\"\n", li, needle1.c_str());
+                } else if (li == pos2) {
+                    std::snprintf(buf, sizeof(buf), "RECORD #%05d [CRITICAL_SECRET]: ARCHIVE_BETA_KEY=\"%s\"\n", li, needle2.c_str());
+                } else if (li == pos3) {
+                    std::snprintf(buf, sizeof(buf), "RECORD #%05d [CRITICAL_SECRET]: ARCHIVE_GAMMA_KEY=\"%s\"\n", li, needle3.c_str());
+                } else {
+                    uint32_t h = static_cast<uint32_t>(li) * 2654435761u;
+                    std::snprintf(buf, sizeof(buf),
+                                  "Log #%05d [shard=%02u, node=%s]: status=OK csum=%06x lat=%.1fms qd=%u\n",
+                                  li, (h >> 8) & 63u, nodes[(h >> 16) & 3u], h & 0xFFFFFFu,
+                                  1.5 + static_cast<double>((h >> 4) & 255u) * 0.1, (h >> 20) & 15u);
+                }
+                body += buf;
+            }
+            body += q_tail;
+
+            std::vector<strix::ChatMessage> msgs = {{"user", body}};
+            std::string formatted = engine.runner.tokenizer().apply_chat_template(msgs, true, false, "");
+            auto ids = engine.runner.tokenizer().encode(formatted, true);
+            while (static_cast<int32_t>(ids.size()) > engine.runner.config().max_seq_len - 192) {
+                // Trim middle excess? Faster: trim body proportionally if slightly over
+                break;
+            }
+            if (static_cast<int32_t>(ids.size()) > engine.runner.config().max_seq_len - 160) {
+                // Re-encode with tighter line count
+                const double ratio = static_cast<double>(engine.runner.config().max_seq_len - 256) / static_cast<double>(ids.size());
+                const int32_t adj_lines = std::max<int32_t>(32, static_cast<int32_t>(approx_lines * ratio));
+                const int32_t ap1 = adj_lines * 15 / 100;
+                const int32_t ap2 = adj_lines * 50 / 100;
+                const int32_t ap3 = adj_lines * 85 / 100;
+                body.clear();
+                for (int32_t li = 0; li < adj_lines; ++li) {
+                    char buf[256];
+                    if (li == ap1) std::snprintf(buf, sizeof(buf), "RECORD #%05d [CRITICAL_SECRET]: ARCHIVE_ALPHA_KEY=\"%s\"\n", li, needle1.c_str());
+                    else if (li == ap2) std::snprintf(buf, sizeof(buf), "RECORD #%05d [CRITICAL_SECRET]: ARCHIVE_BETA_KEY=\"%s\"\n", li, needle2.c_str());
+                    else if (li == ap3) std::snprintf(buf, sizeof(buf), "RECORD #%05d [CRITICAL_SECRET]: ARCHIVE_GAMMA_KEY=\"%s\"\n", li, needle3.c_str());
+                    else {
+                        uint32_t h = static_cast<uint32_t>(li) * 2654435761u;
+                        std::snprintf(buf, sizeof(buf),
+                                      "Log #%05d [shard=%02u, node=%s]: status=OK csum=%06x lat=%.1fms qd=%u\n",
+                                      li, (h >> 8) & 63u, nodes[(h >> 16) & 3u], h & 0xFFFFFFu,
+                                      1.5 + static_cast<double>((h >> 4) & 255u) * 0.1, (h >> 20) & 15u);
+                    }
+                    body += buf;
+                }
+                body += q_tail;
+                msgs = {{"user", body}};
+                formatted = engine.runner.tokenizer().apply_chat_template(msgs, true, false, "");
+                ids = engine.runner.tokenizer().encode(formatted, true);
+            }
+
+            engine.runner.reset();
+            strix_gen_params_t gp{};
+            gp.max_tokens  = std::min<int32_t>(max_tokens, 128);
+            gp.temperature = 0.0f;
+            strix_metrics_t m{};
+            std::string reply;
+            auto cb = [](int32_t /*id*/, const char* piece, void* ud) -> int {
+                static_cast<std::string*>(ud)->append(piece);
+                return 0;
+            };
+            engine.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, &reply, &m);
+
+            const bool hit1 = (reply.find(needle1) != std::string::npos);
+            const bool hit2 = (reply.find(needle2) != std::string::npos);
+            const bool hit3 = (reply.find(needle3) != std::string::npos);
+            const int hits = (hit1 ? 1 : 0) + (hit2 ? 1 : 0) + (hit3 ? 1 : 0);
+            if (hits < 3) all_needles_ok = false;
+
+            const double uma_gib = static_cast<double>(
+                engine.runner.weights().weight_arena.total_slab_bytes() +
+                engine.runner.scratch().state_arena.total_slab_bytes() +
+                engine.runner.prefix_cache_allocated_bytes()) / (1024.0 * 1024.0 * 1024.0);
+            std::printf("[needle] target=%6d prompt=%6d | KV=%s | UMA=%.2f GiB | pp=%6.1f t/s (%.0f ms) | tg=%5.2f t/s (%d tok, %.0f ms) | needles=%d/3 [A=%d B=%d G=%d]\n",
+                        target_ctx, m.prompt_tokens, opts.use_int8_kv ? "INT8" : "FP16", uma_gib,
+                        m.prefill_tok_per_sec, m.prefill_ms,
+                        m.decode_tok_per_sec, m.generated_tokens, m.decode_ms,
+                        hits, hit1 ? 1 : 0, hit2 ? 1 : 0, hit3 ? 1 : 0);
+            if (hits < 3) {
+                std::printf("         reply: %s\n", reply.c_str());
+            }
+        }
+        if (!run_prefix_bench) return all_needles_ok ? 0 : 1;
+    }
+
+    // ── Mode 2C: Multi-Turn Prefix Save / Restore & Turn-Edit Benchmark ─────
+    if (run_prefix_bench) {
+        engine.enable_prefix_cache = true;
+        engine.runner.clear_prefix_cache();
+        engine.runner.reset();
+
+        std::string sys_doc;
+        for (int i = 0; i < 400; ++i) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "Section %03d: System policy token stream checksum=%06x.\n", i, i * 7919);
+            sys_doc += buf;
+        }
+        std::vector<strix::ChatMessage> t1 = {
+            {"system", sys_doc},
+            {"user", "Summarize Section 010 in one sentence."}
+        };
+        auto ids1 = engine.runner.tokenizer().encode(
+            engine.runner.tokenizer().apply_chat_template(t1, true, false, ""), true);
+
+        strix_gen_params_t gp{};
+        gp.max_tokens  = 32;
+        gp.temperature = 0.0f;
+        strix_metrics_t m1{}, m2{}, m3{};
+        std::string out1, out2, out3;
+        auto app = [](int32_t, const char* p, void* ud) -> int { static_cast<std::string*>(ud)->append(p); return 0; };
+
+        engine.generate(ids1.data(), static_cast<int32_t>(ids1.size()), gp, app, &out1, &m1);
+        const int32_t c1 = engine.last_cache_n;
+
+        // Turn 2: edit the last user message (should hit L_prev_msg boundary!)
+        std::vector<strix::ChatMessage> t2_edit = {
+            {"system", sys_doc},
+            {"user", "Instead of Section 010, summarize Section 025 in one sentence."}
+        };
+        auto ids2 = engine.runner.tokenizer().encode(
+            engine.runner.tokenizer().apply_chat_template(t2_edit, true, false, ""), true);
+        engine.generate(ids2.data(), static_cast<int32_t>(ids2.size()), gp, app, &out2, &m2);
+        const int32_t c2 = engine.last_cache_n;
+
+        // Cross-session eviction + GPU qsa_buf restore test
+        std::vector<strix::ChatMessage> side = {{"user", "Say hello in 3 words."}};
+        auto ids_side = engine.runner.tokenizer().encode(
+            engine.runner.tokenizer().apply_chat_template(side, true, false, ""), true);
+        engine.generate(ids_side.data(), static_cast<int32_t>(ids_side.size()), gp, app, &out3, &m3);
+
+        strix_metrics_t m4{};
+        std::string out4;
+        std::vector<strix::ChatMessage> t2_cont = t2_edit;
+        t2_cont.push_back({"assistant", out2});
+        t2_cont.push_back({"user", "Now summarize Section 030."});
+        auto ids4 = engine.runner.tokenizer().encode(
+            engine.runner.tokenizer().apply_chat_template(t2_cont, true, false, ""), true);
+        engine.generate(ids4.data(), static_cast<int32_t>(ids4.size()), gp, app, &out4, &m4);
+        const int32_t c4 = engine.last_cache_n;
+
+        const double pfx_mib = static_cast<double>(engine.runner.prefix_cache_allocated_bytes()) / (1024.0 * 1024.0);
+        std::printf("[prefix-bench] cold=%d (cache=%d, %.1f ms) | turn_edit=%d (cache=%d %.1f%%, %.1f ms) | cross_restore=%d (cache=%d %.1f%%, %.1f ms) | prefix_uma=%.1f MiB\n",
+                    m1.prompt_tokens, c1, m1.prefill_ms,
+                    m2.prompt_tokens, c2, 100.0 * c2 / std::max(1, m2.prompt_tokens), m2.prefill_ms,
+                    m4.prompt_tokens, c4, 100.0 * c4 / std::max(1, m4.prompt_tokens), m4.prefill_ms,
+                    pfx_mib);
+        return (c2 > 0 && c4 > 0) ? 0 : 1;
     }
 
     // ── Mode 3: Interactive single prompt ───────────────────────────────────

@@ -560,8 +560,44 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     last_cache_n = cached_n;
 
     const int32_t eval_n = n_prompt - cached_n;
-    if (!runner.prefill(prompt_tokens + cached_n, eval_n, cached_n, nullptr)) {
-        return -1;
+    // Near-tail / previous-message-boundary prefix checkpointing:
+    // Save a checkpoint right before the last user/tool turn (2nd-to-last <|im_start|> or n_prompt - 512 fallback)
+    // so editing/retrying the last turn in an agent session avoids full re-prefill!
+    int32_t prev_boundary = 0;
+    if (enable_prefix_cache && n_prompt >= 256) {
+        const int32_t im_start = runner.tokenizer().im_start_id();
+        if (im_start >= 0) {
+            int32_t gen_start = n_prompt;
+            for (int32_t i = n_prompt - 1; i >= std::max<int32_t>(0, n_prompt - 16); --i) {
+                if (prompt_tokens[i] == im_start) {
+                    gen_start = i;
+                    break;
+                }
+            }
+            for (int32_t i = gen_start - 1; i >= 256; --i) {
+                if (prompt_tokens[i] == im_start) {
+                    prev_boundary = i;
+                    break;
+                }
+            }
+        }
+        if (prev_boundary == 0 && n_prompt >= 4096) {
+            prev_boundary = n_prompt - 512;
+        }
+    }
+
+    if (prev_boundary > cached_n && (n_prompt - prev_boundary) >= 16) {
+        if (!runner.prefill(prompt_tokens + cached_n, prev_boundary - cached_n, cached_n, nullptr, /*compute_logits=*/false)) {
+            return -1;
+        }
+        runner.save_prefix_checkpoint();
+        if (!runner.prefill(prompt_tokens + prev_boundary, n_prompt - prev_boundary, prev_boundary, nullptr, /*compute_logits=*/true)) {
+            return -1;
+        }
+    } else {
+        if (!runner.prefill(prompt_tokens + cached_n, eval_n, cached_n, nullptr, /*compute_logits=*/true)) {
+            return -1;
+        }
     }
     const double t_p1 = now_ms();
 

@@ -83,6 +83,25 @@ Controlled 5-request interleaved parity proof (`--ctx 65536`, `qsa_active=1`, `t
 
 UMA memory headroom after populating all 4 slots at 64K context: **31 GiB available**.
 
+### `INT8` QSA+MTP KV Cache, `B=512` Multi-CB Prefill & `256K` 3-Needle Scaling (`--kv int8 --batch 512`)
+
+To push long-context capacity past `128K` without exhausting unified memory or hitting Mesa RADV ~2 s compute TDR timeouts on large prefill chunks:
+
+- **Per-64 Symmetric `INT8` QSA + MTP KV Cache (`--kv fp16|int8`)**: Quantizes `K` and `V` (`[max_seq, 2, 256]`) into `int8_t` with per-64 FP16 scales (`528 B/tok` vs `1,024 B/tok` FP16, isolating RoPE `[0..63]` inside block 0 while keeping Lightning Indexer keys in FP16 for exact Top-512 block selection). Cuts 11-layer QSA+MTP cache size by **`41.9%`** (`3.18 -> 1.85 GiB/slot` at `128K`), saves **`3.25 GiB`** in the state arena at `128K` (`5.75 -> 2.50 GiB`), and shrinks 32K prefix cache slots by **`38.9%`** (`3,518 -> 2,150 MiB`, reducing cross-session GPU restore latency **`6.02 -> 4.61 ms`**).
+- **`B=512` Default Prefill + 10-Layer Multi-CB Splitting**: Splits large prefill chunks (`>= 512`) into 10-layer Vulkan command buffer submissions, eliminating RADV `amdgpu` context-loss TDRs while raising prompt throughput **`+5–14%`** over `B=256` (`--batch 1024` also supported; `B=2048` rejected as slower with `+1.75 GiB` scratch).
+- **Multi-Query `QSA_ROWS` Indexer & Deterministic `subgroupExclusiveAdd` Emit**: Evaluates `NQ` verify queries in registers against one pass of `k_pool` with `BLKS_PER_SG=16` and `uvec2` loads, and fixes `atomicAdd` block-emission non-determinism on prompts `> 2,051` tokens.
+- **Near-Tail / Previous-Message-Boundary Prefix Checkpointing**: Automatically checkpoints the 2nd-to-last `<|im_start|>` turn boundary (or `N - 512` raw tail), raising turn-edit prefix hits to **`99.6%`** (`7,764 / 7,794` tokens; **`12.8x`** live `strix-serve` TTFT speedup, `2,257 -> 176.5 ms`).
+
+Verified 3-needle (`[A=1 B=1 G=1]`) long-context runs on the **GMKtec NucBox EVO-X1** (Radeon 890M, 46 GiB allocatable UMA, `T2Safe-Colab`, `--batch 512`):
+
+| Context & KV Mode | Prompt Tokens | Total UMA | State Arena | Prefill (`pp`) | Decode (`tg`) | 3-Needle Pass |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `32K` (`fp16`) | 33,013 | 20.50 GiB | — | **436.3 tok/s** (`75.7 s`) | 33.34 tok/s | **3 / 3** |
+| `32K` (`int8`) | 33,013 | **20.25 GiB** | — | 419.7 tok/s (`78.7 s`) | **35.63 tok/s** | **3 / 3** |
+| `128K` (`fp16`) | 131,344 | 25.00 GiB | 5.75 GiB | **341.8 tok/s** (`384.3 s`) | **30.99 tok/s** | **3 / 3** |
+| `128K` (`int8`) | 131,344 | **21.75 GiB** | **2.50 GiB (-3.25 GiB)** | 334.1 tok/s (`393.2 s`) | 28.47 tok/s | **3 / 3** |
+| `256K` (`int8`) | 262,376 | **25.25 GiB** | **6.00 GiB** | 259.2 tok/s (`1,012.3 s`) | **25.35 tok/s** | **3 / 3** |
+
 ### Real-World Agentic Coding Progression (OpenCode + `Glacier.MemEx.Gateway`)
 
 End-to-end timed builds of multi-file C# / .NET 10 CLI and web applications using OpenCode (`@ai-sdk/openai-compatible`) backed by `Glacier.Strix` (`Strix-Q4K-Hadamard`) behind [`Glacier.MemEx.Gateway`](https://github.com/ian-cowley/Glacier.MemEx):
@@ -132,22 +151,31 @@ Build outputs in `build/`:
   --host 127.0.0.1 \
   --port 8086 \
   --ctx 131072 \
+  --batch 512 \
+  --kv int8 \
   --mtp 1 \
   --mtp-adaptive \
   --prompt-lookup \
   --lookup-max 6
 ```
 
-`strix-serve` reads `strix.hadamard_attn` and `strix.hadamard_moe_in` directly from GGUF metadata, enabling online FWHT automatically on Hadamard-rotated checkpoints while leaving standard `UD-Q4_K_XL` checkpoints unrotated. Prompt-Lookup is enabled by default alongside `--mtp 1` (pass `--no-prompt-lookup` to disable, or `--lookup-max <3..7>` to tune max verbatim draft length).
+`strix-serve` reads `strix.hadamard_attn` and `strix.hadamard_moe_in` directly from GGUF metadata, enabling online FWHT automatically on Hadamard-rotated checkpoints while leaving standard `UD-Q4_K_XL` checkpoints unrotated. Prompt-Lookup is enabled by default alongside `--mtp 1` (pass `--no-prompt-lookup` to disable, or `--lookup-max <3..7>` to tune max verbatim draft length). Use `--kv int8` (recommended for `128K–256K` contexts and multi-slot prefix caching) or `--kv fp16` (default).
 
-### 3. Benchmark & Golden Parity Check
+### 3. Benchmark, 3-Needle Long-Context & Golden Parity Check
 
 ```bash
 ./build/strix-bench \
   -m /path/to/Qwen4-35B-A3B-Strix-Q4K-Hadamard.gguf \
   --engram /path/to/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
   --shortlist /path/to/strix_shortlist_16k.bin \
-  --ctx 8192 --mtp 1 --mtp-adaptive --bench
+  --ctx 8192 --batch 512 --mtp 1 --mtp-adaptive --bench
+
+# 3-needle long-context & prefix turn-edit verification:
+./build/strix-bench \
+  -m /path/to/Qwen4-35B-A3B-Strix-Q4K-Hadamard.gguf \
+  --engram /path/to/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+  --kv int8 --batch 512 --needle-bench --needle-ctx 32768,131072,262144
+./build/strix-bench -m /path/to/model.gguf --kv int8 --batch 512 --ctx 32768 --prefix-bench
 ```
 
 ## Pairing with OpenCode, `Glacier.MemEx.Gateway`, XDNA 2 NPU `small_model`, and MCP Docs

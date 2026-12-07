@@ -85,20 +85,25 @@ struct Qwen4Config {
 
     // Runtime allocation sizing
     int32_t max_seq_len     = 8192;
-    int32_t max_batch       = 256; // max prefill chunk size
+    int32_t max_batch       = 512; // max prefill chunk size (MoE compute-bound & multi-CB TDR-safe)
     int32_t max_verify_k    = 8;   // max speculative chain/tree verify nodes
+    bool    kv_int8         = false; // per-64 symmetric INT8 QSA+MTP K/V cache (528 B/tok vs 1024 B/tok FP16)
 
     int32_t hc_dim() const { return hc_count * d_model; } // 8192
     int32_t gdn_conv_channels() const { return (2 * ssm_n_group + ssm_dt_rank) * ssm_state_size; } // 8192
     int32_t qsa_max_sel() const { return idx_top_k + idx_kpool - 1; } // 2051
     int32_t qsa_max_blocks() const { return (max_seq_len + idx_kpool - 1) / idx_kpool + 2; }
+    size_t  qsa_kv_stride_bytes() const {
+        return kv_int8 ? 528ULL : static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim) * sizeof(uint16_t);
+    }
 };
 
 struct RuntimeOptions {
     int32_t     device_ordinal       = 0;
     int32_t     max_seq_len          = 8192;
-    int32_t     max_batch            = 256;
+    int32_t     max_batch            = 512;
     std::string shader_dir;          // defaults to STRIX_DEFAULT_SHADER_DIR
+    bool        use_int8_kv          = false; // --kv int8: per-64 INT8 QSA+MTP KV cache (-48.4% KV RAM/BW)
 
     // Tier 1 Strictly-Lossless Controls
     bool        use_mtp              = true;

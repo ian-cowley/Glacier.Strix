@@ -383,10 +383,10 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline gdn_conv_silu_l2;
     VkComputePipeline gdn_recurrence;
     VkComputePipeline gdn_tree_wy;
-    VkComputePipeline qsa_qkv_rope;
-    VkComputePipeline qsa_indexer_topk;
-    VkComputePipeline qsa_flash_attn;
-    VkComputePipeline qsa_flash_attn_gqa;
+    VkComputePipeline qsa_qkv_rope[2];
+    VkComputePipeline qsa_indexer_topk[3]; // [0]: QSA_ROWS=1, [1]: QSA_ROWS=8, [2]: QSA_ROWS=16
+    VkComputePipeline qsa_flash_attn[2];     // [0]: FP16 KV, [1]: INT8 KV
+    VkComputePipeline qsa_flash_attn_gqa[2]; // [0]: FP16 KV, [1]: INT8 KV
     VkComputePipeline moe_router;
 
     // Keyed by (chunk << 12) | (mode << 8) | (qg << 4) | qu
@@ -456,7 +456,10 @@ struct VkKernelDispatch::Impl {
         d(gemv_f32_b1);  d(gemv_f32_b3);  d(gemv_f32_b5);  d(gemv_f32_b8);  d(gemm_wmma_f32);
         d(hc_mix); d(hc_combine); d(ple_inject);
         d(gdn_conv_silu_l2); d(gdn_recurrence); d(gdn_tree_wy);
-        d(qsa_qkv_rope); d(qsa_indexer_topk); d(qsa_flash_attn); d(qsa_flash_attn_gqa);
+        for (int i = 0; i < 2; ++i) {
+            d(qsa_qkv_rope[i]); d(qsa_flash_attn[i]); d(qsa_flash_attn_gqa[i]);
+        }
+        for (int i = 0; i < 3; ++i) d(qsa_indexer_topk[i]);
         d(moe_router); d(moe_combine);
         for (auto& kv : moe_gate_up) d(kv.second);
         moe_gate_up.clear();
@@ -540,10 +543,15 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
     if (!I.load_pipe(I.gdn_conv_silu_l2,   "gdn_conv_silu_l2",      sizeof(PcGdnConv),    sg, {}, err)) return false;
     if (!I.load_pipe(I.gdn_recurrence,     "gdn_recurrence_single", sizeof(PcGdnRec),     sg, {}, err)) return false;
     if (!I.load_pipe(I.gdn_tree_wy,        "gdn_tree_wy_verify",    sizeof(PcGdnTreeWy),  sg, {}, err)) return false;
-    if (!I.load_pipe(I.qsa_qkv_rope,       "qsa_qkv_rope",          sizeof(PcQsaQkvRope), sg, {}, err)) return false;
-    if (!I.load_pipe(I.qsa_indexer_topk,   "qsa_indexer_topk",      sizeof(PcQsaIdxTopk), sg, {}, err)) return false;
-    if (!I.load_pipe(I.qsa_flash_attn,     "qsa_flash_attn",        sizeof(PcQsaAttn),    sg, {{0, 0u}, {1, 128u}}, err)) return false;
-    if (!I.load_pipe(I.qsa_flash_attn_gqa, "qsa_flash_attn",        sizeof(PcQsaAttn),    sg, {{0, 1u}, {1, 256u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_qkv_rope[0],       "qsa_qkv_rope",          sizeof(PcQsaQkvRope), sg, {{0, 0u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_qkv_rope[1],       "qsa_qkv_rope",          sizeof(PcQsaQkvRope), sg, {{0, 1u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_indexer_topk[0],   "qsa_indexer_topk",      sizeof(PcQsaIdxTopk), sg, {{0, 1u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_indexer_topk[1],   "qsa_indexer_topk",      sizeof(PcQsaIdxTopk), sg, {{0, 8u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_indexer_topk[2],   "qsa_indexer_topk",      sizeof(PcQsaIdxTopk), sg, {{0, 16u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_flash_attn[0],     "qsa_flash_attn",        sizeof(PcQsaAttn),    sg, {{0, 0u}, {1, 128u}, {2, 0u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_flash_attn[1],     "qsa_flash_attn",        sizeof(PcQsaAttn),    sg, {{0, 0u}, {1, 128u}, {2, 1u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_flash_attn_gqa[0], "qsa_flash_attn",        sizeof(PcQsaAttn),    sg, {{0, 1u}, {1, 256u}, {2, 0u}}, err)) return false;
+    if (!I.load_pipe(I.qsa_flash_attn_gqa[1], "qsa_flash_attn",        sizeof(PcQsaAttn),    sg, {{0, 1u}, {1, 256u}, {2, 1u}}, err)) return false;
     if (!I.load_pipe(I.moe_router,         "moe_router",            sizeof(PcMoeRouter),  sg, {}, err)) return false;
     if (!I.load_pipe(I.moe_combine,        "moe_fused_down_combine",sizeof(PcMoeDown),    sg, {{0, 0u}, {1, 2u}, {2, 1u}, {3, 3u}}, err)) return false;
 
@@ -1004,8 +1012,9 @@ void VkKernelDispatch::cmd_qsa_qkv_rope_and_index(VkCommandBuffer cb, const Qwen
     auto* rt = impl_->rt;
     const int32_t slot = lw.qsa_slot;
     const uint32_t flags = (use_ctrl_block ? 1u : 0u) | (is_mtp_ctrl ? 2u : 0u);
+    const auto& pipe = impl_->qsa_qkv_rope[cfg.kv_int8 ? 1u : 0u];
 
-    // Mode 0: Q/Gate de-interleave + Q/K RMSNorm + partial RoPE + FP16 KV write
+    // Mode 0: Q/Gate de-interleave + Q/K RMSNorm + partial RoPE + FP16 or per-64 INT8 KV write
     {
         PcQsaQkvRope pc{};
         pc.a_addr    = sc.q_full.bda;
@@ -1025,7 +1034,7 @@ void VkKernelDispatch::cmd_qsa_qkv_rope_and_index(VkCommandBuffer cb, const Qwen
         pc.flags     = flags;
         pc.rope_base = cfg.rope_freq_base;
         pc.eps       = cfg.rms_eps;
-        rt->cmd_dispatch(cb, impl_->qsa_qkv_rope, &pc, sizeof(pc), batch * uint32_t(cfg.n_heads + cfg.n_kv_heads));
+        rt->cmd_dispatch(cb, pipe, &pc, sizeof(pc), batch * uint32_t(cfg.n_heads + cfg.n_kv_heads));
     }
 
     // Mode 1: Indexer Q norm+RoPE + raw K cache write (runs concurrently with Mode 0!)
@@ -1043,7 +1052,7 @@ void VkKernelDispatch::cmd_qsa_qkv_rope_and_index(VkCommandBuffer cb, const Qwen
         pc.flags     = flags;
         pc.rope_base = cfg.rope_freq_base;
         pc.eps       = cfg.rms_eps;
-        rt->cmd_dispatch(cb, impl_->qsa_qkv_rope, &pc, sizeof(pc), batch * uint32_t(cfg.idx_n_heads + 1));
+        rt->cmd_dispatch(cb, pipe, &pc, sizeof(pc), batch * uint32_t(cfg.idx_n_heads + 1));
 
         rt->cmd_barrier_compute(cb);
 
@@ -1059,7 +1068,7 @@ void VkKernelDispatch::cmd_qsa_qkv_rope_and_index(VkCommandBuffer cb, const Qwen
         pc2.flags     = flags;
         pc2.rope_base = cfg.rope_freq_base;
         pc2.eps       = cfg.rms_eps;
-        rt->cmd_dispatch(cb, impl_->qsa_qkv_rope, &pc2, sizeof(pc2), batch);
+        rt->cmd_dispatch(cb, pipe, &pc2, sizeof(pc2), batch);
     }
 }
 
@@ -1097,13 +1106,17 @@ void VkKernelDispatch::cmd_qsa_indexer_topk(VkCommandBuffer cb, const Qwen4Layer
         pc.mode = 0u;
         uint32_t n_blks_dispatch = use_ctrl_block ? max_blocks : ((start_pos + batch) >> 2);
         if (n_blks_dispatch > 0u) {
-            rt->cmd_dispatch(cb, impl_->qsa_indexer_topk, &pc, sizeof(pc), (n_blks_dispatch + 3u) >> 2, batch, 1u);
+            const uint32_t pipe_idx = (batch == 1u) ? 0u : ((batch <= 8u) ? 1u : 2u);
+            const uint32_t qsa_rows = (batch == 1u) ? 1u : ((batch <= 8u) ? 8u : 16u);
+            const uint32_t gx = (n_blks_dispatch + 63u) >> 6;
+            const uint32_t gy = (batch + qsa_rows - 1u) / qsa_rows;
+            rt->cmd_dispatch(cb, impl_->qsa_indexer_topk[pipe_idx], &pc, sizeof(pc), gx, gy, 1u);
             rt->cmd_barrier_compute(cb);
         }
     }
 
     pc.mode = 1u;
-    rt->cmd_dispatch(cb, impl_->qsa_indexer_topk, &pc, sizeof(pc), batch);
+    rt->cmd_dispatch(cb, impl_->qsa_indexer_topk[0], &pc, sizeof(pc), batch);
 }
 
 void VkKernelDispatch::cmd_qsa_attention(VkCommandBuffer cb, const Qwen4LayerWeights& lw, Qwen4Scratch& sc,
@@ -1111,6 +1124,7 @@ void VkKernelDispatch::cmd_qsa_attention(VkCommandBuffer cb, const Qwen4LayerWei
                                          bool use_ctrl_block, bool is_mtp_ctrl, bool is_tree_verify) {
     impl_->invalidate_q8();
     const int32_t slot = lw.qsa_slot;
+    const uint32_t kv_idx = cfg.kv_int8 ? 1u : 0u;
     PcQsaAttn pc{};
     pc.q_addr            = sc.q.bda;
     pc.q_gate_addr       = sc.q_gate.bda;
@@ -1125,9 +1139,9 @@ void VkKernelDispatch::cmd_qsa_attention(VkCommandBuffer cb, const Qwen4LayerWei
     pc.batch             = batch;
     pc.flags             = (use_ctrl_block ? 1u : 0u) | (is_mtp_ctrl ? 2u : 0u) | (is_tree_verify ? 4u : 0u);
     if (batch >= 8u && !is_tree_verify) {
-        impl_->rt->cmd_dispatch(cb, impl_->qsa_flash_attn_gqa, &pc, sizeof(pc), batch * uint32_t(cfg.n_kv_heads));
+        impl_->rt->cmd_dispatch(cb, impl_->qsa_flash_attn_gqa[kv_idx], &pc, sizeof(pc), batch * uint32_t(cfg.n_kv_heads));
     } else {
-        impl_->rt->cmd_dispatch(cb, impl_->qsa_flash_attn, &pc, sizeof(pc), batch * uint32_t(cfg.n_heads));
+        impl_->rt->cmd_dispatch(cb, impl_->qsa_flash_attn[kv_idx], &pc, sizeof(pc), batch * uint32_t(cfg.n_heads));
     }
 }
 
