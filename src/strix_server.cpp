@@ -637,13 +637,16 @@ ParsedQwen4Response parse_qwen4_response(const std::string& raw_text, const Tool
         while (true) {
             size_t f0 = inner.find("<function=", fpos);
             if (f0 == std::string::npos) break;
-            size_t fgt = inner.find('>', f0 + 10);
+            size_t fn_start = f0 + 10;
+            size_t fgt = inner.find_first_of(">\r\n<", fn_start);
             if (fgt == std::string::npos) break;
-            std::string fn_name = trim_ws(inner.substr(f0 + 10, fgt - (f0 + 10)));
-            size_t fend = inner.find("</function>", fgt + 1);
+            std::string fn_name = trim_ws(inner.substr(fn_start, fgt - fn_start));
+            size_t body_start = (inner[fgt] == '>') ? (fgt + 1) : fgt;
+            if (body_start > inner.size()) body_start = inner.size();
+            size_t fend = inner.find("</function>", body_start);
             std::string fn_body = (fend != std::string::npos)
-                ? inner.substr(fgt + 1, fend - (fgt + 1))
-                : inner.substr(fgt + 1);
+                ? inner.substr(body_start, fend - body_start)
+                : inner.substr(body_start);
             fpos = (fend != std::string::npos) ? (fend + 11) : inner.size();
 
             std::ostringstream args_js;
@@ -654,15 +657,21 @@ ParsedQwen4Response parse_qwen4_response(const std::string& raw_text, const Tool
             while (true) {
                 size_t p0 = fn_body.find("<parameter=", pcur);
                 if (p0 == std::string::npos) break;
-                size_t pgt = fn_body.find('>', p0 + 11);
+                size_t pname_start = p0 + 11;
+                size_t pgt = fn_body.find_first_of(">\r\n<", pname_start);
                 if (pgt == std::string::npos) break;
-                std::string pname = trim_ws(fn_body.substr(p0 + 11, pgt - (p0 + 11)));
-                size_t pend = fn_body.find("</parameter>", pgt + 1);
+                std::string pname = trim_ws(fn_body.substr(pname_start, pgt - pname_start));
+                size_t val_start = (fn_body[pgt] == '>') ? (pgt + 1) : pgt;
+                if (val_start > fn_body.size()) val_start = fn_body.size();
+                size_t pend = fn_body.find("</parameter>", val_start);
                 if (pend == std::string::npos) break;
-                std::string pval = fn_body.substr(pgt + 1, pend - (pgt + 1));
+                std::string pval = fn_body.substr(val_start, pend - val_start);
                 pcur = pend + 12;
 
+                if (pname.empty()) continue;
+
                 // Strip exact template wrapper newlines: <parameter=k>\n{v}\n</parameter>
+                if (!pval.empty() && pval.front() == '\r') pval.erase(pval.begin());
                 if (!pval.empty() && pval.front() == '\n') pval.erase(pval.begin());
                 if (!pval.empty() && pval.back() == '\n')  pval.pop_back();
                 if (!pval.empty() && pval.back() == '\r')  pval.pop_back();
