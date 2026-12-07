@@ -9,7 +9,7 @@ namespace strix::avx512 {
 
 // ============================================================================
 // Zen 5 AVX-512 Low-BW Control Plane & L3-Resident Kernels
-// Implemented by cpu-avx512-bridge in src/avx512_kernels.cpp (-O3 -march=znver5 -fopenmp)
+// Implemented by cpu-avx512-bridge in src/avx512_kernels.cpp (-O3 -march=znver5, persistent StrixSpinPool — no OpenMP runtime)
 // ============================================================================
 
 // Issue non-blocking madvise(MADV_WILLNEED) on the 16 4KiB pages covering row_ids[0..15]

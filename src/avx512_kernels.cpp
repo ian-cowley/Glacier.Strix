@@ -1,22 +1,166 @@
 #include "strix/avx512_kernels.h"
 
 #include <immintrin.h>
-#include <omp.h>
+#include <linux/futex.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 namespace strix::avx512 {
 
 namespace {
+
+// Persistent spin-then-futex worker pool (up to 12 threads) avoiding libgomp team-resize stalls across 4T/8T/12T calls.
+struct alignas(64) PoolWorkerSlot {
+    std::atomic<uint64_t> done_gen{0};
+    std::atomic<uint32_t> wake_seq{0};
+    std::atomic<uint32_t> sleeping{0};
+};
+
+class StrixSpinPool {
+public:
+    static constexpr int kMaxThreads = 12;
+
+    static StrixSpinPool& instance() {
+        static StrixSpinPool pool;
+        return pool;
+    }
+
+    int capacity() const noexcept { return pool_threads_; }
+
+    template <typename Fn>
+    void parallel_for(int requested_threads, Fn&& fn) noexcept {
+        int n_threads = std::min(requested_threads, pool_threads_);
+        if (n_threads <= 1) {
+            fn(0, 1);
+            return;
+        }
+
+        while (in_use_.exchange(true, std::memory_order_acquire)) {
+            _mm_pause();
+        }
+
+        auto thunk = +[](int tid, int nt, void* p) {
+            (*static_cast<Fn*>(p))(tid, nt);
+        };
+        ctx_ = &fn;
+        fn_ = thunk;
+        const uint64_t g = ++next_gen_;
+        dispatch_word_.store((g << 8) | static_cast<uint64_t>(n_threads), std::memory_order_seq_cst);
+
+        for (int w = 1; w < n_threads; ++w) {
+            if (slots_[w].sleeping.load(std::memory_order_seq_cst) != 0) {
+                slots_[w].wake_seq.fetch_add(1, std::memory_order_acq_rel);
+                syscall(SYS_futex, reinterpret_cast<uint32_t*>(&slots_[w].wake_seq), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            }
+        }
+
+        fn(0, n_threads);
+
+        for (int w = 1; w < n_threads; ++w) {
+            while (slots_[w].done_gen.load(std::memory_order_acquire) < g) {
+                _mm_pause();
+            }
+        }
+
+        in_use_.store(false, std::memory_order_release);
+    }
+
+private:
+    StrixSpinPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        pool_threads_ = hw > 0 ? std::min<int>(static_cast<int>(hw), kMaxThreads) : kMaxThreads;
+        for (int w = 1; w < pool_threads_; ++w) {
+            workers_[w] = std::thread([this, w]() { worker_loop(w); });
+        }
+    }
+
+    ~StrixSpinPool() {
+        stop_.store(true, std::memory_order_seq_cst);
+        const uint64_t g = ++next_gen_;
+        dispatch_word_.store((g << 8) | static_cast<uint64_t>(pool_threads_), std::memory_order_seq_cst);
+        for (int w = 1; w < pool_threads_; ++w) {
+            slots_[w].wake_seq.fetch_add(1, std::memory_order_acq_rel);
+            syscall(SYS_futex, reinterpret_cast<uint32_t*>(&slots_[w].wake_seq), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            if (workers_[w].joinable()) workers_[w].join();
+        }
+    }
+
+    void worker_loop(int tid) noexcept {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(tid, &set);
+        sched_setaffinity(0, sizeof(set), &set);
+
+        uint64_t seen = 0;
+        while (!stop_.load(std::memory_order_relaxed)) {
+            uint64_t dw = 0;
+            uint64_t g = seen;
+            int nt = 0;
+
+            for (int s = 0; s < 16384; ++s) {
+                dw = dispatch_word_.load(std::memory_order_acquire);
+                g = dw >> 8;
+                nt = static_cast<int>(dw & 0xFFu);
+                if (g != seen && tid < nt)
+                    break;
+                if (g != seen && tid >= nt)
+                    seen = g;
+                _mm_pause();
+            }
+
+            if (g == seen || tid >= nt) {
+                const uint32_t seq = slots_[tid].wake_seq.load(std::memory_order_acquire);
+                slots_[tid].sleeping.store(1, std::memory_order_seq_cst);
+                dw = dispatch_word_.load(std::memory_order_seq_cst);
+                g = dw >> 8;
+                nt = static_cast<int>(dw & 0xFFu);
+                const bool stopping = stop_.load(std::memory_order_seq_cst);
+                if (!stopping && (g == seen || tid >= nt)) {
+                    seen = g;
+                    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&slots_[tid].wake_seq), FUTEX_WAIT_PRIVATE, seq, nullptr, nullptr, 0);
+                }
+                slots_[tid].sleeping.store(0, std::memory_order_release);
+                if (stop_.load(std::memory_order_acquire)) break;
+                dw = dispatch_word_.load(std::memory_order_acquire);
+                g = dw >> 8;
+                nt = static_cast<int>(dw & 0xFFu);
+                if (g == seen || tid >= nt) {
+                    seen = g;
+                    continue;
+                }
+            }
+
+            seen = g;
+            auto f = fn_;
+            void* c = ctx_;
+            if (f) f(tid, nt, c);
+            slots_[tid].done_gen.store(seen, std::memory_order_release);
+        }
+    }
+
+    int pool_threads_ = kMaxThreads;
+    uint64_t next_gen_ = 0;
+    alignas(64) std::atomic<bool> in_use_{false};
+    alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint64_t> dispatch_word_{0};
+    void (*fn_)(int, int, void*) = nullptr;
+    void* ctx_ = nullptr;
+    PoolWorkerSlot slots_[kMaxThreads]{};
+    std::thread workers_[kMaxThreads]{};
+};
 
 static inline float fp16_to_fp32(uint16_t h) noexcept {
     return _cvtsh_ss(h);
@@ -397,11 +541,12 @@ void ple_gather_dequant_q8_0(const uint8_t* table_base,
     }
 
     // Parallel cold NVMe QD4 fault path on Zen 5 cores (CPUs 0-3 -> 54.6 us p50!)
-    #pragma omp parallel num_threads(4)
-    {
-        pin_current_thread_cpu(omp_get_thread_num());
-        #pragma omp for schedule(static)
-        for (int32_t h = 0; h < n_heads; ++h) {
+    StrixSpinPool::instance().parallel_for(4, [&](int tid, int nt) {
+        pin_current_thread_cpu(tid);
+        const int32_t chunk = (n_heads + nt - 1) / nt;
+        const int32_t h0 = tid * chunk;
+        const int32_t h1 = std::min(h0 + chunk, n_heads);
+        for (int32_t h = h0; h < h1; ++h) {
             float* dst = dst_out + static_cast<size_t>(h) * head_dim;
             if (row_ids[h] < 0) {
                 std::memset(dst, 0, static_cast<size_t>(head_dim) * sizeof(float));
@@ -410,7 +555,7 @@ void ple_gather_dequant_q8_0(const uint8_t* table_base,
             const uint8_t* row_ptr = table_base + static_cast<size_t>(row_ids[h]) * row_bytes;
             dequant_q8_0_row_avx512(row_ptr, head_dim, dst, scale);
         }
-    }
+    });
 }
 
 // ============================================================================
@@ -659,16 +804,22 @@ void shortlist_lmhead_q4_k(const uint8_t* q4k_weights,
     int32_t best_idx = 0;
     float   best_val = -std::numeric_limits<float>::infinity();
 
-    #pragma omp parallel num_threads(12)
-    {
-        const int tid = omp_get_thread_num();
+    const int32_t n_quads = n_rows4 / 4;
+    int32_t t_idx[StrixSpinPool::kMaxThreads]{};
+    float   t_val[StrixSpinPool::kMaxThreads];
+    for (int t = 0; t < StrixSpinPool::kMaxThreads; ++t) t_val[t] = -std::numeric_limits<float>::infinity();
+
+    StrixSpinPool::instance().parallel_for(12, [&](int tid, int nt) {
         pin_current_thread_cpu(tid);
+        const int32_t chunk = (n_quads + nt - 1) / nt;
+        const int32_t q0 = tid * chunk;
+        const int32_t q1 = std::min(q0 + chunk, n_quads);
 
         int32_t loc_idx = 0;
         float   loc_val = -std::numeric_limits<float>::infinity();
 
-        #pragma omp for schedule(static) nowait
-        for (int32_t n = 0; n < n_rows4; n += 4) {
+        for (int32_t q = q0; q < q1; ++q) {
+            const int32_t n = q * 4;
             float y0, y1, y2, y3;
             gemv_q4_k_vnni_4rows(
                 W + static_cast<size_t>(n + 0) * nb,
@@ -687,14 +838,15 @@ void shortlist_lmhead_q4_k(const uint8_t* q4k_weights,
                 if (y3 > loc_val || (y3 == loc_val && (n + 3) < loc_idx)) { loc_val = y3; loc_idx = n + 3; }
             }
         }
+        t_idx[tid] = loc_idx;
+        t_val[tid] = loc_val;
+    });
 
-        if (out_argmax_idx || out_argmax_val) {
-            #pragma omp critical
-            {
-                if (loc_val > best_val || (loc_val == best_val && loc_idx < best_idx)) {
-                    best_val = loc_val;
-                    best_idx = loc_idx;
-                }
+    if (out_argmax_idx || out_argmax_val) {
+        for (int t = 0; t < StrixSpinPool::kMaxThreads; ++t) {
+            if (t_val[t] > best_val || (t_val[t] == best_val && t_idx[t] < best_idx)) {
+                best_val = t_val[t];
+                best_idx = t_idx[t];
             }
         }
     }
@@ -780,25 +932,28 @@ CsvSvdSelection csv_svd_select_candidates(const CsvSvdSidecarView& sidecar,
         cluster_dots = cluster_dots_vec.data();
     }
 
-    #pragma omp parallel num_threads(4)
-    {
-        pin_current_thread_cpu(omp_get_thread_num());
-
-        #pragma omp for schedule(static)
-        for (int32_t c = 0; c < C; ++c) {
+    StrixSpinPool::instance().parallel_for(4, [&](int tid, int nt) {
+        pin_current_thread_cpu(tid);
+        const int32_t chunk = (C + nt - 1) / nt;
+        const int32_t c0 = tid * chunk;
+        const int32_t c1 = std::min(c0 + chunk, C);
+        for (int32_t c = c0; c < c1; ++c) {
             const uint16_t* mu_c = sidecar.centroids_f16 + static_cast<size_t>(c) * D;
             cluster_dots[c] = dot_f16_f32_avx512(mu_c, h_perp, D);
         }
+    });
 
-        // Fast exact FP32 dot for R == 64 (loads h_par into 4 ZMM registers once!)
+    StrixSpinPool::instance().parallel_for(4, [&](int tid, int nt) {
+        pin_current_thread_cpu(tid);
+        const int32_t chunk = (V + nt - 1) / nt;
+        const int32_t i0 = tid * chunk;
+        const int32_t i1 = std::min(i0 + chunk, V);
         if (R == 64) {
             const __m512 hp0 = _mm512_loadu_ps(h_par + 0);
             const __m512 hp1 = _mm512_loadu_ps(h_par + 16);
             const __m512 hp2 = _mm512_loadu_ps(h_par + 32);
             const __m512 hp3 = _mm512_loadu_ps(h_par + 48);
-
-            #pragma omp for schedule(static)
-            for (int32_t i = 0; i < V; ++i) {
+            for (int32_t i = i0; i < i1; ++i) {
                 const int8_t* wrow = sidecar.w_tilde_q8 + static_cast<size_t>(i) * 64;
                 __m512 acc = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow + 0)))),  hp0);
                 acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow + 16)))), hp1, acc);
@@ -810,8 +965,7 @@ CsvSvdSelection csv_svd_select_candidates(const CsvSvdSidecarView& sidecar,
                 scratch_all_ubs[i]  = par_dot + c_dot + rho_rem;
             }
         } else {
-            #pragma omp for schedule(static)
-            for (int32_t i = 0; i < V; ++i) {
+            for (int32_t i = i0; i < i1; ++i) {
                 const int8_t* wrow = sidecar.w_tilde_q8 + static_cast<size_t>(i) * R;
                 __m512 acc = _mm512_setzero_ps();
                 int32_t j = 0;
@@ -827,7 +981,7 @@ CsvSvdSelection csv_svd_select_candidates(const CsvSvdSidecarView& sidecar,
                                    + fp16_to_fp32(sidecar.rho_f16[i]) * norm_h_perp;
             }
         }
-    }
+    });
 
     // Step 3: Fast top_m selection + force-include pinned_ids (reusing thread_local index buffer to avoid malloc)
     thread_local std::vector<int32_t> tl_idx;
@@ -1147,12 +1301,12 @@ void tmac_vbmi_gemv_2bit(const uint8_t* packed_weights,
     const __m512i m30 = _mm512_set1_epi8(0x30);
 
     // 8T Mixed (CPUs 0-7: 4x Zen 5 + 4x Zen 5c across BOTH CCXs) -> 86.1 GB/s / 636 GOPS cold DRAM!
-    #pragma omp parallel num_threads(8)
-    {
-        pin_current_thread_cpu(omp_get_thread_num());
-
-        #pragma omp for schedule(static)
-        for (int32_t tile = 0; tile < n_tiles; ++tile) {
+    StrixSpinPool::instance().parallel_for(8, [&](int tid, int nt) {
+        pin_current_thread_cpu(tid);
+        const int32_t chunk = (n_tiles + nt - 1) / nt;
+        const int32_t t0 = tid * chunk;
+        const int32_t t1 = std::min(t0 + chunk, n_tiles);
+        for (int32_t tile = t0; tile < t1; ++tile) {
             __m512 f0 = _mm512_setzero_ps();
             __m512 f1 = _mm512_setzero_ps();
             __m512 f2 = _mm512_setzero_ps();
@@ -1213,7 +1367,7 @@ void tmac_vbmi_gemv_2bit(const uint8_t* packed_weights,
             _mm512_storeu_ps(yt + 32, f2);
             _mm512_storeu_ps(yt + 48, f3);
         }
-    }
+    });
 }
 
 } // namespace strix::avx512
