@@ -245,8 +245,9 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
 - `shaders/` — 26 GLSL 460 compute shaders compiled to SPIR-V 1.6 at build time
 - `tools/` — `build_lmhead_sidecar.py` (16K `Q4_K` MTP shortlist builder) and `strix_repack_local.cpp` (local GGUF inspection/repacking tool)
 
-## Related Repositories
+## Related Repositories & Changelog
 
+- [Changelog](CHANGELOG.md) — release history from initial build through `INT8` QSA+MTP KV caching and `B=512` prefill
 - [`ian-cowley/Glacier.MemEx`](https://github.com/ian-cowley/Glacier.MemEx) — Episodic memory engine and `Glacier.MemEx.Gateway` transparent OpenAI proxy (Turn-1 frozen recall, idle sleep consolidation, utility-gated domain filtering)
 - [`ian-cowley/Glacier.Inference`](https://github.com/ian-cowley/Glacier.Inference) — .NET 10 inference host with P/Invoke bindings to `libglacier_strix.so` (`Qwen4StrixNativeModel.cs`)
 - [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF) — Pre-built `Strix-Q4K-Hadamard` GGUF and 16K shortlist sidecar
