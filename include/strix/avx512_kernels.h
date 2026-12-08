@@ -32,6 +32,25 @@ void ple_gather_dequant_q8_0(const uint8_t* table_base,
                              float scale = 1.0f,
                              bool parallel_cold = false);
 
+// Issue non-blocking madvise(MADV_WILLNEED) on the 16 4KiB pages covering row_ids[0..15]
+// of an mmap'd FP8 E4M3FN PLE Engram table (`per_layer_token_embd.weight`, GgmlType::I8, 128 B/row).
+// 128 B/row divides 4096 B pages evenly (32 rows/page) for minimal cross-page NVMe faults.
+void ple_prefetch_fp8_e4m3(const uint8_t* table_base,
+                           const int64_t* row_ids,
+                           int32_t n_heads,
+                           int32_t head_dim);
+
+// Gather n_heads (=16) FP8 E4M3FN rows of length head_dim (=128) from table_base and dequantize
+// into dst_out [n_heads * head_dim] (=2048 FP32) using pure-register Zen 5 AVX-512 bit-decode
+// (zero L1D gather conflicts). Default scale is Qwen4's official fixed BF16 scalar 8.72802734375e-3f.
+void ple_gather_dequant_fp8_e4m3(const uint8_t* table_base,
+                                 const int64_t* row_ids,
+                                 int32_t n_heads,
+                                 int32_t head_dim,
+                                 float* dst_out,
+                                 float scale = 8.72802734375e-3f,
+                                 bool parallel_cold = false);
+
 // O(1) CPU row extraction & dequantization for token_embd.weight (IQ4_NL, Q8_0, Q4_K, Q5_K, Q6_K, BF16, F16, F32).
 // Writes dim (=2048) floats directly into dst_out (e.g. persistently mapped Vulkan staging buffer).
 void extract_embedding_row(GgmlType type,

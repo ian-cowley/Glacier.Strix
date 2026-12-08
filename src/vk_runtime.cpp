@@ -2,15 +2,46 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace strix {
 
 namespace {
 
-constexpr size_t kHugePageAlign = 2ULL * 1024ULL * 1024ULL; // 2 MiB alignment for UMA/GTT hugepages
+constexpr size_t   kHugePageAlign        = 2ULL * 1024ULL * 1024ULL; // 2 MiB alignment for UMA/GTT hugepages
+constexpr uint64_t kDefaultFenceSpinUs   = 1500ULL;
+constexpr uint64_t kMaxFenceSpinUs       = 60ULL * 1000ULL * 1000ULL; // 60 s upper bound (avoids ns overflow)
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+uint64_t parse_fence_spin_us_env() {
+    const char* env = std::getenv("STRIX_FENCE_SPIN_US");
+    if (!env || env[0] == '\0') {
+        return kDefaultFenceSpinUs;
+    }
+    if (env[0] == '-') {
+        return 0ULL;
+    }
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(env, &end, 10);
+    if (end == env) {
+        return kDefaultFenceSpinUs;
+    }
+    return std::min<uint64_t>(static_cast<uint64_t>(val), kMaxFenceSpinUs);
+}
 
 size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
@@ -423,6 +454,14 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
         pfn_get_bda_ = vkGetBufferDeviceAddress;
     }
 
+    pfn_get_fence_status_ = reinterpret_cast<PFN_vkGetFenceStatus>(
+        vkGetDeviceProcAddr(device_, "vkGetFenceStatus"));
+    if (!pfn_get_fence_status_) {
+        pfn_get_fence_status_ = vkGetFenceStatus;
+    }
+
+    set_fence_spin_us(parse_fence_spin_us_env());
+
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 
     VkCommandPoolCreateInfo pool_ci{};
@@ -468,6 +507,8 @@ void VkRuntime::destroy() {
     }
     phys_dev_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
+    pfn_get_bda_ = nullptr;
+    pfn_get_fence_status_ = nullptr;
 }
 
 uint32_t VkRuntime::find_memory_type(uint32_t type_filter,
@@ -844,6 +885,11 @@ void VkRuntime::cmd_dispatch_indirect(VkCommandBuffer cb,
     vkCmdDispatchIndirect(cb, indirect_buf, indirect_offset);
 }
 
+void VkRuntime::set_fence_spin_us(uint64_t us) {
+    const uint64_t clamped = std::min<uint64_t>(us, kMaxFenceSpinUs);
+    fence_spin_ns_ = clamped * 1000ULL;
+}
+
 double VkRuntime::submit_and_wait(VkCommandBuffer cb, VkFence fence) {
     VkFence f = (fence != VK_NULL_HANDLE) ? fence : default_fence_;
     vkResetFences(device_, 1, &f);
@@ -855,7 +901,7 @@ double VkRuntime::submit_and_wait(VkCommandBuffer cb, VkFence fence) {
 
     auto t0 = std::chrono::steady_clock::now();
     vkQueueSubmit(queue_, 1, &si, f);
-    vkWaitForFences(device_, 1, &f, VK_TRUE, UINT64_MAX);
+    wait_fence(f, UINT64_MAX);
     auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -870,7 +916,58 @@ void VkRuntime::submit_async(VkCommandBuffer cb, VkFence fence) {
 }
 
 void VkRuntime::wait_fence(VkFence fence, uint64_t timeout_ns) {
-    vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
+    if (device_ == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) {
+        return;
+    }
+
+    // Legacy kernel-sleep path when STRIX_FENCE_SPIN_US=0 or zero timeout.
+    if (fence_spin_ns_ == 0ULL || timeout_ns == 0ULL) {
+        vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
+        return;
+    }
+
+    PFN_vkGetFenceStatus get_status = pfn_get_fence_status_ ? pfn_get_fence_status_ : vkGetFenceStatus;
+
+    // Fast path: check once before reading the clock.
+    VkResult st = get_status(device_, fence);
+    if (st == VK_SUCCESS || st != VK_NOT_READY) {
+        return;
+    }
+
+    // Hybrid user-space spin-then-sleep (AMD Loom completion_spin_ns technique):
+    // Poll vkGetFenceStatus with _mm_pause() up to fence_spin_ns_ to avoid Linux
+    // drm_syncobj IRQ + scheduler wakeup latency on short decode submits, then
+    // fall back to vkWaitForFences so long prefill CBs do not burn CPU/APU TDP.
+    const uint64_t spin_ns = std::min<uint64_t>(fence_spin_ns_, timeout_ns);
+    const auto spin_start = std::chrono::steady_clock::now();
+    const auto spin_deadline = spin_start + std::chrono::nanoseconds(static_cast<int64_t>(spin_ns));
+
+    while (true) {
+        cpu_relax();
+        cpu_relax();
+        cpu_relax();
+        cpu_relax();
+
+        st = get_status(device_, fence);
+        if (st == VK_SUCCESS || st != VK_NOT_READY) {
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= spin_deadline) {
+            if (timeout_ns == UINT64_MAX) {
+                vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+            } else {
+                const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - spin_start).count();
+                if (elapsed_ns < 0) {
+                    vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
+                } else if (static_cast<uint64_t>(elapsed_ns) < timeout_ns) {
+                    vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns - static_cast<uint64_t>(elapsed_ns));
+                }
+            }
+            return;
+        }
+    }
 }
 
 void VkRuntime::wait_idle() {

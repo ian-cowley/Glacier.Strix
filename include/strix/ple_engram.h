@@ -46,15 +46,20 @@ void ple_compute_ngram_rows(const PleConfig& cfg,
                             int64_t* out_rows_16);
 
 // Zero-copy mmap PLE Engram table manager with rolling predecessor state, speculative snapshot/restore,
-// MADV_WILLNEED async prefetching, and AVX-512 Q8_0 dequant directly into Vulkan UMA staging memory.
+// MADV_WILLNEED async prefetching, and AVX-512 Q8_0 / FP8 E4M3FN dequant directly into Vulkan UMA staging memory.
 class PleEngramEngine {
 public:
+    // Qwen4-35B-A3B official fixed BF16 scalar for FP8 E4M3FN PLE Engram tables (0x3C0F = 143 / 16384).
+    static constexpr float kQwen4PleFp8Scale = 8.72802734375e-3f;
+
     PleEngramEngine() = default;
 
     // Bind to the loaded GgufArchive containing `per_layer_token_embd.weight`.
+    // Supports Q8_0 (136 B/row), FP8 E4M3FN stored as GgmlType::I8 (128 B/row), BF16, F16, and F32.
     bool init(const GgufArchive& archive, const PleConfig& cfg, std::string* err = nullptr);
 
     bool is_enabled() const { return table_ptr_ != nullptr; }
+    bool is_fp8_e4m3() const { return table_type_ == GgmlType::I8; }
     const PleConfig& config() const { return cfg_; }
     const uint8_t* table_base() const { return table_ptr_; }
     GgmlType table_type() const { return table_type_; }
@@ -80,7 +85,7 @@ public:
     void prefetch_rows(const int64_t rows[16]) const;
 
     // Gather & dequantize 16 rows into dst_2048 (persistently mapped Vulkan UMA buffer).
-    // Uses AVX-512 Q8_0 kernel (or scalar fallback if non-Q8_0).
+    // Uses AVX-512 Q8_0 or FP8 E4M3FN kernel (with pre-scaled LUT/scalar fallback).
     void gather_to_host(const int64_t rows[16], float* dst_2048, bool parallel_cold = false) const;
 
     // Convenience: hash + gather for a contiguous batch of tokens (prefill or chain verify),
@@ -91,12 +96,13 @@ public:
     void gather_tree(const int32_t* tokens, const int32_t* parent_idx, int32_t n_nodes, float* dst_batch) const;
 
 private:
-    PleConfig              cfg_{};
-    const uint8_t*         table_ptr_   = nullptr;
-    GgmlType               table_type_  = GgmlType::Q8_0;
-    int64_t                total_rows_  = 0;
-    float                  table_scale_ = 1.0f;
-    std::array<int32_t, 2> prev_        = {-1, -1};
+    PleConfig                cfg_{};
+    const uint8_t*           table_ptr_   = nullptr;
+    GgmlType                 table_type_  = GgmlType::Q8_0;
+    int64_t                  total_rows_  = 0;
+    float                    table_scale_ = 1.0f;
+    std::array<int32_t, 2>   prev_        = {-1, -1};
+    alignas(64) std::array<float, 256> fp8_lut_{};
 };
 
 } // namespace strix

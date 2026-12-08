@@ -193,6 +193,11 @@ public:
     void wait_fence(VkFence fence, uint64_t timeout_ns = UINT64_MAX);
     void wait_idle();
 
+    // Active user-space fence spin-wait window in microseconds (0 = legacy vkWaitForFences).
+    // Initialized in init() from STRIX_FENCE_SPIN_US (default: 1500 us).
+    uint64_t fence_spin_us() const { return fence_spin_ns_ / 1000ULL; }
+    void     set_fence_spin_us(uint64_t us);
+
     // Helper for memory type lookup (exposed for VkMegaArena).
     uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags avoid = 0) const;
 
@@ -207,7 +212,9 @@ private:
     VkFence                          default_fence_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
     VkCapabilities                   caps_{};
-    PFN_vkGetBufferDeviceAddress     pfn_get_bda_ = nullptr;
+    PFN_vkGetBufferDeviceAddress     pfn_get_bda_          = nullptr;
+    PFN_vkGetFenceStatus             pfn_get_fence_status_ = nullptr;
+    uint64_t                         fence_spin_ns_        = 1500ULL * 1000ULL;
 };
 
 } // namespace strix

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -382,7 +383,9 @@ struct VkKernelDispatch::Impl {
     VkComputePipeline ple_inject;
     VkComputePipeline gdn_conv_silu_l2;
     VkComputePipeline gdn_recurrence;
+    VkComputePipeline gdn_chunk_prefill;
     VkComputePipeline gdn_tree_wy;
+    bool              use_chunk_gdn = true;
     VkComputePipeline qsa_qkv_rope[2];
     VkComputePipeline qsa_indexer_topk[3]; // [0]: QSA_ROWS=1, [1]: QSA_ROWS=8, [2]: QSA_ROWS=16
     VkComputePipeline qsa_flash_attn[2];     // [0]: FP16 KV, [1]: INT8 KV
@@ -455,7 +458,7 @@ struct VkKernelDispatch::Impl {
         d(gemv_bf16_b1); d(gemv_bf16_b3); d(gemv_bf16_b5); d(gemv_bf16_b8); d(gemm_wmma_bf16);
         d(gemv_f32_b1);  d(gemv_f32_b3);  d(gemv_f32_b5);  d(gemv_f32_b8);  d(gemm_wmma_f32);
         d(hc_mix); d(hc_combine); d(ple_inject);
-        d(gdn_conv_silu_l2); d(gdn_recurrence); d(gdn_tree_wy);
+        d(gdn_conv_silu_l2); d(gdn_recurrence); d(gdn_chunk_prefill); d(gdn_tree_wy);
         for (int i = 0; i < 2; ++i) {
             d(qsa_qkv_rope[i]); d(qsa_flash_attn[i]); d(qsa_flash_attn_gqa[i]);
         }
@@ -542,6 +545,17 @@ bool VkKernelDispatch::init(VkRuntime* rt, const std::string& shader_dir, std::s
     if (!I.load_pipe(I.ple_inject,         "ple_inject",            sizeof(PcPleInject),  sg, {}, err)) return false;
     if (!I.load_pipe(I.gdn_conv_silu_l2,   "gdn_conv_silu_l2",      sizeof(PcGdnConv),    sg, {}, err)) return false;
     if (!I.load_pipe(I.gdn_recurrence,     "gdn_recurrence_single", sizeof(PcGdnRec),     sg, {}, err)) return false;
+    if (rt->caps().has_coop_matrix_f16) {
+        if (!I.load_pipe(I.gdn_chunk_prefill, "gdn_chunk_prefill",  sizeof(PcGdnRec),     sg, {}, err)) return false;
+    }
+    {
+        const char* env = std::getenv("STRIX_CHUNK_GDN");
+        if (env && (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N')) {
+            I.use_chunk_gdn = false;
+        } else {
+            I.use_chunk_gdn = true;
+        }
+    }
     if (!I.load_pipe(I.gdn_tree_wy,        "gdn_tree_wy_verify",    sizeof(PcGdnTreeWy),  sg, {}, err)) return false;
     if (!I.load_pipe(I.qsa_qkv_rope[0],       "qsa_qkv_rope",          sizeof(PcQsaQkvRope), sg, {{0, 0u}}, err)) return false;
     if (!I.load_pipe(I.qsa_qkv_rope[1],       "qsa_qkv_rope",          sizeof(PcQsaQkvRope), sg, {{0, 1u}}, err)) return false;
@@ -921,7 +935,11 @@ void VkKernelDispatch::cmd_gdn_recurrence(VkCommandBuffer cb, const Qwen4LayerWe
     auto* rt = impl_->rt;
     const uint64_t st_bda = sc.gdn_rec_state[lw.gdn_slot].bda;
 
-    // Mode 0: State recurrence (1024 WGs = 4096 Wave32 subgroups)
+    // Mode 0: State recurrence
+    //   - Prefill (batch >= 16) with STRIX_CHUNK_GDN=1 (default) & FP16 WMMA:
+    //     Chunkwise Parallel WY (C=32, 64 WGs, 256 threads/WG)
+    //   - Single-token (batch == 1), small batch (< 16), or STRIX_CHUNK_GDN=0:
+    //     Legacy exact sequential recurrence (1024 WGs, 128 threads/WG)
     {
         PcGdnRec pc{};
         pc.conv_out_addr = sc.gdn_conv_out.bda;
@@ -932,7 +950,11 @@ void VkKernelDispatch::cmd_gdn_recurrence(VkCommandBuffer cb, const Qwen4LayerWe
         pc.batch         = batch;
         pc.flags         = bf16_state ? 1u : 0u;
         pc.eps           = cfg.rms_eps;
-        rt->cmd_dispatch(cb, impl_->gdn_recurrence, &pc, sizeof(pc), 1024u);
+        if (batch >= 16u && impl_->use_chunk_gdn && impl_->gdn_chunk_prefill.valid()) {
+            rt->cmd_dispatch(cb, impl_->gdn_chunk_prefill, &pc, sizeof(pc), 64u);
+        } else {
+            rt->cmd_dispatch(cb, impl_->gdn_recurrence, &pc, sizeof(pc), 1024u);
+        }
         rt->cmd_barrier_compute(cb);
     }
 

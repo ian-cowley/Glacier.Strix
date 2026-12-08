@@ -273,6 +273,53 @@ static inline void dequant_q8_0_row_avx512(const uint8_t* row_ptr, int32_t dim, 
     }
 }
 
+static inline float fp8_e4m3fn_to_fp32_scalar(uint8_t b) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    const uint32_t u    = static_cast<uint32_t>(b & 0x7Fu);
+    if (u == 0x7Fu) return 0.0f;
+    if (u < 8u) {
+        const float mag = static_cast<float>(u) * (1.0f / 512.0f);
+        return sign ? -mag : mag;
+    }
+    const uint32_t bits = sign | ((u << 20) + (120u << 23));
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+static inline void dequant_fp8_e4m3_row_avx512(const uint8_t* row_ptr, int32_t dim, float* dst, float scale) noexcept {
+    const __m512i v_mask7f   = _mm512_set1_epi32(0x7F);
+    const __m512i v_mask80   = _mm512_set1_epi32(0x80);
+    const __m512i v_8        = _mm512_set1_epi32(8);
+    const __m512i v_nan      = _mm512_set1_epi32(0x7F);
+    const __m512i v_exp_bias = _mm512_set1_epi32(120 << 23);
+    const __m512  v_scale    = _mm512_set1_ps(scale);
+    const __m512  v_subscale = _mm512_set1_ps(scale * (1.0f / 512.0f));
+
+    int32_t i = 0;
+    for (; i + 16 <= dim; i += 16) {
+        const __m128i raw8  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr + i));
+        const __m512i b     = _mm512_cvtepu8_epi32(raw8);
+        const __m512i u     = _mm512_and_si512(b, v_mask7f);
+        const __m512i sign  = _mm512_slli_epi32(_mm512_and_si512(b, v_mask80), 24);
+
+        const __mmask16 k_sub = _mm512_cmplt_epu32_mask(u, v_8);
+        const __mmask16 k_ok  = _mm512_cmpneq_epi32_mask(u, v_nan);
+
+        const __m512i norm_bits = _mm512_add_epi32(_mm512_slli_epi32(u, 20), v_exp_bias);
+        const __m512  norm_mag  = _mm512_mul_ps(_mm512_castsi512_ps(norm_bits), v_scale);
+        const __m512  sub_mag   = _mm512_mul_ps(_mm512_cvtepi32_ps(u), v_subscale);
+
+        const __m512  mag      = _mm512_mask_blend_ps(k_sub, norm_mag, sub_mag);
+        const __m512i signed_i = _mm512_xor_si512(_mm512_castps_si512(mag), sign);
+        const __m512  out_v    = _mm512_maskz_mov_ps(k_ok, _mm512_castsi512_ps(signed_i));
+        _mm512_storeu_ps(dst + i, out_v);
+    }
+    for (; i < dim; ++i) {
+        dst[i] = fp8_e4m3fn_to_fp32_scalar(row_ptr[i]) * scale;
+    }
+}
+
 static inline void quantize_f32_to_q8_k_avx512(const float* x, BlockQ8_K_Act* out, int32_t K) noexcept {
     const int32_t nb = K / 256;
     const __m512 sign_mask = _mm512_set1_ps(-0.0f);
@@ -554,6 +601,64 @@ void ple_gather_dequant_q8_0(const uint8_t* table_base,
             }
             const uint8_t* row_ptr = table_base + static_cast<size_t>(row_ids[h]) * row_bytes;
             dequant_q8_0_row_avx512(row_ptr, head_dim, dst, scale);
+        }
+    });
+}
+
+void ple_prefetch_fp8_e4m3(const uint8_t* table_base,
+                           const int64_t* row_ids,
+                           int32_t n_heads,
+                           int32_t head_dim)
+{
+    if (!table_base || !row_ids || n_heads <= 0 || head_dim <= 0) return;
+    const size_t row_bytes = static_cast<size_t>(head_dim);
+    for (int32_t h = 0; h < n_heads; ++h) {
+        if (row_ids[h] < 0) continue;
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(table_base + static_cast<size_t>(row_ids[h]) * row_bytes);
+        const uintptr_t aligned = raw & ~static_cast<uintptr_t>(4095);
+        const size_t len = ((raw + row_bytes - aligned) + 4095) & ~static_cast<size_t>(4095);
+        madvise(reinterpret_cast<void*>(aligned), len, MADV_WILLNEED);
+    }
+}
+
+void ple_gather_dequant_fp8_e4m3(const uint8_t* table_base,
+                                 const int64_t* row_ids,
+                                 int32_t n_heads,
+                                 int32_t head_dim,
+                                 float* dst_out,
+                                 float scale,
+                                 bool parallel_cold)
+{
+    if (!table_base || !row_ids || !dst_out || n_heads <= 0 || head_dim <= 0) return;
+    const size_t row_bytes = static_cast<size_t>(head_dim);
+
+    if (!parallel_cold || n_heads < 4) {
+        for (int32_t h = 0; h < n_heads; ++h) {
+            float* dst = dst_out + static_cast<size_t>(h) * head_dim;
+            if (row_ids[h] < 0) {
+                std::memset(dst, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                continue;
+            }
+            const uint8_t* row_ptr = table_base + static_cast<size_t>(row_ids[h]) * row_bytes;
+            dequant_fp8_e4m3_row_avx512(row_ptr, head_dim, dst, scale);
+        }
+        return;
+    }
+
+    // Parallel cold NVMe QD4 fault path on Zen 5 cores (CPUs 0-3)
+    StrixSpinPool::instance().parallel_for(4, [&](int tid, int nt) {
+        pin_current_thread_cpu(tid);
+        const int32_t chunk = (n_heads + nt - 1) / nt;
+        const int32_t h0 = tid * chunk;
+        const int32_t h1 = std::min(h0 + chunk, n_heads);
+        for (int32_t h = h0; h < h1; ++h) {
+            float* dst = dst_out + static_cast<size_t>(h) * head_dim;
+            if (row_ids[h] < 0) {
+                std::memset(dst, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                continue;
+            }
+            const uint8_t* row_ptr = table_base + static_cast<size_t>(row_ids[h]) * row_bytes;
+            dequant_fp8_e4m3_row_avx512(row_ptr, head_dim, dst, scale);
         }
     });
 }

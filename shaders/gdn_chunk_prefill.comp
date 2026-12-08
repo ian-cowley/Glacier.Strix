@@ -1,0 +1,481 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Chunkwise Parallel WY Gated DeltaNet Prefill (C = 32, RDNA 3.5 FP16 WMMA + FP32 State/WY):
+//   Replaces the sequential 512-step token loop in gdn_recurrence_single.comp during prefill (B >= 16).
+//   Exact mathematical equivalence to sequential DeltaNet recurrence:
+//     S_{t+1} = d_t * S_t + u_t * k_t^T,   u_t = beta_t * (v_t - d_t * S_t * k_t)
+//     y_t     = (1/sqrt(128)) * S_{t+1} * q_t
+//   Using log-space cumulative decay g_t = sum_{tau<=t} log(max(d_tau, 1e-30)) so
+//   exp(g_t - g_j) in (0, 1] NEVER underflows/divides-by-zero even for strong decays:
+//     1. Gram & state projections via FP16->FP32 WMMA:
+//          KK = K @ K^T,  SK = K @ S_0^T,  QK = Q @ K^T,  SQ = Q @ S_0^T
+//     2. Exact FP32 triangular WY solve in LDS (1 Wave32 subgroup, ~150 cycles):
+//          A[t, j] = beta_t * exp(g_t - g_j) * KK[t, j]  (j < t)
+//          T       = (I + A)^{-1}  (unit lower-triangular)
+//          L[t, j] = exp(g_t - g_j) * QK[t, j]           (j <= t)
+//     3. Chunk outputs & rank-32 state update via FP16->FP32 WMMA:
+//          R[t, i] = beta_t * (V[t, i] - gamma_t * SK[t, i])
+//          U       = T @ R
+//          Y[t, i] = (1/sqrt(128)) * (gamma_t * SQ[t, i] + (L @ U)[t, i])
+//          S_new   = gamma_{L-1} * S_0 + U^T @ K_decay
+//   State S[h, iBase..iBase+63, 0..127] stays in FP32 coopmat registers across ALL chunks
+//   (read ONCE from global memory, written ONCE at end; Q/K/V loaded ONCE per chunk).
+//   Total LDS = 32,128 bytes (<= 32 KiB -> 2 WGs/CU = 16 waves/CU on Radeon 890M!).
+//   Dispatch: gx = 64 (32 V-heads x 2 value-row halves of 64), local_size_x = 256 (8 Wave32 subgroups).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t conv_out_addr; // [B, 8192] F32 (q[0..2047], k[2048..4095], v[4096..8191])
+    uint64_t ba_addr;       // [B, 64] F32 (beta[0..31], decay[32..63])
+    uint64_t state_addr;    // [32, 128, 128] F32 or BF16
+    uint64_t y_addr;        // [B, 4096] F32
+    uint64_t qkvz_addr;     // unused in Mode 0
+    uint64_t ssm_norm_addr; // unused in Mode 0
+    uint mode;
+    uint batch;
+    uint flags;             // bit 0: bf16_state
+    float eps;
+} pc;
+
+#define CHUNK    32u
+#define S_PITCH  128u
+#define K_PITCH  136u
+#define Q_PITCH  40u
+#define T_PITCH  40u
+#define U_PITCH  72u
+
+// Reuse sS (64 * 128 = 8192 halfs) after SK & SQ complete:
+#define OFF_T    0u    // 32 * 40 = 1280 halfs [0..1279]
+#define OFF_L    1280u // 32 * 40 = 1280 halfs [1280..2559]
+#define OFF_R    2560u // 32 * 72 = 2304 halfs [2560..4863]
+#define OFF_U    4864u // 32 * 72 = 2304 halfs [4864..7167]
+
+shared float16_t sS[64u * S_PITCH];     // 16,384 B
+shared float16_t sQK[32u * K_PITCH];    //  8,704 B
+shared float16_t sQTile[32u * Q_PITCH]; //  2,560 B
+shared float     sF32[1024u];           //  4,096 B
+shared float     sBeta[32u];            //    128 B
+shared float     sLogG[32u];            //    128 B
+shared float     sGamma[32u];           //    128 B
+
+vec4 loadBf16x4(Uvec2Buf B, uint idx) {
+    uvec2 p = B.d[idx];
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16),
+        uintBitsToFloat(p.y & 0xFFFF0000u)
+    );
+}
+
+void storeBf16x4(Uvec2Buf B, uint idx, vec4 v) {
+    uint u0 = floatBitsToUint(v.x);
+    uint u1 = floatBitsToUint(v.y);
+    uint u2 = floatBitsToUint(v.z);
+    uint u3 = floatBitsToUint(v.w);
+    // Round-to-nearest-even BF16
+    u0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+    u1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) >> 16;
+    u2 = (u2 + 0x7FFFu + ((u2 >> 16) & 1u)) >> 16;
+    u3 = (u3 + 0x7FFFu + ((u3 >> 16) & 1u)) >> 16;
+    B.d[idx] = uvec2((u0 & 0xFFFFu) | (u1 << 16), (u2 & 0xFFFFu) | (u3 << 16));
+}
+
+void main() {
+    if (pc.batch == 0u) return;
+
+    const uint t    = gl_LocalInvocationID.x;   // 0..255
+    const uint sg   = gl_SubgroupID;            // 0..7
+    const uint lane = gl_SubgroupInvocationID;  // 0..31
+
+    const uint h     = gl_WorkGroupID.x >> 1;         // 0..31 V-head
+    const uint iBase = (gl_WorkGroupID.x & 1u) * 64u; // 0 or 64
+    const uint ih    = h & 15u;                       // CRITICAL Qwen4 mapping: h % 16
+
+    // State register layout (8 subgroups = 4 value-row tiles x 2 key-col halves):
+    //   sgI = sg >> 1 (0..3 -> rows iBase + sgI*16 .. +15)
+    //   sgD = sg & 1u (0..1 -> cols sgD*64 + k*16 .. +15 for k=0..3)
+    const uint sgI = sg >> 1;
+    const uint sgD = sg & 1u;
+
+    // Intra-chunk [32, 64] tile layout (8 subgroups = 2 token-row tiles x 4 value-col tiles):
+    const uint sgT  = sg >> 2;  // 0..1
+    const uint sgI2 = sg & 3u;  // 0..3
+
+    // 32x32 Gram tile layout for sg < 4:
+    const uint kkR = sg >> 1;   // 0..1
+    const uint kkC = sg & 1u;   // 0..1
+
+    const bool useBf16 = (pc.flags & 1u) != 0u;
+    const float INV_SQRT_128 = 0.08838834764831844;
+
+    Vec4Buf  ST4   = Vec4Buf(pc.state_addr);
+    Uvec2Buf STB   = Uvec2Buf(pc.state_addr);
+    Vec4Buf  CONV4 = Vec4Buf(pc.conv_out_addr);
+    F32Buf   CONVF = F32Buf(pc.conv_out_addr);
+    F32Buf   BA    = F32Buf(pc.ba_addr);
+    F32Buf   Y     = F32Buf(pc.y_addr);
+
+    // Precomputed cooperative tile load/store coordinates for 256 threads x 1 vec4 = 1024 floats (4 x 16x16 tiles)
+    const uint sub4 = t >> 6;         // 0..3
+    const uint loc4 = t & 63u;        // 0..63
+    const uint rLoc = loc4 >> 2;      // 0..15
+    const uint c4   = loc4 & 3u;      // 0..3
+    const uint f32Off = sub4 * 256u + rLoc * 16u + c4 * 4u;
+
+    // ------------------------------------------------------------------------
+    // Prologue: Load initial S[h, iBase..iBase+63, 0..127] into FP32 sMat[0..3]
+    // ------------------------------------------------------------------------
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sMat[4];
+    [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+        uint asg = pass * 4u + sub4;
+        uint iGlob = iBase + (asg >> 1) * 16u + rLoc;
+        uint d4Base = (asg & 1u) * 16u + c4;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint stateIdx = (h * 128u + iGlob) * 32u + d4Base + k * 4u;
+            vec4 sv = useBf16 ? loadBf16x4(STB, stateIdx) : ST4.d[stateIdx];
+            sF32[f32Off + 0u] = sv.x;
+            sF32[f32Off + 1u] = sv.y;
+            sF32[f32Off + 2u] = sv.z;
+            sF32[f32Off + 3u] = sv.w;
+            barrier();
+            if ((sg >> 2) == pass) {
+                coopMatLoad(sMat[k], sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Main Chunk Loop (C = 32 tokens per chunk)
+    // ------------------------------------------------------------------------
+    for (uint b0 = 0u; b0 < pc.batch; b0 += CHUNK) {
+        const uint L = min(CHUNK, pc.batch - b0);
+
+        // Step 1: Load beta & decay, compute cumulative log-decay g_t and gamma_t = exp(g_t)
+        if (sg == 0u) {
+            float b_val = (lane < L) ? BA.d[(b0 + lane) * 64u + h] : 0.0;
+            float d_val = (lane < L) ? BA.d[(b0 + lane) * 64u + 32u + h] : 1.0;
+            float lg    = (lane < L) ? log(max(d_val, 1e-30)) : 0.0;
+            float cum_lg = subgroupInclusiveAdd(lg);
+            sBeta[lane]  = b_val;
+            sLogG[lane]  = cum_lg;
+            sGamma[lane] = exp(cum_lg);
+        }
+
+        // Step 2a: Cooperatively load K[b0..b0+L-1, 0..127] -> sQK[32 * K_PITCH] (FP16)
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint idx4 = t + it * 256u;
+            uint tok  = idx4 >> 5;
+            uint d4   = idx4 & 31u;
+            uint dst  = tok * K_PITCH + d4 * 4u;
+            if (tok < L) {
+                vec4 kv = CONV4.d[(b0 + tok) * 2048u + 512u + ih * 32u + d4];
+                sQK[dst + 0u] = float16_t(kv.x);
+                sQK[dst + 1u] = float16_t(kv.y);
+                sQK[dst + 2u] = float16_t(kv.z);
+                sQK[dst + 3u] = float16_t(kv.w);
+            } else {
+                sQK[dst + 0u] = float16_t(0.0);
+                sQK[dst + 1u] = float16_t(0.0);
+                sQK[dst + 2u] = float16_t(0.0);
+                sQK[dst + 3u] = float16_t(0.0);
+            }
+        }
+
+        // Step 2b: Convert FP32 sMat[0..3] -> FP16 sS[64 * S_PITCH]
+        [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            uint asg = pass * 4u + sub4;
+            uint sRow = (asg >> 1) * 16u + rLoc;
+            uint sColBase = (asg & 1u) * 64u + c4 * 4u;
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                if ((sg >> 2) == pass) {
+                    coopMatStore(sMat[k], sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                barrier();
+                uint dst = sRow * S_PITCH + sColBase + k * 16u;
+                sS[dst + 0u] = float16_t(sF32[f32Off + 0u]);
+                sS[dst + 1u] = float16_t(sF32[f32Off + 1u]);
+                sS[dst + 2u] = float16_t(sF32[f32Off + 2u]);
+                sS[dst + 3u] = float16_t(sF32[f32Off + 3u]);
+                barrier();
+            }
+        }
+
+        // Step 3: Compute SK = K @ S_0^T (in cSK) AND KK = K @ K^T (in sF32)
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cSK =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint d = 0u; d < 128u; d += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aK;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bS;
+            coopMatLoad(aK, sQK, (sgT * 16u) * K_PITCH + d, K_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(bS, sS,  (sgI2 * 16u) * S_PITCH + d, S_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            cSK = coopMatMulAdd(aK, bS, cSK);
+        }
+
+        if (sg < 4u) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cKK =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (uint d = 0u; d < 128u; d += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aK;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bK;
+                coopMatLoad(aK, sQK, (kkR * 16u) * K_PITCH + d, K_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(bK, sQK, (kkC * 16u) * K_PITCH + d, K_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                cKK = coopMatMulAdd(aK, bK, cKK);
+            }
+            coopMatStore(cKK, sF32, (kkR * 16u) * 32u + (kkC * 16u), 32u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        // Step 4: Build strictly lower-triangular A in sF32 and solve T = (I + A)^{-1} in-place in FP32
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint idx = t + it * 256u;
+            uint row = idx >> 5;
+            uint col = idx & 31u;
+            float aval = (col < row && row < L)
+                ? (sBeta[row] * exp(sLogG[row] - sLogG[col]) * sF32[idx])
+                : 0.0;
+            sF32[idx] = aval;
+        }
+        barrier();
+
+        if (sg == 0u) {
+            sF32[lane] = (lane == 0u) ? 1.0 : 0.0;
+            subgroupMemoryBarrierShared();
+            for (uint r = 1u; r < 32u; r++) {
+                float val = 0.0;
+                if (r < L) {
+                    if (lane == r) {
+                        val = 1.0;
+                    } else if (lane < r) {
+                        val = -sF32[r * 32u + lane];
+                        for (uint m = lane + 1u; m < r; m++) {
+                            val = fma(-sF32[r * 32u + m], sF32[m * 32u + lane], val);
+                        }
+                    }
+                }
+                subgroupBarrier();
+                sF32[r * 32u + lane] = val;
+                subgroupMemoryBarrierShared();
+            }
+        }
+        barrier();
+
+        // Save T [32, 32] into 4 VGPRs/thread so sF32 is free for cQK
+        float tReg[4];
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            tReg[it] = sF32[t + it * 256u];
+        }
+        barrier();
+
+        // Step 5: Stream Q in 4 tiles of [32, 32] into sQTile -> compute SQ = Q @ S_0^T and QK = Q @ K^T
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cSQ =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cQK =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        const uint qTok = t >> 3;         // 0..31
+        const uint qCol4 = t & 7u;        // 0..7 -> 32 floats per row
+        const uint qDst = qTok * Q_PITCH + qCol4 * 4u;
+
+        [[unroll]] for (uint d0 = 0u; d0 < 128u; d0 += 32u) {
+            if (qTok < L) {
+                vec4 qv = CONV4.d[(b0 + qTok) * 2048u + ih * 32u + (d0 >> 2) + qCol4];
+                sQTile[qDst + 0u] = float16_t(qv.x);
+                sQTile[qDst + 1u] = float16_t(qv.y);
+                sQTile[qDst + 2u] = float16_t(qv.z);
+                sQTile[qDst + 3u] = float16_t(qv.w);
+            } else {
+                sQTile[qDst + 0u] = float16_t(0.0);
+                sQTile[qDst + 1u] = float16_t(0.0);
+                sQTile[qDst + 2u] = float16_t(0.0);
+                sQTile[qDst + 3u] = float16_t(0.0);
+            }
+            barrier();
+
+            [[unroll]] for (uint ds = 0u; ds < 32u; ds += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aQ;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bS;
+                coopMatLoad(aQ, sQTile, (sgT * 16u) * Q_PITCH + ds, Q_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(bS, sS,     (sgI2 * 16u) * S_PITCH + d0 + ds, S_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                cSQ = coopMatMulAdd(aQ, bS, cSQ);
+                if (sg < 4u) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aQ2;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bK;
+                    coopMatLoad(aQ2, sQTile, (kkR * 16u) * Q_PITCH + ds, Q_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(bK,  sQK,    (kkC * 16u) * K_PITCH + d0 + ds, K_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    cQK = coopMatMulAdd(aQ2, bK, cQK);
+                }
+            }
+            barrier();
+        }
+
+        // Step 6: sS is now free! Populate sT, sL, and sR inside sS
+        if (sg < 4u) {
+            coopMatStore(cQK, sF32, (kkR * 16u) * 32u + (kkC * 16u), 32u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint idx = t + it * 256u;
+            uint row = idx >> 5;
+            uint col = idx & 31u;
+            sS[OFF_T + row * T_PITCH + col] = float16_t(tReg[it]);
+            float lval = (col <= row && row < L) ? (exp(sLogG[row] - sLogG[col]) * sF32[idx]) : 0.0;
+            sS[OFF_L + row * T_PITCH + col] = float16_t(lval);
+        }
+        barrier();
+
+        // Compute R[tok, iLoc] = beta[tok] * (V[b0+tok, h, iBase+iLoc] - gamma[tok] * SK[tok, iLoc])
+        [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            if ((sg >> 2) == pass) {
+                coopMatStore(cSK, sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+            [[unroll]] for (uint it = 0u; it < 4u; it++) {
+                uint idx   = t + it * 256u;
+                uint s4    = idx >> 8;
+                uint loc   = idx & 255u;
+                uint tok   = pass * 16u + (loc >> 4);
+                uint iLoc  = s4 * 16u + (loc & 15u);
+                float rval = 0.0;
+                if (tok < L) {
+                    float vh = CONVF.d[(b0 + tok) * 8192u + 4096u + h * 128u + iBase + iLoc];
+                    rval = sBeta[tok] * (vh - sGamma[tok] * sF32[idx]);
+                }
+                sS[OFF_R + tok * U_PITCH + iLoc] = float16_t(rval);
+            }
+            barrier();
+        }
+
+        // Step 7: Compute U = T [32, 32] @ R [32, 64] -> sS[OFF_U]
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cU =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint m = 0u; m < 32u; m += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aT;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bR;
+            coopMatLoad(aT, sS, OFF_T + (sgT * 16u) * T_PITCH + m, T_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(bR, sS, OFF_R + m * U_PITCH + (sgI2 * 16u), U_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            cU = coopMatMulAdd(aT, bR, cU);
+        }
+
+        [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            if ((sg >> 2) == pass) {
+                coopMatStore(cU, sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+            [[unroll]] for (uint it = 0u; it < 4u; it++) {
+                uint idx  = t + it * 256u;
+                uint s4   = idx >> 8;
+                uint loc  = idx & 255u;
+                uint tok  = pass * 16u + (loc >> 4);
+                uint iLoc = s4 * 16u + (loc & 15u);
+                sS[OFF_U + tok * U_PITCH + iLoc] = (tok < L) ? float16_t(sF32[idx]) : float16_t(0.0);
+            }
+            barrier();
+        }
+
+        // Step 8: Compute LU = L [32, 32] @ U [32, 64], combine with gamma * SQ, write Y to global memory
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cLU =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (uint m = 0u; m < 32u; m += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aL;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bU;
+            coopMatLoad(aL, sS, OFF_L + (sgT * 16u) * T_PITCH + m, T_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(bU, sS, OFF_U + m * U_PITCH + (sgI2 * 16u), U_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            cLU = coopMatMulAdd(aL, bU, cLU);
+        }
+
+        [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            if ((sg >> 2) == pass) {
+                coopMatStore(cSQ, sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+            float sqVal[4];
+            [[unroll]] for (uint it = 0u; it < 4u; it++) {
+                sqVal[it] = sF32[t + it * 256u];
+            }
+            barrier();
+            if ((sg >> 2) == pass) {
+                coopMatStore(cLU, sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+            [[unroll]] for (uint it = 0u; it < 4u; it++) {
+                uint idx  = t + it * 256u;
+                uint s4   = idx >> 8;
+                uint loc  = idx & 255u;
+                uint tok  = pass * 16u + (loc >> 4);
+                uint iLoc = s4 * 16u + (loc & 15u);
+                if (tok < L) {
+                    float yv = (sGamma[tok] * sqVal[it] + sF32[idx]) * INV_SQRT_128;
+                    Y.d[(b0 + tok) * 4096u + h * 128u + iBase + iLoc] = yv;
+                }
+            }
+            barrier();
+        }
+
+        // Step 9: Scale K in sQK -> K_decay in-place, then S_new = gamma_{L-1} * S_0 + U^T @ K_decay
+        const float logGEnd  = sLogG[L - 1u];
+        const float gammaEnd = sGamma[L - 1u];
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint idx4 = t + it * 256u;
+            uint tok  = idx4 >> 5;
+            uint d4   = idx4 & 31u;
+            uint dst  = tok * K_PITCH + d4 * 4u;
+            if (tok < L) {
+                float sc = exp(logGEnd - sLogG[tok]);
+                sQK[dst + 0u] = float16_t(float(sQK[dst + 0u]) * sc);
+                sQK[dst + 1u] = float16_t(float(sQK[dst + 1u]) * sc);
+                sQK[dst + 2u] = float16_t(float(sQK[dst + 2u]) * sc);
+                sQK[dst + 3u] = float16_t(float(sQK[dst + 3u]) * sc);
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            sMat[k] = sMat[k] * gammaEnd;
+        }
+        [[unroll]] for (uint m = 0u; m < 32u; m += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> aUt;
+            coopMatLoad(aUt, sS, OFF_U + m * U_PITCH + (sgI * 16u), U_PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bKd;
+                coopMatLoad(bKd, sQK, m * K_PITCH + (sgD * 64u + k * 16u), K_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                sMat[k] = coopMatMulAdd(aUt, bKd, sMat[k]);
+            }
+        }
+        barrier();
+    }
+
+    // ------------------------------------------------------------------------
+    // Epilogue: Store final FP32 sMat[0..3] -> global state_addr (FP32 or BF16)
+    // ------------------------------------------------------------------------
+    [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+        uint asg = pass * 4u + sub4;
+        uint iGlob = iBase + (asg >> 1) * 16u + rLoc;
+        uint d4Base = (asg & 1u) * 16u + c4;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            if ((sg >> 2) == pass) {
+                coopMatStore(sMat[k], sF32, (sg & 3u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+            uint stateIdx = (h * 128u + iGlob) * 32u + d4Base + k * 4u;
+            vec4 sv = vec4(sF32[f32Off + 0u], sF32[f32Off + 1u], sF32[f32Off + 2u], sF32[f32Off + 3u]);
+            if (useBf16) storeBf16x4(STB, stateIdx, sv);
+            else         ST4.d[stateIdx] = sv;
+            barrier();
+        }
+    }
+}

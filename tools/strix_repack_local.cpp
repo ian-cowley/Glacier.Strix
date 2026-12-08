@@ -137,6 +137,7 @@ const char* ggml_type_str(uint32_t t) {
         case GGML_TYPE_F32: return "F32";
         case GGML_TYPE_F16: return "F16";
         case GGML_TYPE_BF16: return "BF16";
+        case GGML_TYPE_I8: return "I8(FP8)";
         case GGML_TYPE_Q4_0: return "Q4_0";
         case GGML_TYPE_Q4_1: return "Q4_1";
         case GGML_TYPE_Q5_0: return "Q5_0";
@@ -246,6 +247,77 @@ static inline uint16_t fp32_to_bf16(float f) {
 
 static inline int nearest_int(float fval) {
     return static_cast<int>(std::lrintf(fval));
+}
+
+// ============================================================================
+// Exact OCP FP8 E4M3FN <-> FP32 Helpers (bias=7, max=448.0, RNE + saturation)
+// Qwen4-35B-A3B official fixed BF16 PLE scalar: 0x3C0F = 143 / 16384 = 8.72802734375e-3f
+// ============================================================================
+constexpr float kQwen4PleFp8Scale = 8.72802734375e-3f;
+
+static inline float fp8_e4m3fn_to_fp32(uint8_t b) {
+    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    const uint32_t u    = static_cast<uint32_t>(b & 0x7Fu);
+    if (u == 0x7Fu) return 0.0f; // NaN -> safe 0.0f
+    if (u < 8u) {
+        const float mag = static_cast<float>(u) * (1.0f / 512.0f);
+        return sign ? -mag : mag;
+    }
+    const uint32_t bits = sign | ((u << 20) + (120u << 23));
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+static inline uint8_t fp32_to_fp8_e4m3fn(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint8_t  sign     = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+
+    if (abs_bits >= 0x7F800000u) {
+        // NaN -> 0x00 (safe for weights), Inf -> saturate to +/-448.0 (0x7E)
+        return (abs_bits > 0x7F800000u) ? 0x00u : static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (abs_bits >= 0x43E00000u) {
+        // >= 448.0f -> saturate to +/-448.0 (never emit 0x7F NaN)
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (abs_bits < 0x3C800000u) {
+        // Subnormal range (< 2^-6): exact scaling by 512 = 2^9, RNE
+        const float scaled = std::fabs(f) * 512.0f;
+        const int   q      = static_cast<int>(std::rint(scaled));
+        if (q >= 8) return static_cast<uint8_t>(sign | 0x08u); // rounds up to min normal 2^-6
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(q));
+    }
+    // Normal range: 2^-6 <= |f| < 448.0
+    const uint32_t exp_unb    = (abs_bits >> 23) - 120u; // 1..15
+    const uint32_t mant23     = abs_bits & 0x007FFFFFu;
+    const uint32_t lsb        = (mant23 >> 20) & 1u;
+    const uint32_t round_bias = 0x0007FFFFu + lsb;
+    const uint32_t combined   = ((exp_unb << 23) | mant23) + round_bias;
+    uint32_t res              = combined >> 20;
+    if (res > 0x7Eu) res = 0x7Eu;
+    return static_cast<uint8_t>(sign | static_cast<uint8_t>(res));
+}
+
+void dequantize_row_fp8_e4m3(const void* src, float* y, int64_t k, float scale) {
+    const auto* p = reinterpret_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = fp8_e4m3fn_to_fp32(p[i]) * scale;
+    }
+}
+
+void quantize_row_fp8_e4m3(const float* x, void* dst, int64_t k, float scale, uint64_t* out_saturated = nullptr) {
+    auto* p = reinterpret_cast<uint8_t*>(dst);
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    uint64_t sat = 0;
+    for (int64_t i = 0; i < k; ++i) {
+        const float v = x[i] * inv_scale;
+        if (std::fabs(v) > 448.0f) ++sat;
+        p[i] = fp32_to_fp8_e4m3fn(v);
+    }
+    if (out_saturated) *out_saturated += sat;
 }
 
 // ============================================================================
@@ -861,6 +933,117 @@ void quantize_row_q5_K(const float* x, void* dst, int64_t k) {
     }
 }
 
+void quantize_row_q6_K(const float* x, void* dst, int64_t k) {
+    auto* y = reinterpret_cast<block_q6_K*>(dst);
+    const int64_t nb = k / QK_K;
+
+    int8_t L[QK_K];
+    float  scales[QK_K / 16];
+
+    for (int64_t i = 0; i < nb; ++i) {
+        float max_scale = 0.0f;
+        float max_abs_scale = 0.0f;
+        for (int ib = 0; ib < QK_K / 16; ++ib) {
+            scales[ib] = make_q3_quants(16, 32, x + 16 * ib, L + 16 * ib, true);
+            const float asc = std::fabs(scales[ib]);
+            if (asc > max_abs_scale) {
+                max_abs_scale = asc;
+                max_scale = scales[ib];
+            }
+        }
+        if (max_abs_scale == 0.0f) {
+            std::memset(&y[i], 0, sizeof(block_q6_K));
+            x += QK_K;
+            continue;
+        }
+
+        const float iscale = -128.0f / max_scale;
+        y[i].d = fp32_to_fp16(1.0f / iscale);
+        for (int ib = 0; ib < QK_K / 16; ++ib) {
+            int l = nearest_int(iscale * scales[ib]);
+            y[i].scales[ib] = static_cast<int8_t>(std::max(-128, std::min(127, l)));
+        }
+
+        const float d_all = fp16_to_fp32(y[i].d);
+        for (int ib = 0; ib < QK_K / 16; ++ib) {
+            const float d = d_all * static_cast<float>(y[i].scales[ib]);
+            if (d == 0.0f) {
+                for (int ii = 0; ii < 16; ++ii) L[16 * ib + ii] = 32;
+                continue;
+            }
+            for (int ii = 0; ii < 16; ++ii) {
+                int l = nearest_int(x[16 * ib + ii] / d);
+                l = std::max(-32, std::min(31, l));
+                L[16 * ib + ii] = static_cast<int8_t>(l + 32);
+            }
+        }
+
+        uint8_t* ql = y[i].ql;
+        uint8_t* qh = y[i].qh;
+        for (int n = 0; n < QK_K; n += 128) {
+            for (int l = 0; l < 32; ++l) {
+                const int q1 = L[n + l +  0];
+                const int q2 = L[n + l + 32];
+                const int q3 = L[n + l + 64];
+                const int q4 = L[n + l + 96];
+                ql[l +  0] = static_cast<uint8_t>((q1 & 0xF) | ((q3 & 0xF) << 4));
+                ql[l + 32] = static_cast<uint8_t>((q2 & 0xF) | ((q4 & 0xF) << 4));
+                qh[l]      = static_cast<uint8_t>((q1 >> 4) | ((q2 >> 4) << 2) | ((q3 >> 4) << 4) | ((q4 >> 4) << 6));
+            }
+            ql += 64;
+            qh += 32;
+        }
+
+        x += QK_K;
+    }
+}
+
+void quantize_row_iq4_nl(const float* x, void* dst, int64_t k) {
+    static constexpr int8_t kvalues_iq4nl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    auto* y = reinterpret_cast<block_iq4_nl*>(dst);
+    const int64_t nb = k / 32;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float* xb = x + i * 32;
+        float amax = 0.0f, maxv = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float ax = std::fabs(xb[j]);
+            if (ax > amax) { amax = ax; maxv = xb[j]; }
+        }
+        if (amax == 0.0f) {
+            y[i].d = fp32_to_fp16(0.0f);
+            std::memset(y[i].qs, 0, 16);
+            continue;
+        }
+        float d = maxv / -127.0f;
+        uint8_t L[32];
+        // 2-pass Lloyd-Max scale refinement on the 16-entry non-linear codebook
+        for (int pass = 0; pass < 2; ++pass) {
+            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            float sum_xv = 0.0f, sum_v2 = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                const float v = xb[j] * id;
+                int best_idx = 0;
+                float best_err = std::fabs(v - static_cast<float>(kvalues_iq4nl[0]));
+                for (int c = 1; c < 16; ++c) {
+                    const float err = std::fabs(v - static_cast<float>(kvalues_iq4nl[c]));
+                    if (err < best_err) { best_err = err; best_idx = c; }
+                }
+                L[j] = static_cast<uint8_t>(best_idx);
+                const float kv = static_cast<float>(kvalues_iq4nl[best_idx]);
+                sum_xv += xb[j] * kv;
+                sum_v2 += kv * kv;
+            }
+            if (sum_v2 > 0.0f) d = sum_xv / sum_v2;
+        }
+        y[i].d = fp32_to_fp16(d);
+        for (int j = 0; j < 16; ++j) {
+            y[i].qs[j] = static_cast<uint8_t>(L[j] | (L[j + 16] << 4));
+        }
+    }
+}
+
 bool quantize_row(uint32_t type, const float* src, void* dst, int64_t k) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -876,10 +1059,12 @@ bool quantize_row(uint32_t type, const float* src, void* dst, int64_t k) {
             for (int64_t i = 0; i < k; ++i) p[i] = fp32_to_bf16(src[i]);
             return true;
         }
-        case GGML_TYPE_Q8_0: quantize_row_q8_0(src, dst, k); return true;
-        case GGML_TYPE_Q3_K: quantize_row_q3_K(src, dst, k); return true;
-        case GGML_TYPE_Q4_K: quantize_row_q4_K(src, dst, k); return true;
-        case GGML_TYPE_Q5_K: quantize_row_q5_K(src, dst, k); return true;
+        case GGML_TYPE_Q8_0:   quantize_row_q8_0(src, dst, k);   return true;
+        case GGML_TYPE_IQ4_NL: quantize_row_iq4_nl(src, dst, k); return true;
+        case GGML_TYPE_Q3_K:   quantize_row_q3_K(src, dst, k);   return true;
+        case GGML_TYPE_Q4_K:   quantize_row_q4_K(src, dst, k);   return true;
+        case GGML_TYPE_Q5_K:   quantize_row_q5_K(src, dst, k);   return true;
+        case GGML_TYPE_Q6_K:   quantize_row_q6_K(src, dst, k);   return true;
         default: return false;
     }
 }
@@ -991,7 +1176,8 @@ struct TensorEntry {
     uint32_t    out_type       = 0;
     uint64_t    out_offset     = 0;
     size_t      out_bytes      = 0;
-    int         hadamard_block = 0; // 0, 512, or 2048
+    int         hadamard_block = 0; // 0, 128, 512, or 2048
+    bool        synthetic_scale = false; // emitted 1-element F32 per_layer_token_embd.scale
     std::string family;
 };
 
@@ -1008,10 +1194,21 @@ struct RepackConfig {
     bool        hadamard_moe_down_set = false;
     bool        hadamard_moe_down     = false; // Site 3 (ffn_down H_512)
 
-    std::string moe_quant    = ""; // override: "q4k", "q3k", "q4k_q3k"
+    std::string moe_quant    = ""; // override: "q4k", "q3k", "q4k_q3k", "q5k", "q6k", "iq4_nl"
     std::string dense_quant  = ""; // override: "q5k", "q4k" (for blk.4..38 DeltaNet)
     std::string router_quant = "q8_0"; // "q8_0" or "f32"
-    std::string lmhead_quant = "keep"; // "keep", "q5k", "q4k"
+    std::string lmhead_quant = "keep"; // "keep", "q6k", "q5k", "q4k"
+
+    // Radiance-inspired FP8 E4M3FN PLE Engram converter (1.00 B/weight, 128 B/row)
+    bool        ple_fp8       = false;
+    float       ple_fp8_scale = kQwen4PleFp8Scale;
+
+    // Radiance-inspired Outlier-Expert Kurtosis Detection & Promotion
+    int         protect_outlier_experts = 0;  // top-N outlier experts per layer to analyze/report
+    int         protect_outlier_layers  = 0;  // top-L highest-kurtosis MoE tensors to promote (0 = auto if experts > 0)
+    std::string protect_quant           = ""; // "q4k", "q5k", "q6k" (auto: Q4_K if base Q3_K, else Q5_K)
+    bool        audit_outliers          = false; // read-only kurtosis + FWHT-128 vs H_2048 + IQ4_NL audit
+
     int         threads      = 0;
     bool        selftest     = false;
 };
@@ -1029,10 +1226,13 @@ static uint32_t parse_qtype_name(const std::string& s, uint32_t fallback) {
     if (s == "q3k" || s == "Q3_K") return GGML_TYPE_Q3_K;
     if (s == "q4k" || s == "Q4_K") return GGML_TYPE_Q4_K;
     if (s == "q5k" || s == "Q5_K") return GGML_TYPE_Q5_K;
+    if (s == "q6k" || s == "Q6_K") return GGML_TYPE_Q6_K;
+    if (s == "iq4_nl" || s == "IQ4_NL") return GGML_TYPE_IQ4_NL;
     if (s == "q8_0" || s == "Q8_0") return GGML_TYPE_Q8_0;
     if (s == "f32" || s == "F32") return GGML_TYPE_F32;
     if (s == "f16" || s == "F16") return GGML_TYPE_F16;
     if (s == "bf16" || s == "BF16") return GGML_TYPE_BF16;
+    if (s == "fp8" || s == "FP8" || s == "i8" || s == "I8") return GGML_TYPE_I8;
     return fallback;
 }
 
@@ -1070,6 +1270,20 @@ static void classify_tensor(TensorEntry& te, const RepackConfig& cfg) {
     }
     if (te.name == "token_embd.weight") {
         te.family = "token_embd";
+        return;
+    }
+    if (te.name == "per_layer_token_embd.weight") {
+        te.family = "ple_engram";
+        if (cfg.ple_fp8) {
+            te.out_type = GGML_TYPE_I8; // OCP FP8 E4M3FN (1.00 B/weight, 128 B/row)
+        }
+        return;
+    }
+    if (te.name == "per_layer_token_embd.scale") {
+        te.family = "ple_engram";
+        if (cfg.ple_fp8) {
+            te.out_type = GGML_TYPE_F32;
+        }
         return;
     }
     if (te.name == "output_hc_down.weight" || te.name == "output_hc_up.weight") {
@@ -1301,7 +1515,7 @@ static int run_selftest() {
     auto w_rot = w_out;
     fwht_block_inplace(w_rot.data(), K);
 
-    for (uint32_t qt : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q3_K}) {
+    for (uint32_t qt : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K}) {
         auto test_qt = [&](const std::vector<float>& src) -> double {
             std::vector<uint8_t> buf(ggml_row_bytes(qt, K));
             std::vector<float> rec(K);
@@ -1315,15 +1529,79 @@ static int run_selftest() {
             }
             return std::sqrt(mse / std::max(1e-12, norm2));
         };
-        double rel_plain = test_qt(w_out);
-        double rel_rot   = test_qt(w_rot);
-        if (std::isnan(rel_plain) || std::isnan(rel_rot) || rel_rot > 0.25) {
+        auto w_rot128 = w_out;
+        fwht_row_inplace(w_rot128.data(), K, 128);
+        double rel_plain  = test_qt(w_out);
+        double rel_rot128 = test_qt(w_rot128);
+        double rel_rot    = test_qt(w_rot);
+        if (std::isnan(rel_plain) || std::isnan(rel_rot128) || std::isnan(rel_rot) || rel_rot > 0.25) {
             std::cerr << "FAIL quant round-trip " << ggml_type_str(qt) << "\n";
             return 1;
         }
-        std::cout << "[PASS] " << std::setw(4) << ggml_type_str(qt)
+        std::cout << "[PASS] " << std::setw(6) << ggml_type_str(qt)
                   << " rel_RMSE (outlier vec): plain=" << std::fixed << std::setprecision(5) << rel_plain
-                  << "  H_2048=" << rel_rot << " (" << std::setprecision(2) << (rel_plain / std::max(1e-9, rel_rot)) << "x lower err)\n";
+                  << "  FWHT-128=" << rel_rot128
+                  << "  H_2048=" << rel_rot << " (" << std::setprecision(2)
+                  << (rel_plain / std::max(1e-9, rel_rot)) << "x vs plain, "
+                  << (rel_rot128 / std::max(1e-9, rel_rot)) << "x vs FWHT-128)\n";
+    }
+
+    // 4. OCP FP8 E4M3FN exhaustive 256-code round-trip + PLE Q8_0 vs FP8 dynamic-range check
+    {
+        // Verify Qwen4 fixed BF16 scalar exactness: 0x3C0F == 143/16384 == 8.72802734375e-3f
+        if (bf16_to_fp32(0x3C0Fu) != kQwen4PleFp8Scale) {
+            std::cerr << "FAIL Qwen4 PLE FP8 BF16 scalar mismatch\n";
+            return 1;
+        }
+        for (int b = 0; b < 256; ++b) {
+            uint8_t u = static_cast<uint8_t>(b);
+            if ((u & 0x7Fu) == 0x7Fu) {
+                if (fp8_e4m3fn_to_fp32(u) != 0.0f) {
+                    std::cerr << "FAIL FP8 NaN decode != 0\n";
+                    return 1;
+                }
+                continue;
+            }
+            float v = fp8_e4m3fn_to_fp32(u);
+            uint8_t re = fp32_to_fp8_e4m3fn(v);
+            // +0 and -0 may share sign; all non-zero finite codes must round-trip bit-exactly
+            if ((u & 0x7Fu) != 0 && re != u) {
+                std::cerr << "FAIL FP8 round-trip code=0x" << std::hex << int(u)
+                          << " v=" << v << " re=0x" << int(re) << std::dec << "\n";
+                return 1;
+            }
+        }
+        if (fp32_to_fp8_e4m3fn(1000.0f) != 0x7Eu || fp32_to_fp8_e4m3fn(-1000.0f) != 0xFEu) {
+            std::cerr << "FAIL FP8 saturation\n";
+            return 1;
+        }
+
+        // Compare Q8_0 (136 B/row) vs FP8 E4M3FN (128 B/row) on a 128-dim PLE n-gram vector with small weights + spike
+        auto ple_vec = gen_vec(128, 777, false);
+        for (float& v : ple_vec) v *= 0.25f; // typical small n-gram embedding magnitude (~0.0075 std)
+        ple_vec[7] = 0.85f;                  // single large channel spike in block 0
+        std::vector<uint8_t> buf_q8(ggml_row_bytes(GGML_TYPE_Q8_0, 128));
+        std::vector<uint8_t> buf_fp8(128);
+        std::vector<float> rec_q8(128), rec_fp8(128);
+        quantize_row_q8_0(ple_vec.data(), buf_q8.data(), 128);
+        dequantize_row_q8_0(buf_q8.data(), rec_q8.data(), 128);
+        quantize_row_fp8_e4m3(ple_vec.data(), buf_fp8.data(), 128, kQwen4PleFp8Scale);
+        dequantize_row_fp8_e4m3(buf_fp8.data(), rec_fp8.data(), 128, kQwen4PleFp8Scale);
+
+        // Compute small-weight RMSE (excluding the spike) to expose Q8_0 block-scale crushing vs FP8 dynamic range
+        double mse_q8_small = 0.0, mse_fp8_small = 0.0, ref_small = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            if (i == 7) continue;
+            double dq = rec_q8[i] - ple_vec[i];
+            double df = rec_fp8[i] - ple_vec[i];
+            mse_q8_small  += dq * dq;
+            mse_fp8_small += df * df;
+            ref_small     += static_cast<double>(ple_vec[i]) * ple_vec[i];
+        }
+        std::cout << "[PASS] FP8 E4M3FN 256-code bit-exact + saturation (128B/row vs Q8_0 136B/row, -5.9%)\n"
+                  << "       Small-weight rel_RMSE in spiked 32-blk: Q8_0=" << std::fixed << std::setprecision(5)
+                  << std::sqrt(mse_q8_small / std::max(1e-12, ref_small))
+                  << "  FP8_E4M3=" << std::sqrt(mse_fp8_small / std::max(1e-12, ref_small)) << "\n";
     }
 
     std::cout << "=== All self-tests PASSED ===\n";
@@ -1345,6 +1623,18 @@ static void append_str(std::vector<uint8_t>& buf, const std::string& s) {
     append_u64(buf, static_cast<uint64_t>(s.size()));
     buf.insert(buf.end(), s.begin(), s.end());
 }
+static void append_kv_u32(std::vector<uint8_t>& buf, const std::string& key, uint32_t val) {
+    append_str(buf, key);
+    append_u32(buf, 4u); // GGUF_TYPE_UINT32
+    append_u32(buf, val);
+}
+static void append_kv_f32(std::vector<uint8_t>& buf, const std::string& key, float val) {
+    append_str(buf, key);
+    append_u32(buf, 6u); // GGUF_TYPE_FLOAT32
+    uint32_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    append_u32(buf, bits);
+}
 static void append_kv_bool(std::vector<uint8_t>& buf, const std::string& key, bool val) {
     append_str(buf, key);
     append_u32(buf, 7u); // GGUF_TYPE_BOOL
@@ -1354,6 +1644,184 @@ static void append_kv_str(std::vector<uint8_t>& buf, const std::string& key, con
     append_str(buf, key);
     append_u32(buf, 8u); // GGUF_TYPE_STRING
     append_str(buf, val);
+}
+
+// ============================================================================
+// Outlier-Expert Excess Kurtosis & Crest-Factor Scanner + FWHT/W4NL Audit
+// ============================================================================
+struct ExpertOutlierMetric {
+    int32_t expert_id   = 0;
+    double  kurtosis    = 0.0; // excess kurtosis (Gaussian = 0.0)
+    double  crest       = 0.0; // max(|w|) / rms(w)
+    double  rms         = 0.0;
+    double  max_abs     = 0.0;
+};
+
+struct TensorOutlierSummary {
+    size_t  tensor_idx        = 0;
+    int32_t n_experts         = 0;
+    double  max_kurtosis      = 0.0;
+    double  topn_mean_kurt    = 0.0;
+    double  median_kurtosis   = 0.0;
+    double  max_crest         = 0.0;
+    std::vector<ExpertOutlierMetric> top_experts;
+};
+
+static TensorOutlierSummary scan_moe_tensor_outliers(const TensorEntry& te,
+                                                     size_t tensor_idx,
+                                                     const uint8_t* src_ptr,
+                                                     int top_n) {
+    TensorOutlierSummary sum{};
+    sum.tensor_idx = tensor_idx;
+    if (te.n_dims < 3 || te.ne[2] <= 1) return sum;
+
+    const int64_t ne0 = static_cast<int64_t>(te.ne[0]);
+    const int64_t rows_per_exp = static_cast<int64_t>(te.ne[1]);
+    const int32_t n_exp = static_cast<int32_t>(te.ne[2]);
+    const size_t  in_row_sz = ggml_row_bytes(te.in_type, te.ne[0]);
+    const size_t  exp_bytes = static_cast<size_t>(rows_per_exp) * in_row_sz;
+    const int64_t row_stride = (rows_per_exp > 512) ? 2 : 1; // fast exact/half-strided scan
+
+    sum.n_experts = n_exp;
+    std::vector<ExpertOutlierMetric> metrics(static_cast<size_t>(n_exp));
+
+#pragma omp parallel
+    {
+        std::vector<float> row_f32(static_cast<size_t>(ne0));
+#pragma omp for schedule(static)
+        for (int32_t e = 0; e < n_exp; ++e) {
+            const uint8_t* e_base = src_ptr + static_cast<size_t>(e) * exp_bytes;
+            double s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+            double max_a = 0.0;
+            uint64_t cnt = 0;
+            for (int64_t r = 0; r < rows_per_exp; r += row_stride) {
+                if (!dequantize_row(te.in_type, e_base + static_cast<size_t>(r) * in_row_sz, row_f32.data(), ne0)) {
+                    break;
+                }
+                for (int64_t j = 0; j < ne0; ++j) {
+                    const double v = static_cast<double>(row_f32[static_cast<size_t>(j)]);
+                    const double av = std::fabs(v);
+                    if (av > max_a) max_a = av;
+                    const double v2 = v * v;
+                    s1 += v;
+                    s2 += v2;
+                    s3 += v2 * v;
+                    s4 += v2 * v2;
+                }
+                cnt += static_cast<uint64_t>(ne0);
+            }
+            ExpertOutlierMetric m{};
+            m.expert_id = e;
+            m.max_abs   = max_a;
+            if (cnt > 0) {
+                const double inv_n = 1.0 / static_cast<double>(cnt);
+                const double mu  = s1 * inv_n;
+                const double mu2 = mu * mu;
+                const double m2  = std::max(0.0, s2 * inv_n - mu2);
+                const double m4  = std::max(0.0, s4 * inv_n - 4.0 * mu * (s3 * inv_n) +
+                                            6.0 * mu2 * (s2 * inv_n) - 3.0 * mu2 * mu2);
+                m.rms      = std::sqrt(s2 * inv_n);
+                m.kurtosis = (m2 > 1e-24) ? (m4 / (m2 * m2) - 3.0) : 0.0;
+                m.crest    = (m.rms > 1e-12) ? (max_a / m.rms) : 0.0;
+            }
+            metrics[static_cast<size_t>(e)] = m;
+        }
+    }
+
+    std::sort(metrics.begin(), metrics.end(), [](const ExpertOutlierMetric& a, const ExpertOutlierMetric& b) {
+        return a.kurtosis > b.kurtosis;
+    });
+
+    if (!metrics.empty()) {
+        sum.max_kurtosis    = metrics.front().kurtosis;
+        sum.median_kurtosis = metrics[metrics.size() / 2].kurtosis;
+        for (const auto& m : metrics) sum.max_crest = std::max(sum.max_crest, m.crest);
+        const int keep = std::max(1, std::min<int>(top_n, static_cast<int>(metrics.size())));
+        double acc = 0.0;
+        for (int i = 0; i < keep; ++i) acc += metrics[static_cast<size_t>(i)].kurtosis;
+        sum.topn_mean_kurt = acc / static_cast<double>(keep);
+        sum.top_experts.assign(metrics.begin(), metrics.begin() + keep);
+    }
+    return sum;
+}
+
+static void run_outlier_fwht_w4nl_benchmark(const TensorEntry& te,
+                                            const uint8_t* src_ptr,
+                                            int32_t expert_id) {
+    const int64_t ne0 = static_cast<int64_t>(te.ne[0]);
+    const int64_t rows_per_exp = static_cast<int64_t>(te.ne[1]);
+    const size_t  in_row_sz = ggml_row_bytes(te.in_type, te.ne[0]);
+    const uint8_t* e_base = src_ptr + static_cast<size_t>(expert_id) * static_cast<size_t>(rows_per_exp) * in_row_sz;
+
+    const int64_t sample_rows = std::min<int64_t>(rows_per_exp, 128);
+    const int64_t stride = std::max<int64_t>(1, rows_per_exp / sample_rows);
+
+    std::vector<int> blocks = {0, 128};
+    if ((ne0 % 512) == 0)  blocks.push_back(512);
+    if ((ne0 % 2048) == 0) blocks.push_back(2048);
+
+    std::cout << "\n=== Real-Weight FWHT & W4NL (IQ4_NL) R&D Benchmark on Top Outlier Expert ===\n"
+              << "Tensor: " << te.name << "  expert=" << expert_id
+              << "  ne0=" << ne0 << "  sampled_rows=" << sample_rows << "\n"
+              << std::left << std::setw(12) << "Transform"
+              << std::right << std::setw(10) << "Kurtosis"
+              << std::setw(9) << "Crest"
+              << std::setw(10) << "Q3_K"
+              << std::setw(10) << "Q4_K"
+              << std::setw(10) << "IQ4_NL"
+              << std::setw(10) << "Q5_K"
+              << std::setw(10) << "Q6_K" << "\n"
+              << std::string(81, '-') << "\n";
+
+    std::vector<float> row(static_cast<size_t>(ne0)), rec(static_cast<size_t>(ne0));
+    for (int blk : blocks) {
+        double s2 = 0.0, s4 = 0.0, max_a = 0.0;
+        uint64_t cnt = 0;
+        const uint32_t qts[5] = {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K};
+        double mse[5] = {0, 0, 0, 0, 0};
+        double ref2 = 0.0;
+
+        for (int64_t r = 0; r < rows_per_exp; r += stride) {
+            if (!dequantize_row(te.in_type, e_base + static_cast<size_t>(r) * in_row_sz, row.data(), ne0)) break;
+            if (blk > 0) fwht_row_inplace(row.data(), ne0, blk);
+
+            for (int64_t j = 0; j < ne0; ++j) {
+                const double v = row[static_cast<size_t>(j)];
+                const double av = std::fabs(v);
+                if (av > max_a) max_a = av;
+                const double v2 = v * v;
+                s2 += v2;
+                s4 += v2 * v2;
+                ref2 += v2;
+            }
+            cnt += static_cast<uint64_t>(ne0);
+
+            for (int q = 0; q < 5; ++q) {
+                std::vector<uint8_t> buf(ggml_row_bytes(qts[q], static_cast<uint64_t>(ne0)));
+                quantize_row(qts[q], row.data(), buf.data(), ne0);
+                dequantize_row(qts[q], buf.data(), rec.data(), ne0);
+                for (int64_t j = 0; j < ne0; ++j) {
+                    const double d = static_cast<double>(rec[static_cast<size_t>(j)]) - row[static_cast<size_t>(j)];
+                    mse[q] += d * d;
+                }
+            }
+        }
+        const double m2 = s2 / std::max<double>(1.0, static_cast<double>(cnt));
+        const double m4 = s4 / std::max<double>(1.0, static_cast<double>(cnt));
+        const double kurt = (m2 > 1e-24) ? (m4 / (m2 * m2) - 3.0) : 0.0;
+        const double crest = (m2 > 1e-24) ? (max_a / std::sqrt(m2)) : 0.0;
+        const std::string label = (blk == 0) ? "Plain" : ("FWHT-" + std::to_string(blk));
+        std::cout << std::left << std::setw(12) << label
+                  << std::right << std::fixed << std::setprecision(2)
+                  << std::setw(10) << kurt
+                  << std::setw(9) << crest
+                  << std::setprecision(5);
+        for (int q = 0; q < 5; ++q) {
+            std::cout << std::setw(10) << std::sqrt(mse[q] / std::max(1e-12, ref2));
+        }
+        std::cout << "\n";
+    }
+    std::cout << std::string(81, '-') << "\n";
 }
 
 static bool write_all_fd(int fd, const void* data, size_t n) {
@@ -1369,17 +1837,23 @@ static bool write_all_fd(int fd, const void* data, size_t n) {
 
 static void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
-              << "  --selftest                    Run bit-exact FP16/BF16/FWHT/Q3_K/Q4_K/Q5_K/Q8_0 tests\n"
+              << "  --selftest                    Run bit-exact FP16/BF16/FP8/FWHT/Q3_K..Q6_K/IQ4_NL/Q8_0 tests\n"
               << "  --input <path>                Input GGUF v3 file\n"
-              << "  --output <path>               Output GGUF v3 file\n"
+              << "  --output <path>               Output GGUF v3 file (not required with --audit-outliers)\n"
               << "  --mode t2safe|t2a             Preset quantization profile (default: t2safe)\n"
               << "  --hadamard / --no-hadamard    Toggle H_2048 rotation on Attn/GDN + MoE inputs\n"
               << "  --hadamard-moe-down           Also apply H_512 on ffn_down_exps & ffn_down_shexp\n"
               << "  --no-hadamard-moe-down        Do not apply H_512 on ffn_down (default)\n"
-              << "  --moe-quant q4k|q3k|q4k_q3k   Override routed MoE expert quant\n"
+              << "  --moe-quant q4k|q3k|q4k_q3k|q5k|q6k  Override routed MoE expert quant\n"
               << "  --dense-quant q5k|q4k         Override DeltaNet blk.4..38 dense quant\n"
               << "  --router-quant q8_0|f32       Override ffn_gate_inp router quant (default: q8_0)\n"
-              << "  --lmhead keep|q5k|q4k         Override output.weight quant (default: keep)\n"
+              << "  --lmhead keep|q6k|q5k|q4k     Override output.weight quant (default: keep)\n"
+              << "  --ple-fp8                     Convert per_layer_token_embd.weight to FP8 E4M3FN (I8, 128B/row)\n"
+              << "  --ple-fp8-scale <float>       Fixed FP8 PLE scalar (default: 8.72802734375e-3, Qwen4 BF16 0x3C0F)\n"
+              << "  --protect-outlier-experts <N> Scan top-N highest-kurtosis experts/layer & promote outlier MoE layers\n"
+              << "  --protect-outlier-layers <L>  Explicit count of highest-kurtosis MoE tensors to promote\n"
+              << "  --protect-quant q4k|q5k|q6k   Target quant for promoted outlier MoE tensors (auto if omitted)\n"
+              << "  --audit-outliers              Read-only kurtosis + FWHT-128 vs H_512/H_2048 + IQ4_NL audit\n"
               << "  --threads <N>                 OpenMP thread count (default: all physical)\n";
 }
 
@@ -1417,6 +1891,18 @@ int main(int argc, char** argv) {
             cfg.router_quant = argv[++i];
         } else if (a == "--lmhead" && i + 1 < argc) {
             cfg.lmhead_quant = argv[++i];
+        } else if (a == "--ple-fp8") {
+            cfg.ple_fp8 = true;
+        } else if (a == "--ple-fp8-scale" && i + 1 < argc) {
+            cfg.ple_fp8_scale = std::strtof(argv[++i], nullptr);
+        } else if (a == "--protect-outlier-experts" && i + 1 < argc) {
+            cfg.protect_outlier_experts = std::atoi(argv[++i]);
+        } else if (a == "--protect-outlier-layers" && i + 1 < argc) {
+            cfg.protect_outlier_layers = std::atoi(argv[++i]);
+        } else if (a == "--protect-quant" && i + 1 < argc) {
+            cfg.protect_quant = argv[++i];
+        } else if (a == "--audit-outliers") {
+            cfg.audit_outliers = true;
         } else if (a == "--threads" && i + 1 < argc) {
             cfg.threads = std::atoi(argv[++i]);
         } else if (a == "-h" || a == "--help") {
@@ -1433,7 +1919,7 @@ int main(int argc, char** argv) {
         return run_selftest();
     }
 
-    if (cfg.input_path.empty() || cfg.output_path.empty()) {
+    if (cfg.input_path.empty() || (!cfg.audit_outliers && cfg.output_path.empty())) {
         print_usage(argv[0]);
         return 1;
     }
@@ -1515,7 +2001,9 @@ int main(int argc, char** argv) {
         // Strip any prior strix.* Tier 2 keys so we never emit duplicates
         if (key == "strix.hadamard" || key == "strix.hadamard_attn" ||
             key == "strix.hadamard_moe_in" || key == "strix.hadamard_moe_down" ||
-            key == "strix.tier2") {
+            key == "strix.tier2" || key == "strix.ple_fp8" ||
+            key == "strix.ple_fp8_scale" || key == "strix.outlier_experts_per_layer" ||
+            key == "strix.outlier_layers_promoted") {
             continue;
         }
         kv_spans.push_back(RawKvSpan{std::move(key), start, end});
@@ -1548,6 +2036,146 @@ int main(int argc, char** argv) {
 
     const uint64_t align = std::max<uint32_t>(alignment, 1u);
     const uint64_t in_data_offset = (r.pos() + align - 1) & ~(align - 1);
+
+    // ------------------------------------------------------------------------
+    // Optional Outlier-Expert Excess Kurtosis Scan / Promotion / Audit
+    // ------------------------------------------------------------------------
+    int n_promoted_outlier_layers = 0;
+    if (cfg.audit_outliers || cfg.protect_outlier_experts > 0 || cfg.protect_outlier_layers > 0) {
+        const int top_n = std::max(1, cfg.protect_outlier_experts > 0 ? cfg.protect_outlier_experts : 4);
+        std::cout << "\n=== Scanning Routed MoE Experts for Excess Kurtosis & Crest Factor (top-"
+                  << top_n << "/layer) ===\n" << std::flush;
+        auto ts0 = std::chrono::steady_clock::now();
+
+        std::vector<TensorOutlierSummary> summaries;
+        for (size_t idx = 0; idx < tensors.size(); ++idx) {
+            const auto& te = tensors[idx];
+            if ((te.family == "moe_exps_gu" || te.family == "moe_exps_dn") && te.n_dims >= 3 && te.ne[2] > 1) {
+                const uint8_t* src_ptr = in_base + in_data_offset + te.in_offset;
+                if (in_data_offset + te.in_offset + te.in_bytes <= in_size) {
+                    summaries.push_back(scan_moe_tensor_outliers(te, idx, src_ptr, top_n));
+                }
+            }
+        }
+        std::sort(summaries.begin(), summaries.end(),
+                  [](const TensorOutlierSummary& a, const TensorOutlierSummary& b) {
+                      return a.topn_mean_kurt > b.topn_mean_kurt;
+                  });
+
+        double scan_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+        std::cout << "Scanned " << summaries.size() << " 3D MoE tensors in "
+                  << std::fixed << std::setprecision(1) << scan_sec << "s.\n"
+                  << std::left << std::setw(32) << "Tensor"
+                  << std::right << std::setw(9) << "MaxKurt"
+                  << std::setw(10) << "TopNKurt"
+                  << std::setw(9) << "MedKurt"
+                  << std::setw(8) << "Crest"
+                  << "  Top Outlier Experts (id:kurt)\n"
+                  << std::string(96, '-') << "\n";
+
+        const size_t show_k = std::min<size_t>(summaries.size(), 12);
+        for (size_t i = 0; i < show_k; ++i) {
+            const auto& s = summaries[i];
+            std::cout << std::left << std::setw(32) << tensors[s.tensor_idx].name
+                      << std::right << std::fixed << std::setprecision(2)
+                      << std::setw(9) << s.max_kurtosis
+                      << std::setw(10) << s.topn_mean_kurt
+                      << std::setw(9) << s.median_kurtosis
+                      << std::setw(8) << s.max_crest << "  ";
+            for (size_t e = 0; e < std::min<size_t>(s.top_experts.size(), 4); ++e) {
+                if (e > 0) std::cout << ", ";
+                std::cout << "E" << s.top_experts[e].expert_id << ":"
+                          << std::setprecision(1) << s.top_experts[e].kurtosis;
+            }
+            std::cout << "\n";
+        }
+
+        if (cfg.audit_outliers) {
+            // Run real-weight FWHT-128 vs H_512 vs H_2048 & IQ4_NL vs Q4_K benchmark on top gate/up and top down outliers
+            bool ran_gu = false, ran_dn = false;
+            for (const auto& s : summaries) {
+                const auto& te = tensors[s.tensor_idx];
+                if (s.top_experts.empty()) continue;
+                const uint8_t* src_ptr = in_base + in_data_offset + te.in_offset;
+                if (!ran_dn && te.family == "moe_exps_dn") {
+                    run_outlier_fwht_w4nl_benchmark(te, src_ptr, s.top_experts[0].expert_id);
+                    ran_dn = true;
+                } else if (!ran_gu && te.family == "moe_exps_gu") {
+                    run_outlier_fwht_w4nl_benchmark(te, src_ptr, s.top_experts[0].expert_id);
+                    ran_gu = true;
+                }
+                if (ran_gu && ran_dn) break;
+            }
+            munmap(in_base, in_size);
+            ::close(in_fd);
+            return 0;
+        }
+
+        // Promote top-L highest-kurtosis MoE tensors (100% GGUF-native, zero Vulkan runtime changes!)
+        const int promote_count = (cfg.protect_outlier_layers > 0)
+                                      ? cfg.protect_outlier_layers
+                                      : std::min<int>(static_cast<int>(summaries.size()), std::max(4, cfg.protect_outlier_experts));
+        for (int i = 0; i < promote_count && i < static_cast<int>(summaries.size()); ++i) {
+            auto& te = tensors[summaries[static_cast<size_t>(i)].tensor_idx];
+            uint32_t target_qt = te.out_type;
+            if (!cfg.protect_quant.empty()) {
+                target_qt = parse_qtype_name(cfg.protect_quant, te.out_type);
+            } else {
+                // Default 1-tier promotion: Q3_K -> Q4_K, Q4_K -> Q5_K, Q5_K -> Q6_K
+                if (te.out_type == GGML_TYPE_Q3_K)      target_qt = GGML_TYPE_Q4_K;
+                else if (te.out_type == GGML_TYPE_Q4_K) target_qt = GGML_TYPE_Q5_K;
+                else if (te.out_type == GGML_TYPE_Q5_K) target_qt = GGML_TYPE_Q6_K;
+            }
+            if (target_qt != te.out_type) {
+                std::cout << "  [PROMOTE] " << te.name << ": " << ggml_type_str(te.out_type)
+                          << " -> " << ggml_type_str(target_qt)
+                          << " (topN_kurt=" << std::fixed << std::setprecision(2)
+                          << summaries[static_cast<size_t>(i)].topn_mean_kurt << ")\n";
+                te.out_type  = target_qt;
+                te.out_bytes = ggml_row_bytes(te.out_type, te.ne[0]) *
+                               static_cast<size_t>(te.ne[1] * te.ne[2] * te.ne[3]);
+                ++n_promoted_outlier_layers;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Optional FP8 E4M3FN PLE Scale Tensor Detection / Injection
+    // ------------------------------------------------------------------------
+    bool has_ple_weight = false;
+    bool has_ple_scale  = false;
+    float ple_in_scale  = 1.0f;
+    for (const auto& te : tensors) {
+        if (te.name == "per_layer_token_embd.weight") has_ple_weight = true;
+        if (te.name == "per_layer_token_embd.scale") {
+            has_ple_scale = true;
+            const uint8_t* sp = in_base + in_data_offset + te.in_offset;
+            if (in_data_offset + te.in_offset + te.in_bytes <= in_size) {
+                if (te.in_type == GGML_TYPE_F32 && te.in_bytes >= 4) {
+                    std::memcpy(&ple_in_scale, sp, sizeof(float));
+                } else if (te.in_type == GGML_TYPE_BF16 && te.in_bytes >= 2) {
+                    uint16_t raw = 0; std::memcpy(&raw, sp, 2);
+                    ple_in_scale = bf16_to_fp32(raw);
+                } else if (te.in_type == GGML_TYPE_F16 && te.in_bytes >= 2) {
+                    uint16_t raw = 0; std::memcpy(&raw, sp, 2);
+                    ple_in_scale = fp16_to_fp32(raw);
+                }
+            }
+        }
+    }
+    if (cfg.ple_fp8 && has_ple_weight && !has_ple_scale) {
+        TensorEntry sc{};
+        sc.name            = "per_layer_token_embd.scale";
+        sc.n_dims          = 1;
+        sc.ne[0]           = 1;
+        sc.in_type         = GGML_TYPE_F32;
+        sc.out_type        = GGML_TYPE_F32;
+        sc.in_bytes        = 0;
+        sc.out_bytes       = sizeof(float);
+        sc.synthetic_scale = true;
+        sc.family          = "ple_engram";
+        tensors.push_back(std::move(sc));
+    }
 
     // Compute aligned output tensor offsets & plan summary
     uint64_t cur_out_off = 0;
@@ -1606,17 +2234,22 @@ int main(int argc, char** argv) {
               << "Total Weights:  " << (total_in_bytes / 1e9) << " GB -> " << (total_out_bytes / 1e9)
               << " GB (" << (total_out_bytes / (1024.0 * 1024.0 * 1024.0)) << " GiB)\n"
               << "Active B/tok:   " << (active_in_bytes / 1e9) << " GB -> " << (active_out_bytes / 1e9)
-              << " GB (" << std::setprecision(1) << (100.0 * (1.0 - active_out_bytes / active_in_bytes))
+              << " GB (" << std::setprecision(1)
+              << (active_in_bytes > 0.0 ? (100.0 * (1.0 - active_out_bytes / active_in_bytes)) : 0.0)
               << "% traffic reduction!)\n\n";
 
     // Build output GGUF v3 header buffer
     const bool any_hadamard = cfg.hadamard || cfg.hadamard_moe_down;
+    const bool emit_ple_fp8_kv = cfg.ple_fp8 && has_ple_weight;
+    const bool emit_outlier_kv = (cfg.protect_outlier_experts > 0 || n_promoted_outlier_layers > 0);
+    const uint64_t extra_kv = 5ULL + (emit_ple_fp8_kv ? 2ULL : 0ULL) + (emit_outlier_kv ? 2ULL : 0ULL);
+
     std::vector<uint8_t> hdr;
     hdr.reserve(in_data_offset + 4096);
     append_u32(hdr, 0x46554747u);
     append_u32(hdr, version);
-    append_u64(hdr, n_tensors);
-    append_u64(hdr, static_cast<uint64_t>(kv_spans.size()) + 5ULL);
+    append_u64(hdr, static_cast<uint64_t>(tensors.size()));
+    append_u64(hdr, static_cast<uint64_t>(kv_spans.size()) + extra_kv);
 
     for (const auto& sp : kv_spans) {
         hdr.insert(hdr.end(), in_base + sp.start, in_base + sp.end);
@@ -1626,6 +2259,14 @@ int main(int argc, char** argv) {
     append_kv_bool(hdr, "strix.hadamard_moe_in",   cfg.hadamard);
     append_kv_bool(hdr, "strix.hadamard_moe_down", cfg.hadamard_moe_down);
     append_kv_str(hdr,  "strix.tier2",             tier2_tag);
+    if (emit_ple_fp8_kv) {
+        append_kv_bool(hdr, "strix.ple_fp8",       true);
+        append_kv_f32(hdr,  "strix.ple_fp8_scale", cfg.ple_fp8_scale);
+    }
+    if (emit_outlier_kv) {
+        append_kv_u32(hdr, "strix.outlier_experts_per_layer", static_cast<uint32_t>(std::max(0, cfg.protect_outlier_experts)));
+        append_kv_u32(hdr, "strix.outlier_layers_promoted",   static_cast<uint32_t>(n_promoted_outlier_layers));
+    }
 
     for (const auto& te : tensors) {
         append_str(hdr, te.name);
@@ -1661,6 +2302,27 @@ int main(int argc, char** argv) {
 
     for (size_t idx = 0; idx < tensors.size(); ++idx) {
         const auto& te = tensors[idx];
+        const bool is_ple_scale_out = (cfg.ple_fp8 && te.name == "per_layer_token_embd.scale");
+        if (te.synthetic_scale || is_ple_scale_out) {
+            const float sc_val = cfg.ple_fp8_scale;
+            if (!write_all_fd(out_fd, &sc_val, sizeof(float))) {
+                std::cerr << "Write failed on PLE scale tensor: " << te.name << "\n";
+                ::close(out_fd);
+                munmap(in_base, in_size);
+                ::close(in_fd);
+                return 1;
+            }
+            size_t pad = static_cast<size_t>(((te.out_bytes + align - 1) & ~(align - 1)) - te.out_bytes);
+            if (pad > 0 && !write_all_fd(out_fd, zero_pad.data(), pad)) {
+                ::close(out_fd);
+                munmap(in_base, in_size);
+                ::close(in_fd);
+                return 1;
+            }
+            bytes_written += te.out_bytes + pad;
+            continue;
+        }
+
         const uint8_t* src_ptr = in_base + in_data_offset + te.in_offset;
         if (in_data_offset + te.in_offset + te.in_bytes > in_size) {
             std::cerr << "Input tensor out of bounds: " << te.name << "\n";
@@ -1670,7 +2332,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        const bool verbatim = (te.hadamard_block == 0 && te.in_type == te.out_type);
+        const bool is_ple_fp8_tensor = (cfg.ple_fp8 && te.name == "per_layer_token_embd.weight" && te.out_type == GGML_TYPE_I8);
+        const bool verbatim = (!is_ple_fp8_tensor && te.hadamard_block == 0 && te.in_type == te.out_type);
         if (verbatim) {
             if (!write_all_fd(out_fd, src_ptr, te.out_bytes)) {
                 std::cerr << "Write failed on verbatim tensor: " << te.name << "\n";
@@ -1680,7 +2343,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else {
-            out_buf.resize(te.out_bytes);
             const int64_t ne0         = static_cast<int64_t>(te.ne[0]);
             const int64_t n_rows      = static_cast<int64_t>(te.ne[1] * te.ne[2] * te.ne[3]);
             const size_t  in_row_sz   = ggml_row_bytes(te.in_type, te.ne[0]);
@@ -1696,47 +2358,81 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
-            // Deterministic row stride for quantization RMSE telemetry (~256 sampled rows max per tensor)
+            // Stream in <=64 MiB chunks so multi-GB tensors (e.g. 20.48 GB PLE Engram) use minimal RAM
+            const int64_t max_chunk_rows = std::max<int64_t>(1, static_cast<int64_t>((64ULL << 20) / std::max<size_t>(1, out_row_sz)));
             const int64_t rmse_stride = std::max<int64_t>(1, n_rows / 256);
             double tensor_mse = 0.0, tensor_ref2 = 0.0;
             uint64_t tensor_checked = 0;
+            uint64_t ple_saturated  = 0;
             int error_flag = 0;
 
-#pragma omp parallel reduction(+:tensor_mse, tensor_ref2, tensor_checked)
-            {
-                std::vector<float> row_f32(static_cast<size_t>(ne0));
-                std::vector<float> row_rec(static_cast<size_t>(ne0));
+            for (int64_t row_start = 0; row_start < n_rows; row_start += max_chunk_rows) {
+                const int64_t chunk_rows = std::min<int64_t>(max_chunk_rows, n_rows - row_start);
+                const size_t  chunk_bytes = static_cast<size_t>(chunk_rows) * out_row_sz;
+                out_buf.resize(chunk_bytes);
+
+#pragma omp parallel reduction(+:tensor_mse, tensor_ref2, tensor_checked, ple_saturated)
+                {
+                    std::vector<float> row_f32(static_cast<size_t>(ne0));
+                    std::vector<float> row_rec(static_cast<size_t>(ne0));
 
 #pragma omp for schedule(static)
-                for (int64_t row = 0; row < n_rows; ++row) {
-                    const uint8_t* srow = src_ptr + static_cast<size_t>(row) * in_row_sz;
-                    uint8_t*       drow = out_buf.data() + static_cast<size_t>(row) * out_row_sz;
+                    for (int64_t r_off = 0; r_off < chunk_rows; ++r_off) {
+                        const int64_t  row  = row_start + r_off;
+                        const uint8_t* srow = src_ptr + static_cast<size_t>(row) * in_row_sz;
+                        uint8_t*       drow = out_buf.data() + static_cast<size_t>(r_off) * out_row_sz;
 
-                    if (!dequantize_row(te.in_type, srow, row_f32.data(), ne0)) {
+                        if (te.in_type == GGML_TYPE_I8 && te.name == "per_layer_token_embd.weight") {
+                            dequantize_row_fp8_e4m3(srow, row_f32.data(), ne0, ple_in_scale);
+                        } else {
+                            if (!dequantize_row(te.in_type, srow, row_f32.data(), ne0)) {
 #pragma omp atomic write
-                        error_flag = 1;
-                        continue;
-                    }
-                    if (h_blk > 0) {
-                        fwht_row_inplace(row_f32.data(), ne0, h_blk);
-                    }
-                    if (!quantize_row(te.out_type, row_f32.data(), drow, ne0)) {
-#pragma omp atomic write
-                        error_flag = 2;
-                        continue;
-                    }
-                    if ((row % rmse_stride) == 0) {
-                        dequantize_row(te.out_type, drow, row_rec.data(), ne0);
-                        double r_mse = 0.0, r_ref2 = 0.0;
-                        for (int64_t j = 0; j < ne0; ++j) {
-                            double diff = static_cast<double>(row_rec[j]) - row_f32[j];
-                            r_mse  += diff * diff;
-                            r_ref2 += static_cast<double>(row_f32[j]) * row_f32[j];
+                                error_flag = 1;
+                                continue;
+                            }
+                            if (te.name == "per_layer_token_embd.weight" && ple_in_scale != 1.0f) {
+                                for (int64_t j = 0; j < ne0; ++j) row_f32[static_cast<size_t>(j)] *= ple_in_scale;
+                            }
                         }
-                        tensor_mse  += r_mse;
-                        tensor_ref2 += r_ref2;
-                        tensor_checked++;
+
+                        if (h_blk > 0) {
+                            fwht_row_inplace(row_f32.data(), ne0, h_blk);
+                        }
+
+                        if (is_ple_fp8_tensor) {
+                            quantize_row_fp8_e4m3(row_f32.data(), drow, ne0, cfg.ple_fp8_scale, &ple_saturated);
+                        } else if (!quantize_row(te.out_type, row_f32.data(), drow, ne0)) {
+#pragma omp atomic write
+                            error_flag = 2;
+                            continue;
+                        }
+
+                        if ((row % rmse_stride) == 0) {
+                            if (is_ple_fp8_tensor) {
+                                dequantize_row_fp8_e4m3(drow, row_rec.data(), ne0, cfg.ple_fp8_scale);
+                            } else {
+                                dequantize_row(te.out_type, drow, row_rec.data(), ne0);
+                            }
+                            double r_mse = 0.0, r_ref2 = 0.0;
+                            for (int64_t j = 0; j < ne0; ++j) {
+                                double diff = static_cast<double>(row_rec[static_cast<size_t>(j)]) - row_f32[static_cast<size_t>(j)];
+                                r_mse  += diff * diff;
+                                r_ref2 += static_cast<double>(row_f32[static_cast<size_t>(j)]) * row_f32[static_cast<size_t>(j)];
+                            }
+                            tensor_mse  += r_mse;
+                            tensor_ref2 += r_ref2;
+                            tensor_checked++;
+                        }
                     }
+                }
+
+                if (error_flag != 0) break;
+                if (!write_all_fd(out_fd, out_buf.data(), chunk_bytes)) {
+                    std::cerr << "Write failed on repacked tensor: " << te.name << "\n";
+                    ::close(out_fd);
+                    munmap(in_base, in_size);
+                    ::close(in_fd);
+                    return 1;
                 }
             }
 
@@ -1749,18 +2445,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
+            if (is_ple_fp8_tensor) {
+                const double total_elems = static_cast<double>(n_rows) * static_cast<double>(ne0);
+                std::cout << "  [PLE FP8] scale=" << std::scientific << std::setprecision(6) << cfg.ple_fp8_scale
+                          << "  saturated=" << ple_saturated << " (" << std::fixed << std::setprecision(4)
+                          << (100.0 * static_cast<double>(ple_saturated) / std::max(1.0, total_elems)) << "%)\n";
+            }
+
             auto& fs = fam_stats[te.family];
             fs.sum_mse      += tensor_mse;
             fs.sum_ref2     += tensor_ref2;
             fs.checked_rows += tensor_checked;
-
-            if (!write_all_fd(out_fd, out_buf.data(), te.out_bytes)) {
-                std::cerr << "Write failed on repacked tensor: " << te.name << "\n";
-                ::close(out_fd);
-                munmap(in_base, in_size);
-                ::close(in_fd);
-                return 1;
-            }
         }
 
         // Write alignment padding after tensor
