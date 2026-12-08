@@ -906,6 +906,12 @@ int main(int argc, char** argv) {
         else if (a == "--engram" || a == "--ple") opts.engram_gguf_path = next_val();
         else if (a == "--mtp-gguf")               opts.mtp_gguf_path = next_val();
         else if (a == "--mtp-override")           mtp_override_path = next_val();
+        else if (a == "--dflash2")                opts.dflash2_gguf_path = next_val();
+        else if (a == "--dflash2-bf16")           opts.dflash2_quant_mode = 0;
+        else if (a == "--dflash2-q8")             opts.dflash2_quant_mode = 1;
+        else if (a == "--dflash2-q4k")            opts.dflash2_quant_mode = 2;
+        else if (a == "--dflash2-full-lmhead")    opts.dflash2_full_lmhead = true;
+        else if (a == "--dflash2-depth")          opts.dflash2_depth = std::clamp(std::atoi(next_val().c_str()), 1, 7);
         else if (a == "--shortlist")              opts.shortlist_path = next_val();
         else if (a == "--csv-svd")                opts.csv_svd_path = next_val();
         else if (a == "--shader-dir")             opts.shader_dir = next_val();
@@ -968,12 +974,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, Lookup=%s(max=%d), PrefixCache=%s, Hadamard=%s)\n",
+    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d), PrefixCache=%s, Hadamard=%s)\n",
                 host.c_str(), port,
                 opts.use_int8_kv ? "INT8" : "FP16",
                 engine.runner.config().max_batch,
                 opts.use_mtp ? "ON" : "OFF",
                 mtp_adaptive ? "(adaptive)" : "",
+                engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",
                 engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
                 engine.speculator.lookup_max(),
                 prefix_cache ? "ON" : "OFF",

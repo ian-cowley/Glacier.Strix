@@ -1,0 +1,90 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// DFlash2 Sliding-Window Causal GQA FlashAttention (16Q / 2KV, head_dim = 128).
+// Each block token b in [0..block_size-1] at sequence position (start_pos + b) attends to:
+//   - Past injected context KV in ring buffer: [max(0, pos_b - window + 1) .. start_pos - 1]
+//   - Current block K_blk/V_blk:               [0 .. b] (causal within block when causal=1, else [0..block_size-1])
+// Dispatch: gx = n_heads (16), gy = block_size (8), gz = 1, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Read { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Write { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;       // [block_size, n_heads, 128]
+    uint64_t k_blk_addr;   // [block_size, n_kv_heads, 128]
+    uint64_t v_blk_addr;   // [block_size, n_kv_heads, 128]
+    uint64_t k_ring_addr;  // [ring_len, n_kv_heads, 128]
+    uint64_t v_ring_addr;  // [ring_len, n_kv_heads, 128]
+    uint64_t out_addr;     // [block_size, n_heads, 128]
+    uint     n_heads;      // 16
+    uint     n_kv_heads;   // 2
+    uint     start_pos;    // committed context length (kv_len)
+    uint     block_size;   // 8
+    uint     ring_len;     // 2048
+    uint     causal;       // 1
+    float    scale;        // 1 / sqrt(128)
+} pc;
+
+shared float s_dot[4];
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint h = gl_WorkGroupID.x;       // 0..15
+    uint b = gl_WorkGroupID.y;       // 0..7
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+
+    uint q_off = (b * pc.n_heads + h) * 128u + d;
+    F32Read Q = F32Read(pc.q_addr);
+    float qv = Q.d[q_off];
+
+    F32Read KR = F32Read(pc.k_ring_addr);
+    F32Read VR = F32Read(pc.v_ring_addr);
+    F32Read KB = F32Read(pc.k_blk_addr);
+    F32Read VB = F32Read(pc.v_blk_addr);
+
+    uint pos_b = pc.start_pos + b;
+    uint min_pos = (pos_b >= pc.ring_len) ? (pos_b - pc.ring_len + 1u) : 0u;
+    uint max_pos = (pc.causal != 0u) ? pos_b : (pc.start_pos + pc.block_size - 1u);
+
+    uint warp = d >> 5;
+    uint lane = d & 31u;
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    float acc   = 0.0;
+
+    for (uint p = min_pos; p <= max_pos; ++p) {
+        float kv, vv;
+        if (p < pc.start_pos) {
+            uint slot = p % pc.ring_len;
+            uint off = (slot * pc.n_kv_heads + kv_h) * 128u + d;
+            kv = KR.d[off];
+            vv = VR.d[off];
+        } else {
+            uint j = p - pc.start_pos;
+            uint off = (j * pc.n_kv_heads + kv_h) * 128u + d;
+            kv = KB.d[off];
+            vv = VB.d[off];
+        }
+
+        float sg = subgroupAdd(qv * kv);
+        if (lane == 0u) s_dot[warp] = sg;
+        barrier();
+        float score = (s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3]) * pc.scale;
+        barrier();
+
+        float m_new = max(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float w     = exp(score - m_new);
+        acc   = acc * alpha + w * vv;
+        l_sum = l_sum * alpha + w;
+        m_max = m_new;
+    }
+
+    F32Write OUT = F32Write(pc.out_addr);
+    OUT.d[q_off] = (l_sum > 0.0) ? (acc / l_sum) : 0.0;
+}

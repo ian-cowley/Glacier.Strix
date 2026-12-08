@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/avx512_kernels.h"
+#include "strix/dflash2.h"
 #include "strix/gguf.h"
 #include "strix/ple_engram.h"
 #include "strix/qwen4_model.h"
@@ -175,6 +176,7 @@ public:
     const Qwen4Tokenizer& tokenizer() const { return tokenizer_; }
     ShortlistLmHead&    shortlist() { return shortlist_; }
     CsvSvdLmHead&       csv_svd() { return csv_svd_; }
+    DFlash2Drafter&     dflash2() { return dflash2_; }
     VkCommandBuffer     work_cb() const { return work_cb_; }
 
     int32_t current_pos() const { return cur_pos_; }
@@ -220,6 +222,7 @@ private:
     Qwen4Tokenizer   tokenizer_{};
     ShortlistLmHead  shortlist_{};
     CsvSvdLmHead     csv_svd_{};
+    DFlash2Drafter   dflash2_{};
 
     static constexpr int32_t kMaxPreRecVerifyK = 8; // K=2..8 (7 pre-recorded verify CBs)
     VkCommandBuffer  work_cb_         = VK_NULL_HANDLE;
@@ -248,6 +251,7 @@ private:
         int32_t                mtp_kv_pos      = 0;
         uint64_t               gpu_base_bda    = 0; // GDN + PLE state slice inside prefix_state_pool_
         VkBufferRef            qsa_buf{};           // Lazy GPU-only backup of QSA + MTP KV & Lightning Indexer caches
+        VkBufferRef            dflash2_kv_buf{};    // Lazy GPU-only backup of DFlash2 sliding-window KV ring (~20 MB)
     };
     VkBufferRef          prefix_state_pool_{};
     size_t               prefix_slot_bytes_  = 0;

@@ -211,7 +211,42 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         }
     }
 
-    // 2. Plain single-token fallback when MTP is disabled
+    // 2. DFlash2 parallel block-diffusion drafter (B=8 -> up to 7 parallel draft tokens in ONE pass!)
+    if (runner_->dflash2().valid() && max_out > 1) {
+        const int32_t seq_cap = std::max<int32_t>(0, cfg.max_seq_len - pos - 1);
+        const int32_t max_d   = std::min<int32_t>({runner_->dflash2().n_draft_tokens(),
+                                                   opts.dflash2_depth,
+                                                   cfg.max_verify_k - 1,
+                                                   max_out - 1,
+                                                   seq_cap});
+        int32_t depth = max_d;
+        if (adaptive_depth_) {
+            if (cur_depth_ <= 0) cur_depth_ = std::min<int32_t>(max_d, 3);
+            depth = std::clamp<int32_t>(cur_depth_, 2, std::max<int32_t>(2, max_d));
+            depth = std::min<int32_t>(depth, max_d);
+        }
+        if (depth >= 1) {
+            int32_t draft_toks[8] = {};
+            const double t0 = now_ms();
+            const bool ok = runner_->dflash2().draft_block(
+                runner_->work_cb(),
+                runner_->weights(),
+                runner_->scratch(),
+                (opts.use_shortlist_lmhead && runner_->shortlist().valid()) ? &runner_->shortlist() : nullptr,
+                cur_token,
+                pos,
+                draft_toks,
+                depth,
+                opts.dflash2_full_lmhead);
+            const double t1 = now_ms();
+            if (ok) {
+                return verify_chain(cur_token, pos, draft_toks, /*draft_probs=*/nullptr, depth,
+                                    /*is_lookup=*/false, t1 - t0, gen, rng_state, out_tokens, out_first_logits);
+            }
+        }
+    }
+
+    // 3. Plain single-token fallback when MTP is disabled
     if (!opts.use_mtp || !runner_->weights().has_mtp_layer || max_out <= 1) {
         const bool full_lm = !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
         int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
@@ -301,7 +336,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                 ++n_draft_accepted;
             } else {
                 int32_t corr = sample_from_logits(row_logits, cfg.vocab_size, gen, rng_state);
-                if (is_lookup) {
+                if (is_lookup || !draft_probs) {
                     // Exact residual p(x | x != d) for one-hot deterministic proposer q(d) = 1
                     for (int tries = 0; tries < 8 && corr == tokens[j + 1]; ++tries) {
                         corr = sample_from_logits(row_logits, cfg.vocab_size, gen, rng_state);
@@ -358,22 +393,37 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
         stats_.mtp_drafted  += depth;
         stats_.mtp_accepted += n_draft_accepted;
 
-        // Adaptive MTP depth controller (strictly lossless; dynamically switches pre-recorded K=2..5 verify CBs!)
+        // Adaptive depth controller (MTP 1..4 OR DFlash2 2..dflash2_depth)
         if (adaptive_depth_) {
             const float round_acc = static_cast<float>(n_draft_accepted) / static_cast<float>(depth);
             ema_accept_ = 0.70f * ema_accept_ + 0.30f * round_acc;
-            if (n_draft_accepted == depth && ema_accept_ >= 0.78f) {
-                cur_depth_ = std::min<int32_t>(max_depth_, cur_depth_ + 1);
-            } else if (ema_accept_ >= 0.86f) {
-                cur_depth_ = std::min<int32_t>(max_depth_, 4);
-            } else if (ema_accept_ >= 0.78f) {
-                cur_depth_ = std::min<int32_t>(max_depth_, std::max<int32_t>(cur_depth_, 3));
-            } else if (ema_accept_ < 0.35f) {
-                cur_depth_ = 1;
-            } else if (ema_accept_ < 0.60f && cur_depth_ > 2) {
-                cur_depth_ = 2;
-            } else if (ema_accept_ >= 0.50f && cur_depth_ < 2) {
-                cur_depth_ = 2;
+            if (runner_->dflash2().valid()) {
+                const int32_t cap = std::clamp<int32_t>(runner_->options().dflash2_depth, 2, 7);
+                if (n_draft_accepted == depth && ema_accept_ >= 0.72f) {
+                    cur_depth_ = std::min<int32_t>(cap, cur_depth_ + 1);
+                } else if (ema_accept_ >= 0.80f) {
+                    cur_depth_ = std::min<int32_t>(cap, std::max<int32_t>(cur_depth_, 4));
+                } else if (ema_accept_ < 0.42f) {
+                    cur_depth_ = 2;
+                } else if (ema_accept_ < 0.62f && cur_depth_ > 3) {
+                    cur_depth_ = 3;
+                } else if (ema_accept_ >= 0.55f && cur_depth_ < 3) {
+                    cur_depth_ = 3;
+                }
+            } else {
+                if (n_draft_accepted == depth && ema_accept_ >= 0.78f) {
+                    cur_depth_ = std::min<int32_t>(max_depth_, cur_depth_ + 1);
+                } else if (ema_accept_ >= 0.86f) {
+                    cur_depth_ = std::min<int32_t>(max_depth_, 4);
+                } else if (ema_accept_ >= 0.78f) {
+                    cur_depth_ = std::min<int32_t>(max_depth_, std::max<int32_t>(cur_depth_, 3));
+                } else if (ema_accept_ < 0.35f) {
+                    cur_depth_ = 1;
+                } else if (ema_accept_ < 0.60f && cur_depth_ > 2) {
+                    cur_depth_ = 2;
+                } else if (ema_accept_ >= 0.50f && cur_depth_ < 2) {
+                    cur_depth_ = 2;
+                }
             }
         }
     }

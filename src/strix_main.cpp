@@ -114,6 +114,9 @@ void print_usage(const char* prog) {
         "  --engram <path>        PLE Engram GGUF file\n"
         "  --mtp-gguf <path>      Optional standalone MTP GGUF (default: embedded blk.40)\n"
         "  --mtp-override <path>  Override embedded blk.40.* MTP weights with external GGUF patch\n"
+        "  --dflash2 <path>       Enable DFlash2 block-diffusion drafter GGUF (B=8 parallel draft)\n"
+        "  --dflash2-bf16         Keep DFlash2 weights in BF16 (disable on-the-fly Q8_0 quant)\n"
+        "  --dflash2-full-lmhead  Use full 248K Q6_K lm_head for DFlash2 instead of 16K shortlist\n"
         "  --shortlist <path>     16K Q4_K shortlist sidecar (.bin)\n"
         "  --csv-svd <path>       CSV-SVD exact verify sidecar (.bin)\n"
         "  --shader-dir <dir>     SPIR-V shader directory\n"
@@ -179,6 +182,12 @@ int main(int argc, char** argv) {
         else if (a == "--engram" || a == "--ple")  opts.engram_gguf_path = next_val();
         else if (a == "--mtp-gguf")                opts.mtp_gguf_path = next_val();
         else if (a == "--mtp-override")            mtp_override_path = next_val();
+        else if (a == "--dflash2")                 opts.dflash2_gguf_path = next_val();
+        else if (a == "--dflash2-bf16")            opts.dflash2_quant_mode = 0;
+        else if (a == "--dflash2-q8")              opts.dflash2_quant_mode = 1;
+        else if (a == "--dflash2-q4k")             opts.dflash2_quant_mode = 2;
+        else if (a == "--dflash2-full-lmhead")     opts.dflash2_full_lmhead = true;
+        else if (a == "--dflash2-depth")           opts.dflash2_depth = std::clamp(std::atoi(next_val().c_str()), 1, 7);
         else if (a == "--shortlist")               opts.shortlist_path = next_val();
         else if (a == "--csv-svd")                 opts.csv_svd_path = next_val();
         else if (a == "--shader-dir")              opts.shader_dir = next_val();
@@ -618,11 +627,14 @@ int main(int argc, char** argv) {
     };
     engine.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, nullptr, &m);
     const auto& st = engine.speculator.stats();
-    std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld)\n",
+    std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) | draft=%.2fms verify=%.2fms commit=%.2fms\n",
                 m.prompt_tokens, m.prefill_tok_per_sec,
                 m.generated_tokens, m.decode_tok_per_sec,
                 100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len,
                 static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
-                static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted));
+                static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                st.rounds > 0 ? st.draft_ms / st.rounds : 0.0,
+                st.rounds > 0 ? st.verify_ms / st.rounds : 0.0,
+                st.rounds > 0 ? st.commit_ms / st.rounds : 0.0);
     return 0;
 }

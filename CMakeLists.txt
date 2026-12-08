@@ -14,6 +14,7 @@ option(STRIX_NATIVE_ZNVER5 "Compile CPU kernels with -march=znver5 (AMD Zen 5 AV
 
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenMP)
 
 find_program(GLSLC_EXECUTABLE NAMES glslc REQUIRED)
 
@@ -72,6 +73,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/avx512_kernels.cpp")
     target_include_directories(strix_avx512 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_options(strix_avx512 PRIVATE ${STRIX_CXX_FLAGS} -funroll-loops)
     target_link_libraries(strix_avx512 PUBLIC strix_core)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(strix_avx512 PUBLIC OpenMP::OpenMP_CXX)
+    endif()
     set(STRIX_HAS_AVX512 TRUE)
 else()
     set(STRIX_HAS_AVX512 FALSE)
@@ -98,7 +102,8 @@ set(STRIX_ENGINE_SOURCES "")
 foreach(ENG_SRC
     src/qwen4_runner.cpp
     src/mtp_speculator.cpp
-    src/csv_svd_lmhead.cpp)
+    src/csv_svd_lmhead.cpp
+    src/dflash2_drafter.cpp)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${ENG_SRC}")
         list(APPEND STRIX_ENGINE_SOURCES "${ENG_SRC}")
     endif()

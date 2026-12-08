@@ -1,0 +1,256 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Multi-mode DFlash2 utility shader (BDA-only, zero descriptor sets):
+//   mode 0: RMSNorm over [batch, D] (1 workgroup per row, local_size_x = 256)
+//   mode 1: DFlash2 dynamic local block conv (K=2, group_size=16, side in {0,1})
+//   mode 2: Per-head RMSNorm (head_dim=128) + NeoX RoPE (theta=1e7) + optional ring KV store
+//   mode 3: SwiGLU: out[i] = silu(gate[i]) * up[i]
+//   mode 4: Residual add: dst[i] += src[i]
+//   mode 5: Interleaved target hidden-state tap copy: taps[b, tap_slot*D + d] = mixed[b, d]
+//   mode 6: Exact GPU Top-K (K <= 32) over logits[batch, V] -> out_ids[batch, K], out_vals[batch, K]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint  d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;      // input / dst / qk / gate / mixed
+    uint64_t b_addr;      // weight / dyn / norm_w / up / src / taps
+    uint64_t c_addr;      // out / base / kv_k_ring
+    uint64_t d_addr;      // v_in (mode 2)
+    uint64_t e_addr;      // kv_v_ring (mode 2)
+    uint     mode;
+    uint     p0;          // D / block_size / n_heads / count
+    uint     p1;          // batch / side / start_pos / tap_slot
+    uint     p2;          // kv_ring_len (2048) / n_taps (5) / group_size (16)
+    float    f0;          // eps (1e-6) / rope_theta
+} pc;
+
+shared float s_red[8];
+shared uint  s_idx[8];
+shared uint  s_picked[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // Mode 0: RMSNorm [batch, D], gx = batch
+        uint b = gl_WorkGroupID.x;
+        uint D = pc.p0;
+        F32Buf X = F32Buf(pc.a_addr + uint64_t(b) * uint64_t(D) * 4ul);
+        F32Buf W = F32Buf(pc.b_addr);
+        F32Buf Y = F32Buf(pc.c_addr + uint64_t(b) * uint64_t(D) * 4ul);
+
+        float sum_sq = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = X.d[i];
+            sum_sq += v * v;
+        }
+        float sg = subgroupAdd(sum_sq);
+        uint warp = tid >> 5;
+        uint lane = tid & 31u;
+        if (lane == 0u) s_red[warp] = sg;
+        barrier();
+        float total = 0.0;
+        if (tid == 0u) {
+            for (uint w = 0u; w < 8u; ++w) total += s_red[w];
+            s_red[0] = inversesqrt(total / float(D) + pc.f0);
+        }
+        barrier();
+        float inv_rms = s_red[0];
+        for (uint i = tid; i < D; i += 256u) {
+            Y.d[i] = X.d[i] * inv_rms * W.d[i];
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Mode 1: DFlash2 dynamic local block conv (K=2, group_size=p2=16, D=p0=2048, side=p1, block_size=gy)
+        // Dispatch: gx = (block_size * D + 255) / 256
+        uint gid = gl_GlobalInvocationID.x;
+        uint D = pc.p0;
+        uint side = pc.p1;
+        uint group_size = pc.p2;
+        uint n_groups = D / group_size;
+        uint block_size = uint(pc.f0);
+        if (gid >= block_size * D) return;
+
+        uint b = gid / D;
+        uint d = gid % D;
+        uint g = d / group_size;
+
+        F32Buf X    = F32Buf(pc.a_addr);
+        F32Buf DYN  = F32Buf(pc.b_addr);
+        F32Buf BASE = F32Buf(pc.c_addr);
+        F32Buf OUT  = F32Buf(pc.d_addr);
+
+        // dynamic layout: [block_size, 2 sides, 2 taps, n_groups]
+        uint dyn_base  = b * (4u * n_groups) + side * (2u * n_groups);
+        // base layout: [2 sides, 2 taps, D]
+        uint base_off  = side * (2u * D);
+
+        float w0 = DYN.d[dyn_base + g] + BASE.d[base_off + d];
+        float acc = w0 * X.d[b * D + d];
+        if (b > 0u) {
+            float w1 = DYN.d[dyn_base + n_groups + g] + BASE.d[base_off + D + d];
+            acc += w1 * X.d[(b - 1u) * D + d];
+        }
+        OUT.d[b * D + d] = acc;
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Mode 2: Per-head RMSNorm (head_dim=128) + NeoX RoPE (theta=pc.f0) + optional ring KV store
+        // Dispatch: gx = n_heads, gy = batch, local_size_x = 256 (all 256 threads hit every barrier!)
+        uint h = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        uint n_heads = pc.p0;
+        uint start_pos = pc.p1;
+        uint ring_len = pc.p2; // 0 = in-place only (Q or block-local K); >0 = write to KV ring (inject)
+
+        uint head_off = (b * n_heads + h) * 128u;
+        F32Buf X = F32Buf(pc.a_addr + uint64_t(head_off) * 4ul);
+        F32Buf W = F32Buf(pc.b_addr);
+
+        float v = (tid < 128u) ? X.d[tid] : 0.0;
+        float sg = subgroupAdd(v * v);
+        uint warp = tid >> 5;
+        uint lane = tid & 31u;
+        if (lane == 0u) s_red[warp] = sg;
+        barrier();
+        if (tid == 0u) {
+            float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+            s_red[0] = inversesqrt(tot / 128.0 + 1e-6);
+        }
+        barrier();
+        if (tid < 128u) {
+            X.d[tid] = v * s_red[0] * W.d[tid];
+        }
+        barrier();
+
+        if (tid < 64u) {
+            uint pos = start_pos + b;
+            float x0 = X.d[tid];
+            float x1 = X.d[tid + 64u];
+            float freq = pow(pc.f0, -2.0 * float(tid) / 128.0);
+            float ang = float(pos) * freq;
+            float c = cos(ang), s = sin(ang);
+            float out_v0 = x0 * c - x1 * s;
+            float out_v1 = x0 * s + x1 * c;
+            X.d[tid] = out_v0;
+            X.d[tid + 64u] = out_v1;
+            if (ring_len > 0u) {
+                uint slot = pos % ring_len;
+                uint kv_off = (slot * n_heads + h) * 128u;
+                F32Buf KR = F32Buf(pc.c_addr + uint64_t(kv_off) * 4ul);
+                KR.d[tid] = out_v0;
+                KR.d[tid + 64u] = out_v1;
+                if (pc.d_addr != 0ul && pc.e_addr != 0ul) {
+                    F32Buf VIN = F32Buf(pc.d_addr + uint64_t(head_off) * 4ul);
+                    F32Buf VR  = F32Buf(pc.e_addr + uint64_t(kv_off) * 4ul);
+                    VR.d[tid] = VIN.d[tid];
+                    VR.d[tid + 64u] = VIN.d[tid + 64u];
+                }
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Mode 3: SwiGLU out[i] = silu(gate[i]) * up[i]
+        uint gid = gl_GlobalInvocationID.x;
+        if (gid >= pc.p0) return;
+        F32Buf G = F32Buf(pc.a_addr);
+        F32Buf U = F32Buf(pc.b_addr);
+        F32Buf Y = F32Buf(pc.c_addr);
+        float g = G.d[gid];
+        Y.d[gid] = (g / (1.0 + exp(-g))) * U.d[gid];
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // Mode 4: Residual add dst[i] += src[i]
+        uint gid = gl_GlobalInvocationID.x;
+        if (gid >= pc.p0) return;
+        F32Buf DST = F32Buf(pc.a_addr);
+        F32Buf SRC = F32Buf(pc.b_addr);
+        DST.d[gid] += SRC.d[gid];
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        // Mode 5: Interleaved target hidden-state tap copy:
+        // taps[b * (n_taps * D) + tap_slot * D + d] = mixed[b * D + d]
+        uint gid = gl_GlobalInvocationID.x;
+        uint D = pc.p0;
+        uint batch = uint(pc.f0);
+        if (gid >= batch * D) return;
+        uint b = gid / D;
+        uint d = gid % D;
+        uint tap_slot = pc.p1;
+        uint n_taps = pc.p2;
+        F32Buf MIXED = F32Buf(pc.a_addr);
+        F32Buf TAPS  = F32Buf(pc.b_addr);
+        TAPS.d[b * (n_taps * D) + tap_slot * D + d] = MIXED.d[gid];
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        // Mode 6: Exact GPU Top-K (K = pc.p1 <= 32) over logits[b, V=pc.p0]
+        // Dispatch: gx = batch (7), local_size_x = 256
+        uint b = gl_WorkGroupID.x;
+        uint V = pc.p0;
+        uint K = min(pc.p1, 32u);
+        F32Buf LOGITS   = F32Buf(pc.a_addr + uint64_t(b) * uint64_t(V) * 4ul);
+        U32Buf OUT_IDS  = U32Buf(pc.b_addr + uint64_t(b) * uint64_t(K) * 4ul);
+        F32Buf OUT_VALS = F32Buf(pc.c_addr + uint64_t(b) * uint64_t(K) * 4ul);
+
+        uint warp = tid >> 5;
+        uint lane = tid & 31u;
+
+        for (uint k = 0u; k < K; ++k) {
+            float best_v = -3.402823466e+38;
+            uint  best_i = 0u;
+            for (uint v = tid; v < V; v += 256u) {
+                float val = LOGITS.d[v];
+                if (val > best_v) {
+                    bool skip = false;
+                    for (uint p = 0u; p < k; ++p) {
+                        if (s_picked[p] == v) { skip = true; break; }
+                    }
+                    if (!skip) {
+                        best_v = val;
+                        best_i = v;
+                    }
+                }
+            }
+            float w_max = subgroupMax(best_v);
+            uint  winner_lane = subgroupBallotFindLSB(subgroupBallot(best_v == w_max));
+            uint  w_idx = subgroupBroadcast(best_i, winner_lane);
+            if (lane == 0u) {
+                s_red[warp] = w_max;
+                s_idx[warp] = w_idx;
+            }
+            barrier();
+            if (tid == 0u) {
+                float g_max = s_red[0];
+                uint  g_idx = s_idx[0];
+                for (uint w = 1u; w < 8u; ++w) {
+                    if (s_red[w] > g_max) {
+                        g_max = s_red[w];
+                        g_idx = s_idx[w];
+                    }
+                }
+                s_picked[k]   = g_idx;
+                OUT_IDS.d[k]  = g_idx;
+                OUT_VALS.d[k] = g_max;
+            }
+            barrier();
+        }
+        return;
+    }
+}

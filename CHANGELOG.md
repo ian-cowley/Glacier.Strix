@@ -2,6 +2,15 @@
 
 All notable changes to `Glacier.Strix` are documented here chronologically.
 
+## 2026-12-08
+
+### Added
+- **Native `DFlash2` Block-Diffusion Speculative Decoding (`shaders/dflash_ops.comp`, `shaders/dflash_gqa_attn.comp`, `include/strix/dflash2.h`, `src/dflash2_drafter.cpp`):**
+  - Full Vulkan 1.4 RADV BDA + Zen 5 implementation of `RadixArk/Qwen4-35B-A3B-Dflash2` (`5` GQA layers, `B=8` parallel block drafting, `K=2` group-16 dynamic local block conv, `2048` sliding-window causal FlashAttention, GPU Top-16 candidate extraction, and cached AVX-512 rank-256 bilinear greedy lattice selector).
+  - Supports on-the-fly **BF16 → `Q8_0`** (`--dflash2-q8`, `324 MB` GPU, F16C IEEE-754 subnormal scales, within `0.7%` of BF16 acceptance at `4.5×` faster draft) and **`Q4_K+Q8_0`** (`--dflash2-q4k`, `214 MB` GPU) weight quantization, `16K Q4_K` shortlist LM head (with `--dflash2-full-lmhead` toggle), and trimmed-depth LM head + selector.
+  - Taps unrotated pre-attention `sc.mixed` (`attn_mix.cur`) at layers `[20, 24, 28, 32, 36]` **before** Hadamard FWHT so `DFlash2` runs at full acceptance on Hadamard-rotated `Strix-T2A-Colab`, saves/restores its `20 MB` sliding-window KV ring inside the GPU prefix cache, and pairs with `0.0 ms` O(1) Prompt-Lookup + adaptive verify depth (`--dflash2-depth 5 --mtp-adaptive`).
+  - **EVO-X1 15-Task OpenCode Replay Benchmark:** `Strix-T2A-Colab + DFlash2 Q8_0 (d=5 Adaptive)` achieved **`46.27 tok/s`** overall avg decode (peak **`61.98 tok/s`** on long-context edits, **`103.58 s`** total wall time — **`-32.3%`** faster than Dec 7 MTP's `153.1 s`, `96.9%` prefix cache hit rate); `UD-Q4_K_XL + DFlash2 Q8_0 (d=4)` achieved **`37.21 tok/s`** overall (`114.98 s` wall, `-43%` faster than Dec 7 MTP's `202.6 s`).
+
 ## 2026-12-07
 
 ### Fixed

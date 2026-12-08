@@ -117,6 +117,10 @@ struct RuntimeOptions {
     std::string csv_svd_path;                 // strix_csv_svd.bin
     std::string mtp_gguf_path;                // optional override standalone MTP GGUF (empty = use embedded blk.40!)
     std::string engram_gguf_path;             // engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    std::string dflash2_gguf_path;            // optional DFlash2 block-diffusion drafter GGUF (B=8 parallel draft)
+    int32_t     dflash2_quant_mode   = 2;     // 0=BF16, 1=Q8_0, 2=Q4_K(big)+Q8_0(small) (fastest!)
+    bool        dflash2_full_lmhead  = false; // A/B toggle: full 248K Q6_K lm_head vs 16K Q4_K shortlist for DFlash2
+    int32_t     dflash2_depth        = 5;     // Max DFlash2 draft tokens verified per round (1..7, K = depth+1)
 
     // Tier 2 Optional Controls (disabled by default for strictly lossless Tier 1!)
     bool        use_bf16_deltanet_state = false;
