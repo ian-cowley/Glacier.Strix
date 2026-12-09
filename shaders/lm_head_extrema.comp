@@ -1,0 +1,252 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Two-Stage Chunk-Extrema Greedy LM Head + Full Logit Materialization (Direct FP32, Wave32):
+//   MODE == 0 (Stage 1): Each WG (128 threads = 4 warps) evaluates 64 vocab rows (16 rows/warp),
+//     writes logits[bi, row] cleanly (preserving stochastic T>0 / logprobs / golden parity), AND
+//     emits per-64-row chunk extrema (chunk_vals[bi, chunkId], chunk_ids[bi, chunkId]).
+//     Dispatch: gx = (V + 63) / 64, gy = 1, gz = 1, local_size_x = 128.
+//   MODE == 1 (Stage 2): 1 WG per batch item reduces n_chunks (e.g. 3880 -> 31 iters vs 970!)
+//     directly from L2-resident chunk extrema to argmax_out[b] and argmax_val[b] (smallest-index tie-break).
+//     Dispatch: gx = batch, gy = 1, gz = 1, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+layout(constant_id = 1) const uint QTYPE = 2u; // 2=Q6_K, 3=Q8_0
+layout(constant_id = 2) const uint MODE  = 0u; // 0=Stage1, 1=Stage2
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t logits_addr;
+    uint64_t chunk_vals_addr;
+    uint64_t chunk_ids_addr;
+    uint64_t out_ids_addr;
+    uint64_t out_vals_addr;
+    uint K;
+    uint N;
+    uint B;
+    uint n_chunks;
+} pc;
+
+shared float sChunkV[4][8];
+shared uint  sChunkI[4][8];
+shared float sVal[4];
+shared uint  sIdx[4];
+
+uint readU32FromU16(U16Buf W, uint u16off) {
+    return uint(W.d[u16off]) | (uint(W.d[u16off + 1u]) << 16);
+}
+
+vec4 unpackS8x4(uint v) {
+    int iv = int(v);
+    return vec4(
+        float(bitfieldExtract(iv, 0, 8)),
+        float(bitfieldExtract(iv, 8, 8)),
+        float(bitfieldExtract(iv, 16, 8)),
+        float(bitfieldExtract(iv, 24, 8))
+    );
+}
+
+vec4 unpackS8x4_u16(uint lo16, uint hi16) {
+    int w4 = int(lo16 | (hi16 << 16));
+    return vec4(
+        float(bitfieldExtract(w4, 0, 8)),
+        float(bitfieldExtract(w4, 8, 8)),
+        float(bitfieldExtract(w4, 16, 8)),
+        float(bitfieldExtract(w4, 24, 8))
+    );
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint warp = t >> 5;
+    uint lane = t & 31u;
+
+    if (MODE == 1u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.B) return;
+
+        F32Buf CVAL = F32Buf(pc.chunk_vals_addr);
+        U32Buf CIDX = U32Buf(pc.chunk_ids_addr);
+        uint base = b * pc.n_chunks;
+
+        float bestV = -3.402823466e+38;
+        uint  bestI = 0xFFFFFFFFu;
+        for (uint i = t; i < pc.n_chunks; i += 128u) {
+            float v  = CVAL.d[base + i];
+            uint  id = CIDX.d[base + i];
+            if (v > bestV || (v == bestV && id < bestI)) {
+                bestV = v;
+                bestI = id;
+            }
+        }
+
+        float sgMax = subgroupMax(bestV);
+        uint  sgCand = (bestV == sgMax) ? bestI : 0xFFFFFFFFu;
+        uint  sgIdx  = subgroupMin(sgCand);
+        if (lane == 0u) {
+            sVal[warp] = sgMax;
+            sIdx[warp] = sgIdx;
+        }
+        barrier();
+
+        if (t == 0u) {
+            float gMax = sVal[0];
+            uint  gIdx = sIdx[0];
+            for (uint w = 1u; w < 4u; w++) {
+                if (sVal[w] > gMax || (sVal[w] == gMax && sIdx[w] < gIdx)) {
+                    gMax = sVal[w];
+                    gIdx = sIdx[w];
+                }
+            }
+            U32Buf OIDS = U32Buf(pc.out_ids_addr);
+            F32Buf OVAL = F32Buf(pc.out_vals_addr);
+            OIDS.d[b] = gIdx;
+            OVAL.d[b] = gMax;
+        }
+        return;
+    }
+
+    // MODE == 0: Stage 1 (64 rows per WG -> 3880 chunks for V=248320)
+    uint chunkId = gl_WorkGroupID.x;
+    if (chunkId >= pc.n_chunks) return;
+
+    uint nb = pc.K >> 8;
+    uint nb32 = pc.K >> 5;
+    uint k4 = pc.K >> 2;
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+    F32Buf  LOG = F32Buf(pc.logits_addr);
+
+    float bestV[MAX_B];
+    uint  bestI[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+        bestV[bi] = -3.402823466e+38;
+        bestI[bi] = 0xFFFFFFFFu;
+    }
+
+    uint q16 = lane & 15u;
+    uint n = q16 >> 3;
+    uint lb4 = q16 & 7u;
+    uint lb16 = lb4 * 2u;
+    uint is = lb4 >> 2;
+
+    for (uint r = 0u; r < 16u; r++) {
+        uint row = chunkId * 64u + r * 4u + warp;
+        if (row < pc.N) {
+            float acc[MAX_B];
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) acc[bi] = 0.0;
+
+            if (QTYPE == 2u) {
+                U16Buf W = U16Buf(pc.w_addr + uint64_t(row) * uint64_t(nb) * 210ul);
+                for (uint blk = lane >> 4; blk < nb; blk += 2u) {
+                    uint bo16 = blk * 105u;
+                    float wd = unpackHalf2x16(uint(W.d[bo16 + 104u])).x;
+                    uint ql0 = readU32FromU16(W, bo16 + n * 32u + lb16);
+                    uint ql1 = readU32FromU16(W, bo16 + n * 32u + 16u + lb16);
+                    uint qhw = readU32FromU16(W, bo16 + 64u + n * 16u + lb16);
+                    uint scWord0 = readU32FromU16(W, bo16 + 96u + n * 4u);
+                    uint scWord1 = readU32FromU16(W, bo16 + 98u + n * 4u);
+                    float sc0 = wd * float(bitfieldExtract(int(scWord0), int(is * 8u), 8));
+                    float sc2 = wd * float(bitfieldExtract(int(scWord0), int((is + 2u) * 8u), 8));
+                    float sc4 = wd * float(bitfieldExtract(int(scWord1), int(is * 8u), 8));
+                    float sc6 = wd * float(bitfieldExtract(int(scWord1), int((is + 2u) * 8u), 8));
+                    uint v0 = (ql0 & 0x0F0F0F0Fu) | ((qhw & 0x03030303u) << 4);
+                    uint v1 = (ql1 & 0x0F0F0F0Fu) | (((qhw >> 2) & 0x03030303u) << 4);
+                    uint v2 = ((ql0 >> 4) & 0x0F0F0F0Fu) | (((qhw >> 4) & 0x03030303u) << 4);
+                    uint v3 = ((ql1 >> 4) & 0x0F0F0F0Fu) | (((qhw >> 6) & 0x03030303u) << 4);
+                    v0 = ((v0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    v1 = ((v1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    v2 = ((v2 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    v3 = ((v3 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    vec4 wf0 = unpackS8x4(v0) * sc0;
+                    vec4 wf1 = unpackS8x4(v1) * sc2;
+                    vec4 wf2 = unpackS8x4(v2) * sc4;
+                    vec4 wf3 = unpackS8x4(v3) * sc6;
+                    uint xoff = (blk * 8u + n * 4u) * 8u + lb4;
+                    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                        if (bi < pc.B) {
+                            uint xb = bi * k4 + xoff;
+                            acc[bi] += dot(wf0, X4.d[xb + 0u])
+                                     + dot(wf1, X4.d[xb + 8u])
+                                     + dot(wf2, X4.d[xb + 16u])
+                                     + dot(wf3, X4.d[xb + 24u]);
+                        }
+                    }
+                }
+            } else {
+                uint64_t rowAddr = pc.w_addr + uint64_t(row) * uint64_t(nb32) * 34ul;
+                U16Buf W = U16Buf(rowAddr);
+                for (uint blk = lane; blk < nb32; blk += 32u) {
+                    uint bo = blk * 17u;
+                    float wd = unpackHalf2x16(uint(W.d[bo])).x;
+                    u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 1u)  * 2ul).d[0];
+                    u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 5u)  * 2ul).d[0];
+                    u16vec4 v2 = U16x4Buf(rowAddr + uint64_t(bo + 9u)  * 2ul).d[0];
+                    u16vec4 v3 = U16x4Buf(rowAddr + uint64_t(bo + 13u) * 2ul).d[0];
+                    uint xoff = blk * 8u;
+                    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                        if (bi < pc.B) {
+                            uint xb = bi * k4 + xoff;
+                            float s = dot(unpackS8x4_u16(uint(v0.x), uint(v0.y)), X4.d[xb + 0u])
+                                    + dot(unpackS8x4_u16(uint(v0.z), uint(v0.w)), X4.d[xb + 1u])
+                                    + dot(unpackS8x4_u16(uint(v1.x), uint(v1.y)), X4.d[xb + 2u])
+                                    + dot(unpackS8x4_u16(uint(v1.z), uint(v1.w)), X4.d[xb + 3u])
+                                    + dot(unpackS8x4_u16(uint(v2.x), uint(v2.y)), X4.d[xb + 4u])
+                                    + dot(unpackS8x4_u16(uint(v2.z), uint(v2.w)), X4.d[xb + 5u])
+                                    + dot(unpackS8x4_u16(uint(v3.x), uint(v3.y)), X4.d[xb + 6u])
+                                    + dot(unpackS8x4_u16(uint(v3.z), uint(v3.w)), X4.d[xb + 7u]);
+                            acc[bi] = fma(wd, s, acc[bi]);
+                        }
+                    }
+                }
+            }
+
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+                if (bi < pc.B) {
+                    float s = subgroupAdd(acc[bi]);
+                    if (lane == 0u) {
+                        LOG.d[bi * pc.N + row] = s;
+                        if (s > bestV[bi] || (s == bestV[bi] && row < bestI[bi])) {
+                            bestV[bi] = s;
+                            bestI[bi] = row;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+            sChunkV[warp][bi] = bestV[bi];
+            sChunkI[warp][bi] = bestI[bi];
+        }
+    }
+    barrier();
+
+    if (t < pc.B) {
+        float gV = sChunkV[0][t];
+        uint  gI = sChunkI[0][t];
+        for (uint w = 1u; w < 4u; w++) {
+            if (sChunkV[w][t] > gV || (sChunkV[w][t] == gV && sChunkI[w][t] < gI)) {
+                gV = sChunkV[w][t];
+                gI = sChunkI[w][t];
+            }
+        }
+        F32Buf CVAL = F32Buf(pc.chunk_vals_addr);
+        U32Buf CIDX = U32Buf(pc.chunk_ids_addr);
+        CVAL.d[t * pc.n_chunks + chunkId] = gV;
+        CIDX.d[t * pc.n_chunks + chunkId] = gI;
+    }
+}

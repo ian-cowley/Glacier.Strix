@@ -823,7 +823,9 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                        opts_.adaptive_k_threshold,
                        opts_.adaptive_k_min,
                        is_tree_verify ? opts_.moe_spec_budget : 0);
-    rt_.cmd_barrier_compute(cb);
+    if (!vk_.shared_overlap_enabled()) {
+        rt_.cmd_barrier_compute(cb);
+    }
     vk_.cmd_moe_ffn(cb, lw, sc, cfg, batch);
     rt_.cmd_barrier_compute(cb);
 
@@ -872,10 +874,7 @@ void Qwen4Runner::record_prerecorded_single_cb() {
         rt_.cmd_barrier_compute(cb);
 
         if (include_lm_head) {
-            vk_.cmd_lm_head_full(cb, weights_.output, sc, cfg, 1);
-            rt_.cmd_barrier_compute(cb);
-            vk_.cmd_argmax(cb, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), 1,
-                           sc.argmax_out.bda, sc.argmax_val.bda);
+            vk_.cmd_lm_head_and_argmax(cb, weights_.output, sc, cfg, 1);
         }
 
         rt_.cmd_barrier_host_read(cb);
@@ -904,10 +903,7 @@ void Qwen4Runner::record_prerecorded_single_cb() {
                        static_cast<uint32_t>(cfg.d_model), static_cast<uint32_t>(cfg.hc_count),
                        static_cast<uint32_t>(cfg.hc_low_rank), cfg.rms_eps, k_nodes, false);
         rt_.cmd_barrier_compute(cb);
-        vk_.cmd_lm_head_full(cb, weights_.output, sc, cfg, k_nodes);
-        rt_.cmd_barrier_compute(cb);
-        vk_.cmd_argmax(cb, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), k_nodes,
-                       sc.argmax_out.bda, sc.argmax_val.bda);
+        vk_.cmd_lm_head_and_argmax(cb, weights_.output, sc, cfg, k_nodes);
         rt_.cmd_barrier_host_read(cb);
         rt_.end_cmd(cb);
     };
@@ -998,10 +994,7 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
                            cfg.rms_eps, 1, /*has_inject=*/false);
             rt_.cmd_barrier_compute(work_cb_);
 
-            vk_.cmd_lm_head_full(work_cb_, weights_.output, sc, cfg, 1);
-            rt_.cmd_barrier_compute(work_cb_);
-            vk_.cmd_argmax(work_cb_, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), 1,
-                           sc.argmax_out.bda, sc.argmax_val.bda);
+            vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, 1);
         }
 
         rt_.cmd_barrier_host_read(work_cb_);
@@ -1083,10 +1076,7 @@ int32_t Qwen4Runner::forward_single(int32_t token_id, int32_t pos, float* out_lo
                        static_cast<uint32_t>(cfg.hc_low_rank), cfg.rms_eps, 1, false);
         rt_.cmd_barrier_compute(work_cb_);
         if (compute_full_lmhead) {
-            vk_.cmd_lm_head_full(work_cb_, weights_.output, sc, cfg, 1);
-            rt_.cmd_barrier_compute(work_cb_);
-            vk_.cmd_argmax(work_cb_, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), 1,
-                           sc.argmax_out.bda, sc.argmax_val.bda);
+            vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, 1);
         }
         rt_.cmd_barrier_host_read(work_cb_);
         rt_.end_cmd(work_cb_);
@@ -1199,10 +1189,7 @@ bool Qwen4Runner::forward_verify_tree(const int32_t* tokens,
     rt_.cmd_barrier_compute(work_cb_);
 
     if (compute_full_lmhead) {
-        vk_.cmd_lm_head_full(work_cb_, weights_.output, sc, cfg, static_cast<uint32_t>(n_nodes));
-        rt_.cmd_barrier_compute(work_cb_);
-        vk_.cmd_argmax(work_cb_, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size),
-                       static_cast<uint32_t>(n_nodes), sc.argmax_out.bda, sc.argmax_val.bda);
+        vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, static_cast<uint32_t>(n_nodes));
     }
 
     rt_.cmd_barrier_host_read(work_cb_);
@@ -1398,11 +1385,10 @@ bool Qwen4Runner::mtp_draft_step(int32_t token_id,
                            sc.argmax_out.bda, sc.argmax_val.bda);
         }
     } else if (!use_shortlist) {
-        vk_.cmd_lm_head_full(work_cb_, weights_.output, sc, cfg, 1);
         if (!out_top2 && !out_top1_prob) {
-            rt_.cmd_barrier_compute(work_cb_);
-            vk_.cmd_argmax(work_cb_, sc.logits.bda, static_cast<uint32_t>(cfg.vocab_size), 1,
-                           sc.argmax_out.bda, sc.argmax_val.bda);
+            vk_.cmd_lm_head_and_argmax(work_cb_, weights_.output, sc, cfg, 1);
+        } else {
+            vk_.cmd_lm_head_full(work_cb_, weights_.output, sc, cfg, 1);
         }
     }
 
