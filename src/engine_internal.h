@@ -345,13 +345,21 @@ struct MtpStats {
     double  verify_ms       = 0.0;
     double  commit_ms       = 0.0;
 
-    // Breakdown between O(1) Prompt-Lookup rounds and Embedded blk.40 MTP rounds
+    // Breakdown between O(1) Prompt-Lookup rounds and neural (DFlash2 + blk.40 MTP) rounds
     int64_t lookup_rounds   = 0;
     int64_t lookup_drafted  = 0;
     int64_t lookup_accepted = 0;
     int64_t mtp_rounds      = 0;
     int64_t mtp_drafted     = 0;
     int64_t mtp_accepted    = 0;
+    int64_t dflash_rounds   = 0;
+    int64_t dflash_drafted  = 0;
+    int64_t dflash_accepted = 0;
+    int64_t dflash_emitted  = 0;
+    int64_t blk40_rounds    = 0;
+    int64_t blk40_drafted   = 0;
+    int64_t blk40_accepted  = 0;
+    int64_t blk40_emitted   = 0;
 
     double accept_rate() const {
         return drafted_tokens > 0 ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens) : 0.0;
@@ -367,6 +375,74 @@ struct MtpStats {
     }
 };
 
+struct HybridDrafterRouter {
+    enum class State : int32_t {
+        Probation    = 0, // pos < long_ctx, probing DFlash2 up to kProbationPasses (8)
+        LockedDFlash = 1, // passed probation (>= 2.50 emitted_tokens/pass)
+        SwitchedMtp  = 2  // failed probation (< 2.50) or pos >= long_ctx
+    };
+
+    static constexpr int32_t kProbationPasses = 8;
+    static constexpr double  kLockThreshold   = 2.50;
+
+    bool    enabled  = false;
+    int32_t long_ctx = 8192;
+    State   state    = State::Probation;
+    int32_t passes   = 0;
+    int64_t emitted  = 0;
+
+    void configure(bool on, int32_t max_pos = 8192) {
+        enabled  = on;
+        long_ctx = std::max<int32_t>(0, max_pos);
+        reset_turn();
+    }
+
+    void reset_turn() {
+        state   = State::Probation;
+        passes  = 0;
+        emitted = 0;
+    }
+
+    bool should_use_dflash2(int32_t pos, bool has_dflash2, bool can_mtp) {
+        if (!has_dflash2) return false;
+        if (!enabled) return true;
+        if (pos >= long_ctx) {
+            if (can_mtp) {
+                state = State::SwitchedMtp;
+                return false;
+            }
+            return true;
+        }
+        if (state == State::SwitchedMtp && can_mtp) {
+            return false;
+        }
+        return true;
+    }
+
+    void record_dflash2_pass(int32_t n_emitted, bool can_mtp) {
+        if (!enabled || state != State::Probation) return;
+        ++passes;
+        emitted += n_emitted;
+        if (passes >= kProbationPasses) {
+            const double mean_emitted = static_cast<double>(emitted) / static_cast<double>(passes);
+            if (mean_emitted < kLockThreshold && can_mtp) {
+                state = State::SwitchedMtp;
+            } else {
+                state = State::LockedDFlash;
+            }
+        }
+    }
+
+    const char* state_name() const {
+        switch (state) {
+            case State::Probation:    return "probation";
+            case State::LockedDFlash: return "locked_dflash2";
+            case State::SwitchedMtp:  return "switched_mtp";
+        }
+        return "unknown";
+    }
+};
+
 class MtpSpeculator {
 public:
     explicit MtpSpeculator(Qwen4Runner* runner) : runner_(runner) {}
@@ -375,8 +451,10 @@ public:
         stats_              = {};
         ema_accept_         = 0.55f;
         cur_depth_          = 0;
+        cur_dflash_depth_   = 0;
         lookup_miss_streak_ = 0;
         lookup_hit_streak_  = 0;
+        hybrid_router_.reset_turn();
     }
     const MtpStats& stats() const { return stats_; }
 
@@ -386,6 +464,13 @@ public:
     }
     bool    adaptive_depth() const { return adaptive_depth_; }
     int32_t current_depth() const { return cur_depth_; }
+
+    void set_hybrid_router(bool enabled, int32_t long_ctx = 8192) {
+        hybrid_router_.configure(enabled, long_ctx);
+    }
+    bool    hybrid_router_enabled() const { return hybrid_router_.enabled; }
+    int32_t drafter_long_ctx() const { return hybrid_router_.long_ctx; }
+    const HybridDrafterRouter& hybrid_router() const { return hybrid_router_; }
 
     // Hybrid Prompt-Lookup controls (100% strictly lossless; verified through full trunk K=4..8 CB!)
     void set_prompt_lookup(bool enabled, int32_t max_draft = 6, int32_t min_draft = 3) {
@@ -425,6 +510,7 @@ private:
                          const float* draft_probs,
                          int32_t depth,
                          bool is_lookup,
+                         bool is_dflash2,
                          double draft_ms,
                          const strix_gen_params_t& gen,
                          uint64_t* rng_state,
@@ -447,18 +533,20 @@ private:
                        int32_t max_out,
                        float* out_first_logits);
 
-    Qwen4Runner*      runner_                = nullptr;
-    MtpStats          stats_{};
-    bool              adaptive_depth_        = false;
-    int32_t           max_depth_             = 4;
-    int32_t           cur_depth_             = 0;
-    float             ema_accept_            = 0.55f;
-    bool              prompt_lookup_enabled_ = false;
-    int32_t           lookup_max_            = 6;
-    int32_t           lookup_min_            = 3;
-    int32_t           lookup_miss_streak_    = 0;
-    int32_t           lookup_hit_streak_     = 0;
-    PromptLookupIndex lookup_idx_{};
+    Qwen4Runner*        runner_                = nullptr;
+    MtpStats            stats_{};
+    bool                adaptive_depth_        = false;
+    int32_t             max_depth_             = 4;
+    int32_t             cur_depth_             = 0;
+    int32_t             cur_dflash_depth_      = 0;
+    float               ema_accept_            = 0.55f;
+    bool                prompt_lookup_enabled_ = false;
+    int32_t             lookup_max_            = 6;
+    int32_t             lookup_min_            = 3;
+    int32_t             lookup_miss_streak_    = 0;
+    int32_t             lookup_hit_streak_     = 0;
+    PromptLookupIndex   lookup_idx_{};
+    HybridDrafterRouter hybrid_router_{};
 };
 
 // High-level facade wrapping Qwen4Runner + MtpSpeculator (backing strix_engine_t in strix_c_api.cpp)

@@ -206,13 +206,19 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                 }
                 const float ones[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
                 return verify_chain(cur_token, pos, draft_toks, ones, n_draft,
-                                    /*is_lookup=*/true, tl1 - tl0, gen, rng_state, out_tokens, out_first_logits);
+                                    /*is_lookup=*/true, /*is_dflash2=*/false, tl1 - tl0, gen, rng_state,
+                                    out_tokens, out_first_logits);
             }
         }
     }
 
     // 2. DFlash2 parallel block-diffusion drafter (B=8 -> up to 7 parallel draft tokens in ONE pass!)
-    if (runner_->dflash2().valid() && max_out > 1) {
+    //    When --hybrid-router is enabled:
+    //      - pos >= drafter_long_ctx routes directly to blk.40 MTP
+    //      - pos <  drafter_long_ctx runs an 8-pass probation and switches to blk.40 MTP if emitted/pass < 2.50
+    const bool can_mtp = (opts.use_mtp && runner_->weights().has_mtp_layer);
+    const bool try_dflash2 = hybrid_router_.should_use_dflash2(pos, runner_->dflash2().valid(), can_mtp);
+    if (try_dflash2 && max_out > 1) {
         const int32_t seq_cap = std::max<int32_t>(0, cfg.max_seq_len - pos - 1);
         const int32_t max_d   = std::min<int32_t>({runner_->dflash2().n_draft_tokens(),
                                                    opts.dflash2_depth,
@@ -221,8 +227,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
                                                    seq_cap});
         int32_t depth = max_d;
         if (adaptive_depth_) {
-            if (cur_depth_ <= 0) cur_depth_ = std::min<int32_t>(max_d, 3);
-            depth = std::clamp<int32_t>(cur_depth_, 2, std::max<int32_t>(2, max_d));
+            if (cur_dflash_depth_ <= 0) cur_dflash_depth_ = std::min<int32_t>(max_d, 3);
+            depth = std::clamp<int32_t>(cur_dflash_depth_, 2, std::max<int32_t>(2, max_d));
             depth = std::min<int32_t>(depth, max_d);
         }
         if (depth >= 1) {
@@ -241,7 +247,8 @@ int32_t MtpSpeculator::step(int32_t cur_token,
             const double t1 = now_ms();
             if (ok) {
                 return verify_chain(cur_token, pos, draft_toks, /*draft_probs=*/nullptr, depth,
-                                    /*is_lookup=*/false, t1 - t0, gen, rng_state, out_tokens, out_first_logits);
+                                    /*is_lookup=*/false, /*is_dflash2=*/true, t1 - t0, gen, rng_state,
+                                    out_tokens, out_first_logits);
             }
         }
     }
@@ -271,6 +278,7 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
                                     const float* draft_probs,
                                     int32_t depth,
                                     bool is_lookup,
+                                    bool is_dflash2,
                                     double draft_ms,
                                     const strix_gen_params_t& gen,
                                     uint64_t* rng_state,
@@ -393,22 +401,36 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
         stats_.mtp_drafted  += depth;
         stats_.mtp_accepted += n_draft_accepted;
 
-        // Adaptive depth controller (MTP 1..4 OR DFlash2 2..dflash2_depth)
+        if (is_dflash2) {
+            stats_.dflash_rounds   += 1;
+            stats_.dflash_drafted  += depth;
+            stats_.dflash_accepted += n_draft_accepted;
+            stats_.dflash_emitted  += n_emitted;
+            const bool can_mtp = (runner_->options().use_mtp && runner_->weights().has_mtp_layer);
+            hybrid_router_.record_dflash2_pass(n_emitted, can_mtp);
+        } else {
+            stats_.blk40_rounds   += 1;
+            stats_.blk40_drafted  += depth;
+            stats_.blk40_accepted += n_draft_accepted;
+            stats_.blk40_emitted  += n_emitted;
+        }
+
+        // Adaptive depth controller (DFlash2 2..dflash2_depth OR blk.40 MTP 1..max_depth_)
         if (adaptive_depth_) {
             const float round_acc = static_cast<float>(n_draft_accepted) / static_cast<float>(depth);
             ema_accept_ = 0.70f * ema_accept_ + 0.30f * round_acc;
-            if (runner_->dflash2().valid()) {
+            if (is_dflash2) {
                 const int32_t cap = std::clamp<int32_t>(runner_->options().dflash2_depth, 2, 7);
                 if (n_draft_accepted == depth && ema_accept_ >= 0.72f) {
-                    cur_depth_ = std::min<int32_t>(cap, cur_depth_ + 1);
+                    cur_dflash_depth_ = std::min<int32_t>(cap, cur_dflash_depth_ + 1);
                 } else if (ema_accept_ >= 0.80f) {
-                    cur_depth_ = std::min<int32_t>(cap, std::max<int32_t>(cur_depth_, 4));
+                    cur_dflash_depth_ = std::min<int32_t>(cap, std::max<int32_t>(cur_dflash_depth_, 4));
                 } else if (ema_accept_ < 0.42f) {
-                    cur_depth_ = 2;
-                } else if (ema_accept_ < 0.62f && cur_depth_ > 3) {
-                    cur_depth_ = 3;
-                } else if (ema_accept_ >= 0.55f && cur_depth_ < 3) {
-                    cur_depth_ = 3;
+                    cur_dflash_depth_ = 2;
+                } else if (ema_accept_ < 0.62f && cur_dflash_depth_ > 3) {
+                    cur_dflash_depth_ = 3;
+                } else if (ema_accept_ >= 0.55f && cur_dflash_depth_ < 3) {
+                    cur_dflash_depth_ = 3;
                 }
             } else {
                 if (n_draft_accepted == depth && ema_accept_ >= 0.78f) {
@@ -441,9 +463,9 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
     const auto& cfg  = runner_->config();
     const auto& opts = runner_->options();
     if (cur_depth_ <= 0) {
-        cur_depth_ = std::clamp<int32_t>(opts.mtp_depth, 1, 4);
+        cur_depth_ = std::clamp<int32_t>(opts.mtp_depth, 1, max_depth_);
     }
-    const int32_t req_depth = adaptive_depth_ ? cur_depth_ : opts.mtp_depth;
+    const int32_t req_depth = adaptive_depth_ ? std::clamp<int32_t>(cur_depth_, 1, max_depth_) : opts.mtp_depth;
     const int32_t depth = std::clamp<int32_t>(req_depth, 1, std::min<int32_t>(cfg.max_verify_k - 1, max_out - 1));
 
     int32_t draft_toks[8] = {};
@@ -481,7 +503,8 @@ int32_t MtpSpeculator::step_chain(int32_t cur_token,
     }
 
     return verify_chain(cur_token, pos, draft_toks, draft_p, actual_depth,
-                        /*is_lookup=*/false, t1 - t0, gen, rng_state, out_tokens, out_first_logits);
+                        /*is_lookup=*/false, /*is_dflash2=*/false, t1 - t0, gen, rng_state,
+                        out_tokens, out_first_logits);
 }
 
 int32_t MtpSpeculator::step_tree5(int32_t cur_token,
@@ -578,6 +601,10 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
     stats_.mtp_rounds      += 1;
     stats_.mtp_drafted     += 2;
     stats_.mtp_accepted    += (n_commit - 1);
+    stats_.blk40_rounds    += 1;
+    stats_.blk40_drafted   += 2;
+    stats_.blk40_accepted  += (n_commit - 1);
+    stats_.blk40_emitted   += n_emitted;
     stats_.draft_ms        += (t1 - t0);
     stats_.verify_ms       += (t2 - t1);
     stats_.commit_ms       += (t3 - t2);

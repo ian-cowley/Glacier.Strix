@@ -45,23 +45,76 @@ std::string trim_ws(const std::string& s) {
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '\"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            switch (c) {
+                case '\"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b";  break;
+                case '\f': out += "\\f";  break;
+                case '\n': out += "\\n";  break;
+                case '\r': out += "\\r";  break;
+                case '\t': out += "\\t";  break;
+                default:
+                    if (c < 0x20u) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+            }
+            ++i;
+        } else if (c >= 0xC2u && c <= 0xDFu && i + 1 < n) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                out.push_back(static_cast<char>(c));
+                out.push_back(static_cast<char>(c1));
+                i += 2;
+            } else {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
+        } else if (c >= 0xE0u && c <= 0xEFu && i + 2 < n) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            const bool ok1 = (c1 & 0xC0u) == 0x80u &&
+                             !(c == 0xE0u && c1 < 0xA0u) &&
+                             !(c == 0xEDu && c1 >= 0xA0u);
+            const bool ok2 = (c2 & 0xC0u) == 0x80u;
+            if (ok1 && ok2) {
+                out.push_back(static_cast<char>(c));
+                out.push_back(static_cast<char>(c1));
+                out.push_back(static_cast<char>(c2));
+                i += 3;
+            } else {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
+        } else if (c >= 0xF0u && c <= 0xF4u && i + 3 < n) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+            const bool ok1 = (c1 & 0xC0u) == 0x80u &&
+                             !(c == 0xF0u && c1 < 0x90u) &&
+                             !(c == 0xF4u && c1 > 0x8Fu);
+            const bool ok2 = (c2 & 0xC0u) == 0x80u;
+            const bool ok3 = (c3 & 0xC0u) == 0x80u;
+            if (ok1 && ok2 && ok3) {
+                out.push_back(static_cast<char>(c));
+                out.push_back(static_cast<char>(c1));
+                out.push_back(static_cast<char>(c2));
+                out.push_back(static_cast<char>(c3));
+                i += 4;
+            } else {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
         }
     }
     return out;
@@ -888,6 +941,7 @@ int main(int argc, char** argv) {
     bool prefix_cache = true;
     bool mtp_adaptive = false;
     int  prompt_lookup_flag = -1; // -1 = auto (ON by default when use_mtp=true), 0 = OFF, 1 = ON
+    int  hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t lookup_max = 6;
 
     strix::RuntimeOptions opts{};
@@ -895,6 +949,14 @@ int main(int argc, char** argv) {
     opts.max_batch   = 512;
     opts.use_mtp     = true;
     opts.mtp_depth   = 2;
+    if (const char* e = std::getenv("STRIX_HYBRID_ROUTER")) {
+        hybrid_router_flag = (std::atoi(e) != 0) ? 1 : 0;
+        if (hybrid_router_flag == 1) opts.use_mtp = true;
+    }
+    if (const char* e = std::getenv("STRIX_DRAFTER_LONG_CTX")) {
+        const int32_t v = std::atoi(e);
+        if (v > 0) opts.drafter_long_ctx = v;
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -912,6 +974,9 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-q4k")            opts.dflash2_quant_mode = 2;
         else if (a == "--dflash2-full-lmhead")    opts.dflash2_full_lmhead = true;
         else if (a == "--dflash2-depth")          opts.dflash2_depth = std::clamp(std::atoi(next_val().c_str()), 1, 7);
+        else if (a == "--hybrid-router")          { hybrid_router_flag = 1; opts.use_mtp = true; }
+        else if (a == "--no-hybrid-router")       hybrid_router_flag = 0;
+        else if (a == "--drafter-long-ctx")       opts.drafter_long_ctx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--shortlist")              opts.shortlist_path = next_val();
         else if (a == "--csv-svd")                opts.csv_svd_path = next_val();
         else if (a == "--shader-dir")             opts.shader_dir = next_val();
@@ -960,6 +1025,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[strix-serve] INIT FAILED: %s\n", err.c_str());
         return 1;
     }
+    const bool both_drafters = engine.runner.dflash2().valid() && opts.use_mtp && engine.runner.weights().has_mtp_layer;
+    opts.hybrid_router = (hybrid_router_flag >= 0) ? (hybrid_router_flag != 0) : both_drafters;
+    engine.speculator.set_hybrid_router(opts.hybrid_router, opts.drafter_long_ctx);
 
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     int optval = 1;
@@ -974,7 +1042,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d), PrefixCache=%s, Hadamard=%s)\n",
+    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d), HybridRouter=%s(long_ctx=%d), PrefixCache=%s, Hadamard=%s)\n",
                 host.c_str(), port,
                 opts.use_int8_kv ? "INT8" : "FP16",
                 engine.runner.config().max_batch,
@@ -983,6 +1051,8 @@ int main(int argc, char** argv) {
                 engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",
                 engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF",
                 engine.speculator.lookup_max(),
+                engine.speculator.hybrid_router_enabled() ? "ON" : "OFF",
+                engine.speculator.drafter_long_ctx(),
                 prefix_cache ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF");
     std::fflush(stdout);
@@ -1143,7 +1213,10 @@ int main(int argc, char** argv) {
 
                     void flush_utf8_tail() {
                         if (!utf8_pending.empty()) {
-                            emit_raw_chunk(utf8_pending);
+                            const size_t rem = trailing_incomplete_utf8_len(utf8_pending);
+                            if (rem < utf8_pending.size()) {
+                                emit_raw_chunk(utf8_pending.substr(0, utf8_pending.size() - rem));
+                            }
                             utf8_pending.clear();
                         }
                     }
@@ -1267,7 +1340,7 @@ int main(int argc, char** argv) {
                 const double cache_pct = (metrics.prompt_tokens > 0)
                     ? (100.0 * static_cast<double>(cache_n) / static_cast<double>(metrics.prompt_tokens))
                     : 0.0;
-                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) finish=%s\n",
+                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s finish=%s\n",
                             static_cast<unsigned long long>(req_seq),
                             metrics.prompt_tokens, cache_n, cache_pct,
                             metrics.prefill_tok_per_sec,
@@ -1275,6 +1348,9 @@ int main(int argc, char** argv) {
                             metrics.prefill_ms,
                             static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
                             static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                            static_cast<long long>(st.dflash_rounds), static_cast<long long>(st.dflash_accepted), static_cast<long long>(st.dflash_drafted),
+                            static_cast<long long>(st.blk40_rounds), static_cast<long long>(st.blk40_accepted), static_cast<long long>(st.blk40_drafted),
+                            engine.speculator.hybrid_router().state_name(),
                             finish_reason.c_str());
                 std::fflush(stdout);
             } else {
@@ -1285,10 +1361,20 @@ int main(int argc, char** argv) {
                     return 0;
                 };
                 engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+                const size_t rem_utf8 = trailing_incomplete_utf8_len(full_text);
+                if (rem_utf8 > 0 && rem_utf8 <= full_text.size()) {
+                    full_text.resize(full_text.size() - rem_utf8);
+                }
                 const int32_t cache_n  = engine.last_cache_n;
                 const int32_t prompt_n = std::max<int32_t>(0, metrics.prompt_tokens - cache_n);
 
                 auto parsed = parse_qwen4_response(full_text, tools.param_types, req_seq);
+                if (const size_t rem_c = trailing_incomplete_utf8_len(parsed.content); rem_c > 0 && rem_c <= parsed.content.size()) {
+                    parsed.content.resize(parsed.content.size() - rem_c);
+                }
+                if (const size_t rem_r = trailing_incomplete_utf8_len(parsed.reasoning_content); rem_r > 0 && rem_r <= parsed.reasoning_content.size()) {
+                    parsed.reasoning_content.resize(parsed.reasoning_content.size() - rem_r);
+                }
 
                 std::ostringstream js;
                 js << "{\"id\":\"" << req_id << "\",\"object\":\"chat.completion\",\"created\":" << created_ts
@@ -1336,7 +1422,7 @@ int main(int argc, char** argv) {
                 const double cache_pct = (metrics.prompt_tokens > 0)
                     ? (100.0 * static_cast<double>(cache_n) / static_cast<double>(metrics.prompt_tokens))
                     : 0.0;
-                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) finish=%s\n",
+                std::printf("[strix-serve] req#%llu prompt=%d cache=%d (%.1f%%) pp=%.1f t/s gen=%d tg=%.1f t/s ttft=%.0fms lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s finish=%s\n",
                             static_cast<unsigned long long>(req_seq),
                             metrics.prompt_tokens, cache_n, cache_pct,
                             metrics.prefill_tok_per_sec,
@@ -1344,6 +1430,9 @@ int main(int argc, char** argv) {
                             metrics.prefill_ms,
                             static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
                             static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                            static_cast<long long>(st.dflash_rounds), static_cast<long long>(st.dflash_accepted), static_cast<long long>(st.dflash_drafted),
+                            static_cast<long long>(st.blk40_rounds), static_cast<long long>(st.blk40_accepted), static_cast<long long>(st.blk40_drafted),
+                            engine.speculator.hybrid_router().state_name(),
                             finish_reason.c_str());
                 std::fflush(stdout);
             }

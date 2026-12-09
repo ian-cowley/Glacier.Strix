@@ -121,6 +121,8 @@ struct RuntimeOptions {
     int32_t     dflash2_quant_mode   = 2;     // 0=BF16, 1=Q8_0, 2=Q4_K(big)+Q8_0(small) (fastest!)
     bool        dflash2_full_lmhead  = false; // A/B toggle: full 248K Q6_K lm_head vs 16K Q4_K shortlist for DFlash2
     int32_t     dflash2_depth        = 5;     // Max DFlash2 draft tokens verified per round (1..7, K = depth+1)
+    bool        hybrid_router        = false; // Safe-Fallback Hybrid Drafter Router (DFlash2 <-> blk.40 MTP)
+    int32_t     drafter_long_ctx     = 8192;  // pos >= drafter_long_ctx routes directly to blk.40 MTP
 
     // Tier 2 Optional Controls (disabled by default for strictly lossless Tier 1!)
     bool        use_bf16_deltanet_state = false;

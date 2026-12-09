@@ -117,6 +117,9 @@ void print_usage(const char* prog) {
         "  --dflash2 <path>       Enable DFlash2 block-diffusion drafter GGUF (B=8 parallel draft)\n"
         "  --dflash2-bf16         Keep DFlash2 weights in BF16 (disable on-the-fly Q8_0 quant)\n"
         "  --dflash2-full-lmhead  Use full 248K Q6_K lm_head for DFlash2 instead of 16K shortlist\n"
+        "  --hybrid-router        Enable Safe-Fallback Hybrid Drafter Router (ON by default when DFlash2+MTP loaded)\n"
+        "  --no-hybrid-router     Disable Hybrid Drafter Router (stay on DFlash2)\n"
+        "  --drafter-long-ctx <N> Route pos >= N directly to blk.40 MTP (default: 8192)\n"
         "  --shortlist <path>     16K Q4_K shortlist sidecar (.bin)\n"
         "  --csv-svd <path>       CSV-SVD exact verify sidecar (.bin)\n"
         "  --shader-dir <dir>     SPIR-V shader directory\n"
@@ -163,6 +166,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> needle_ctxs;
     bool mtp_adaptive = false;
     int  prompt_lookup_flag = -1; // -1 = auto (ON when use_mtp=true), 0 = force OFF, 1 = force ON
+    int  hybrid_router_flag = -1; // -1 = auto (ON when both DFlash2 and MTP loaded), 0 = OFF, 1 = ON
     int32_t lookup_max = 6;
     int32_t max_tokens = 128;
 
@@ -171,6 +175,14 @@ int main(int argc, char** argv) {
     opts.max_batch   = 512;
     opts.use_mtp     = true;
     opts.mtp_depth   = 2;
+    if (const char* e = std::getenv("STRIX_HYBRID_ROUTER")) {
+        hybrid_router_flag = (std::atoi(e) != 0) ? 1 : 0;
+        if (hybrid_router_flag == 1) opts.use_mtp = true;
+    }
+    if (const char* e = std::getenv("STRIX_DRAFTER_LONG_CTX")) {
+        const int32_t v = std::atoi(e);
+        if (v > 0) opts.drafter_long_ctx = v;
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -188,6 +200,9 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-q4k")             opts.dflash2_quant_mode = 2;
         else if (a == "--dflash2-full-lmhead")     opts.dflash2_full_lmhead = true;
         else if (a == "--dflash2-depth")           opts.dflash2_depth = std::clamp(std::atoi(next_val().c_str()), 1, 7);
+        else if (a == "--hybrid-router")           { hybrid_router_flag = 1; opts.use_mtp = true; }
+        else if (a == "--no-hybrid-router")        hybrid_router_flag = 0;
+        else if (a == "--drafter-long-ctx")        opts.drafter_long_ctx = std::max(0, std::atoi(next_val().c_str()));
         else if (a == "--shortlist")               opts.shortlist_path = next_val();
         else if (a == "--csv-svd")                 opts.csv_svd_path = next_val();
         else if (a == "--shader-dir")              opts.shader_dir = next_val();
@@ -264,10 +279,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[strix-bench] INIT FAILED: %s\n", err.c_str());
         return 1;
     }
+    const bool both_drafters = engine.runner.dflash2().valid() && opts.use_mtp && engine.runner.weights().has_mtp_layer;
+    opts.hybrid_router = (hybrid_router_flag >= 0) ? (hybrid_router_flag != 0) : both_drafters;
+    engine.speculator.set_hybrid_router(opts.hybrid_router, opts.drafter_long_ctx);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     const double weight_gib = static_cast<double>(engine.runner.weights().weight_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
     const double state_gib  = static_cast<double>(engine.runner.scratch().state_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
-    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | KV=%s | Batch=%d | Ctx=%d | UMA=%.2f GiB (W=%.2f + S=%.2f) | PLE=%s | Shortlist=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d)\n",
+    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | KV=%s | Batch=%d | Ctx=%d | UMA=%.2f GiB (W=%.2f + S=%.2f) | PLE=%s | Shortlist=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d) | HybridRouter=%s(long_ctx=%d)\n",
                 model_path.c_str(), load_s,
                 engine.runner.vk_rt().caps().device_name.c_str(),
                 opts.use_int8_kv ? "INT8" : "FP16",
@@ -278,7 +296,8 @@ int main(int argc, char** argv) {
                 engine.runner.shortlist().valid() ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
                 opts.use_mtp ? "ON" : "OFF", opts.mtp_depth, opts.use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0,
-                engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF", engine.speculator.lookup_max());
+                engine.speculator.prompt_lookup_enabled() ? "ON" : "OFF", engine.speculator.lookup_max(),
+                engine.speculator.hybrid_router_enabled() ? "ON" : "OFF", engine.speculator.drafter_long_ctx());
 
     // ── Mode 1: Stage 0 Golden Parity Verification ──────────────────────────
     if (!golden_dir.empty()) {
@@ -411,12 +430,15 @@ int main(int argc, char** argv) {
             strix_metrics_t m{};
             engine.generate(toks.data(), n_prompt, gp, nullptr, nullptr, &m);
             const auto& st = engine.speculator.stats();
-            std::printf("[bench] pp%d = %6.1f tok/s (%.1f ms) | tg%d = %6.2f tok/s (%.1f ms) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld)\n",
+            std::printf("[bench] pp%d = %6.1f tok/s (%.1f ms) | tg%d = %6.2f tok/s (%.1f ms) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s\n",
                         n_prompt, m.prefill_tok_per_sec, m.prefill_ms,
                         m.generated_tokens, m.decode_tok_per_sec, m.decode_ms,
                         100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len,
                         static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
-                        static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted));
+                        static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                        static_cast<long long>(st.dflash_rounds), static_cast<long long>(st.dflash_accepted), static_cast<long long>(st.dflash_drafted),
+                        static_cast<long long>(st.blk40_rounds), static_cast<long long>(st.blk40_accepted), static_cast<long long>(st.blk40_drafted),
+                        engine.speculator.hybrid_router().state_name());
         };
         run_case(715, max_tokens);
         run_case(2608, max_tokens);
@@ -627,12 +649,15 @@ int main(int argc, char** argv) {
     };
     engine.generate(ids.data(), static_cast<int32_t>(ids.size()), gp, cb, nullptr, &m);
     const auto& st = engine.speculator.stats();
-    std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) | draft=%.2fms verify=%.2fms commit=%.2fms\n",
+    std::printf("\n\n[stats] prompt=%d (%.1f tok/s) | gen=%d (%.2f tok/s) | acc=%.1f%% mean_len=%.2f | lookup=%lld(%lld/%lld) mtp=%lld(%lld/%lld) df=%lld(%lld/%lld) blk40=%lld(%lld/%lld) router=%s | draft=%.2fms verify=%.2fms commit=%.2fms\n",
                 m.prompt_tokens, m.prefill_tok_per_sec,
                 m.generated_tokens, m.decode_tok_per_sec,
                 100.0 * m.mtp_accept_rate, m.mtp_mean_accept_len,
                 static_cast<long long>(st.lookup_rounds), static_cast<long long>(st.lookup_accepted), static_cast<long long>(st.lookup_drafted),
                 static_cast<long long>(st.mtp_rounds), static_cast<long long>(st.mtp_accepted), static_cast<long long>(st.mtp_drafted),
+                static_cast<long long>(st.dflash_rounds), static_cast<long long>(st.dflash_accepted), static_cast<long long>(st.dflash_drafted),
+                static_cast<long long>(st.blk40_rounds), static_cast<long long>(st.blk40_accepted), static_cast<long long>(st.blk40_drafted),
+                engine.speculator.hybrid_router().state_name(),
                 st.rounds > 0 ? st.draft_ms / st.rounds : 0.0,
                 st.rounds > 0 ? st.verify_ms / st.rounds : 0.0,
                 st.rounds > 0 ? st.commit_ms / st.rounds : 0.0);
