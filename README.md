@@ -11,11 +11,11 @@ On a single 64 GiB **[GMKtec NucBox EVO-X1](https://www.gmktec.com)** (AMD Ryzen
 Generic runtimes leave substantial bandwidth on the table on Strix Point unified memory:
 
 - **Direct Vulkan 1.4 RADV + BDA**: Every weight and state buffer uses Vulkan Buffer Device Addresses inside 2 MiB huge-page-aligned mega-arenas (`VkMegaArena`), eliminating descriptor-set churn. Single-token decode and `K=2..8` speculative verify passes replay pre-recorded command buffers with zero per-step CPU recording overhead.
-- **Fused RDNA 3.5 Compute Shaders (`1.17x–1.28x` 40L GPU speedup)**: 26 custom GLSL 460 shaders cover fused in-register `Q8_1` MoE `gate+up+SwiGLU` (eliminating `moe_act` DRAM round-trips, 80 `quantize_q8_1` dispatches, and 40 compute barriers per verify step), LDS-shared Gated DeltaNet TreeWY verification (`1.48x` faster at `B=8`), Small-B guarded FP16 WMMA (`gemm_wmma_{q4_k,q5_k,q8_0}` for `B >= 6`), direct-FP32 activation GEMV, QSA FlashAttention + Lightning Indexer top-k, and online Fast Walsh-Hadamard Transforms (`H_2048`).
-- **Hybrid O(1) Prompt-Lookup + Adaptive Native MTP (Strictly Lossless)**: Pairs a flat LZ77 hash-chain suffix matcher (`< 1 us` on Zen 5, `0.0 ms` GPU draft cost, 4-gram cold-probe guard with zero prose false positives, `K=4..8` pre-recorded verify CBs) with the model's embedded `blk.40` MTP layer + dynamic 16K `Q4_K` shortlist (`--mtp-adaptive` chain depth `1..4`). Verbatim code edits skip `blk.40` drafting completely and verify up to 6–7 draft tokens in one pass (`48.5–60.6 tok/s` on C# file edits, `77.7–82.9 tok/s` on lookup-dense bursts); novel tokens fall back seamlessly to `blk.40` MTP.
+- **Fused RDNA 3.5 Compute Shaders (`1.17x–1.28x` 40L GPU speedup + `CN=16` GDN & Extrema LM Head)**: Custom GLSL 460 shaders cover `CN=16` chunked WY DeltaNet prefill (`gdn_chunk_prefill.comp`, `26,624 B` LDS, 128 VGPRs, 0 spills, `Subgroups/SIMD=8`, `+2.0%..+3.7%` prefill), concurrent shared-expert overlap beside MoE router/histogram, two-stage chunk-extrema greedy LM head (`lm_head_extrema.comp`), fused in-register `Q8_1` MoE `gate+up+SwiGLU`, LDS-shared Gated DeltaNet TreeWY verification (`1.48x` faster at `B=8`), Small-B guarded FP16 WMMA (`gemm_wmma_{q4_k,q5_k,q8_0}` for `B >= 6`), direct-FP32 activation GEMV, QSA FlashAttention + Lightning Indexer top-k, and online Fast Walsh-Hadamard Transforms (`H_2048`).
+- **Hybrid O(1) Prompt-Lookup + Safe-Fallback `DFlash2` / Native `blk.40` MTP Router (Strictly Lossless)**: Pairs a flat LZ77 hash-chain suffix matcher (`< 1 us` on Zen 5, `0.0 ms` GPU draft cost, 4-gram cold-probe guard, `K=4..8` pre-recorded verify CBs) with `HybridDrafterRouter` (`--hybrid-router` default ON when both `DFlash2` and `blk.40` MTP are loaded, `--drafter-long-ctx 8192`): `pos >= 8192` routes straight to embedded `blk.40` MTP, while `pos < 8192` runs an 8-pass `DFlash2` probation and switches prose turns (`< 2.50` tok/pass) to `blk.40` MTP while locking code/tool turns (`>= 2.50`) on `DFlash2`.
 - **4-Slot Independent GPU Prefix Cache**: Each slot lazily backs up all 11 QSA + MTP KV and Lightning Indexer caches (`k`, `v`, `idx_k_raw`, `idx_k_pool`) plus all 30 Gated DeltaNet recurrent states and PLE convolution history on GPU (`vkCmdCopyBuffer` + `cmd_copy_f32` in one command buffer, zero CPU write-combined reads). Unrelated side-requests (chat title generation, summarizers, memory consolidation) no longer wipe the active coding session's KV cache.
 - **Persistent Spin-Then-Futex CPU Pool (`StrixSpinPool`, zero `libgomp`)**: `src/avx512_kernels.cpp` pins up to 12 worker threads once on CPUs `0..N-1` with a single atomic packed dispatch word, per-worker cache-line completion flags, lock-free argmax reduction, and a `16,384`-pause adaptive spin window before `SYS_futex` sleep (`0%` idle CPU). Eliminates `libgomp` team-resize stalls when alternating between `4T` (`ple_gather_dequant_q8_0`, `csv_svd_select_candidates`), `8T` (`tmac_vbmi_gemv_2bit`), and `12T` (`shortlist_lmhead_q4_k`): in isolated WSL Ubuntu Zen 5 (`Ryzen AI 9 HX 370`) microbenchmarks, interleaved `ple(4T) -> shortlist(12T) -> csv_svd(4T)` drops from `35.99 ms` (`libgomp`, both default and `OMP_WAIT_POLICY=ACTIVE`) to **`0.70–0.93 ms`** (**`39x–51x`** faster), while `ple_gather` p99 falls `8.0 -> 0.7 us`, `shortlist_lmhead` p95 `342.7 -> 297.5 us`, and `csv_svd_select` p95 `576.7 -> 491.3 us` at `0.0e+00` bit parity. (`strix-serve`, `strix-bench`, and `libglacier_strix.so` no longer link OpenMP.)
-- **Native Qwen4 XML Tool Calling & OpenAI Server**: `strix-serve` implements the exact Qwen4 chat template, hardened native `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing (newline/tag-boundary termination tolerant of omitted closing `>`), streaming tool-XML filtering, UTF-8 multi-byte chunk safety, and RFC 8259 UTF-16 surrogate pair decoding.
+- **Native Qwen4 XML Tool Calling & OpenAI Server**: `strix-serve` implements the exact Qwen4 chat template, hardened native `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing (newline/tag-boundary termination tolerant of omitted closing `>`), streaming tool-XML filtering, UTF-8 multi-byte chunk safety + trailing incomplete UTF-8 sequence trimming on `max_tokens` cutoffs, and RFC 8259 UTF-16 surrogate pair decoding.
 
 ## Strix Point Hardware Shootout ([GMKtec NucBox EVO-X1](https://www.gmktec.com))
 
@@ -67,6 +67,21 @@ Verified `UD-Q4_K_XL` live EVO-X1 suite (`--ctx 131072 --batch 512 --kv int8 --m
 Profile details:
 - **`Strix-Q4K-Hadamard` (`19.27 GiB`, recommended)**: 256-slice `imatrix` `Q4_K` routed MoE experts, `Q5_K` on edge layers (`blk.0`, `blk.39`), QSA projections, Hyper-Connections, shared experts, and `blk.40` MTP, `Q6_K` `lm_head`, `F16` `ple_conv1d`, zero `Q3_K` tensors, and `H_2048` Walsh-Hadamard rotation on Attn/GDN inputs (`strix.hadamard_attn=true`). Companion GGUF pack: [`spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF`](https://huggingface.co/spuriousbugfix/Qwen4-35B-A3B-Glacier-Strix-GGUF).
 - **`Strix-Q3K-Hadamard` (`15.29 GiB`, max speed)**: 256-slice `imatrix` `Q3_K` routed MoE experts + `H_2048` Attn/GDN inputs. Fastest raw token rate (`33.1` plain / `43.8` peak MTP) with modest coding-accuracy trade-off relative to `Strix-Q4K-Hadamard` and `UD-Q4_K_XL`.
+
+### `2026-12-09` R&D Integrated Suite (`Strix-T2A-Outlier24`, EVO-X1 Radeon 890M)
+
+Integrated BEFORE (`63c10b5`) vs AFTER (`6e9ea21`, default ON with zero env overrides: `HybridDrafterRouter`, `CN=16` GDN prefill, concurrent shared-expert overlap, two-stage chunk-extrema greedy LM head; `--ctx 32768 --kv int8 --hadamard` + Engram FP8 + Shortlist 16K + Dec7-Q4_K + DFlash2-Q8 d=5 + `--mtp-adaptive`):
+
+| Benchmark | BEFORE | AFTER | Delta |
+| :--- | ---: | ---: | :---: |
+| `strix-bench` `pp512` / `pp2048` / `pp8192` / `pp16384` (median-of-3) | `435.0` / `384.2` / `348.1` / `339.4` | **`446.7` / `431.9` / `411.0` / `396.7` tok/s** | **`+2.7%` / `+12.4%` / `+18.1%` / `+16.9%`** |
+| `strix-bench` plain decode (`tg128`, no spec) | `31.01 tok/s` | **`33.21 tok/s`** | **`+7.1%`** |
+| `strix-bench --bench` (`pp715` / `tg128`, `pp2608` / `tg128`) | `399.1 / 62.81`, `387.9 / 60.77` | **`463.5 / 73.17`**, **`461.9 / 70.42`** | **`+16.5%` / `+15.9%` tg** |
+| `strix-serve` `prose_T0` / `prose_T07` | `26.1` / `24.3 tok/s` | **`28.65` / `29.02 tok/s`** | **`+9.8%` / `+19.4%`** |
+| `strix-serve` `code_T0` / `code_T07` | `28.2` / `26.2 tok/s` | **`30.30` / `28.67 tok/s`** | **`+7.4%` / `+9.4%`** |
+| `strix-serve` `ctx16k_T0` / `ctx16k_T07` | `24.9` / `21.6 tok/s` | **`29.06` / `28.85 tok/s`** | **`+16.7%` / `+33.6%`** |
+| `qwen4_agentic_sweep.py` (6-tier) | `6/6 PASS` (`34.2` Turn-2) | **`6/6 PASS`** (`40.5` Turn-2, `51.4` BugFix) | **`+18.4%` Turn-2** |
+| `kl_quality_gate.py` & `16K/32K` 3-Needle | Baseline | **`100.00%` tm PASS**, **`3/3` needles** (`25K`/`32K`) | Exact parity |
 
 ### `128K` Long-Context Scaling & Multi-Slot GPU Prefix Cache (`--ctx 131072`)
 
@@ -165,7 +180,7 @@ Build outputs in `build/`:
   --lookup-max 6
 ```
 
-`strix-serve` reads `strix.hadamard_attn` and `strix.hadamard_moe_in` directly from GGUF metadata, enabling online FWHT automatically on Hadamard-rotated checkpoints while leaving standard `UD-Q4_K_XL` checkpoints unrotated. Prompt-Lookup is enabled by default alongside `--mtp 1` (pass `--no-prompt-lookup` to disable, or `--lookup-max <3..7>` to tune max verbatim draft length). Use `--kv int8` (recommended for `128K–256K` contexts and multi-slot prefix caching) or `--kv fp16` (default).
+`strix-serve` reads `strix.hadamard_attn` and `strix.hadamard_moe_in` directly from GGUF metadata, enabling online FWHT automatically on Hadamard-rotated checkpoints while leaving standard `UD-Q4_K_XL` checkpoints unrotated. Prompt-Lookup (`--no-prompt-lookup` disables, `--lookup-max <3..7>`) and `HybridDrafterRouter` (`--hybrid-router` default ON when both `DFlash2` and `blk.40` MTP are loaded, `--no-hybrid-router` disables, `--drafter-long-ctx 8192`) are active by default. Env opt-outs: `STRIX_GDN_C16=0`, `STRIX_SHARED_OVERLAP=0`, `STRIX_LMHEAD_EXTREMA=0`. Use `--kv int8` (recommended for `128K–256K` contexts and multi-slot prefix caching) or `--kv fp16` (default).
 
 ### 3. Benchmark, 3-Needle Long-Context & Golden Parity Check
 
@@ -248,8 +263,9 @@ For persistent cross-session episodic memory without breaking prefix caching, pl
 
 - `include/strix/` — Public C ABI (`strix_api.h`) and internal model, GGUF, tokenizer, Engram, AVX-512, and Vulkan headers
 - `src/` — Engine core (`qwen4_runner.cpp`, `vk_kernels.cpp`, `vk_runtime.cpp`, `gguf_loader.cpp`, `mtp_speculator.cpp`, `ple_engram.cpp`, `avx512_kernels.cpp`, `tokenizer.cpp`, `csv_svd_lmhead.cpp`, `strix_c_api.cpp`, `strix_main.cpp`, `strix_server.cpp`)
-- `shaders/` — 26 GLSL 460 compute shaders compiled to SPIR-V 1.6 at build time
-- `tools/` — `build_lmhead_sidecar.py` (16K `Q4_K` MTP shortlist builder) and `strix_repack_local.cpp` (local GGUF inspection/repacking tool)
+- `shaders/` — GLSL 460 compute shaders (including `gdn_chunk_prefill.comp` `CN=16` & `lm_head_extrema.comp`) compiled to SPIR-V 1.6 at build time
+- `tests/` — CTest unit suite (`test_hybrid_router.cpp` / `strix_hybrid_router_tests`)
+- `tools/` — `build_lmhead_sidecar.py` (16K `Q4_K` MTP shortlist builder), `kl_quality_gate.py`, and `strix_repack_local.cpp` (local GGUF inspection/repacking tool)
 
 ## Related Repositories & Changelog
 
