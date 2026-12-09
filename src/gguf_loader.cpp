@@ -1012,6 +1012,8 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     sc.csv_cand_logits  = alloc_z(Kver * 4096 * sizeof(float));
     sc.argmax_out       = alloc_z(Kver * sizeof(uint32_t));
     sc.argmax_val       = alloc_z(Kver * sizeof(float));
+    sc.lm_extrema_ids   = alloc_z(Kver * 4096 * sizeof(uint32_t));
+    sc.lm_extrema_vals  = alloc_z(Kver * 4096 * sizeof(float));
 
     if (!sc.step_ctrl.valid() || !sc.logits.valid() || !sc.k_cache.back().valid()) {
         if (err) *err = "Failed to allocate Qwen4 scratch/state buffers";

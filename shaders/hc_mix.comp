@@ -1,7 +1,9 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 // Multi-mode Hyper-Connection, MTP EH-Prep, and Copy utility shader (pure BDA, Wave32).
 // Mode 0: Per-stream RMSNorm: xn[b, c, d] = RMSNorm(R[b, c, d], w_norm[c, d], eps)
@@ -24,6 +26,9 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2Buf { vec2 d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t a_addr;  // R / u / xn / emb / h_in / src
@@ -165,5 +170,88 @@ void main() {
         F32Buf SRC = F32Buf(pc.a_addr);
         F32Buf DST = F32Buf(pc.b_addr);
         DST.d[gid] = SRC.d[gid];
+    } else if (pc.mode == 6u) {
+        // Mode 6 (STRIX_HC_OPT): Fused 1/hc + SiLU + in-register Q8_1 quantization (low_rank == 256).
+        // Dispatch: gx = batch, local_size_x = 256 (8 Wave32 subgroups = 8 Q8_0 blocks of 32!).
+        // a_addr = lo_inj, b_addr = q8_q, c_addr = q8_ds, p0 = stride, p1 = low_rank (256), p2 = batch, eps = 1/hc.
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.p2) return;
+        uint stride = pc.p0;
+        uint low_rank = pc.p1;
+        uint warp = t >> 5;
+        uint lane = t & 31u;
+
+        F32Buf U = F32Buf(pc.a_addr);
+        float v = 0.0;
+        if (t < low_rank) {
+            float raw = U.d[b * stride + t] * pc.eps;
+            v = raw / (1.0 + exp(-raw));
+            U.d[b * stride + t] = v;
+        }
+        if (t + low_rank < stride) {
+            uint idx = b * stride + low_rank + t;
+            U.d[idx] = U.d[idx] * pc.eps;
+        }
+
+        if (t < low_rank) {
+            float m = subgroupMax(abs(v));
+            float s = subgroupAdd(v);
+            float d = m * (1.0 / 127.0);
+            float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+            int q = clamp(int(roundEven(v * invD)), -127, 127);
+            uint bL = lane & ~3u;
+            int q1 = subgroupShuffle(q, bL + 1u);
+            int q2 = subgroupShuffle(q, bL + 2u);
+            int q3 = subgroupShuffle(q, bL + 3u);
+            if ((lane & 3u) == 0u) {
+                U32Buf XQ = U32Buf(pc.b_addr);
+                XQ.d[b * (low_rank >> 2) + (t >> 2)] =
+                    (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+            }
+            if (lane == 0u) {
+                Vec2Buf XDS = Vec2Buf(pc.c_addr);
+                XDS.d[b * (low_rank >> 5) + warp] = vec2(d, s);
+            }
+        }
+    } else if (pc.mode == 7u) {
+        // Mode 7 (STRIX_HC_OPT): Vectorized Vec4 Per-stream RMSNorm: gx = batch * hc
+        uint b = gl_WorkGroupID.x / pc.p1;
+        uint c = gl_WorkGroupID.x % pc.p1;
+        if (b >= pc.p2) return;
+        uint D = pc.p0;
+        uint D4 = D >> 2;
+        Vec4Buf R4  = Vec4Buf(pc.a_addr);
+        Vec4Buf W4  = Vec4Buf(pc.b_addr);
+        Vec4Buf XN4 = Vec4Buf(pc.c_addr);
+        uint base4  = (b * pc.p1 + c) * D4;
+        uint wbase4 = c * D4;
+        float ss = 0.0;
+        for (uint i = t; i < D4; i += 256u) {
+            vec4 v = R4.d[base4 + i];
+            ss += dot(v, v);
+        }
+        float invRms = inversesqrt(wgSumSq(ss, t) / float(D) + pc.eps);
+        for (uint i = t; i < D4; i += 256u) {
+            XN4.d[base4 + i] = R4.d[base4 + i] * invRms * W4.d[wbase4 + i];
+        }
+    } else if (pc.mode == 8u) {
+        // Mode 8 (STRIX_HC_OPT): Vectorized Vec4 Sigmoid-gated stream mean: gx = (batch * (D/4) + 255) / 256
+        uint D4 = pc.p0 >> 2;
+        uint hc = pc.p1;
+        uint total4 = pc.p2 * D4;
+        if (gid >= total4) return;
+        uint b = gid / D4;
+        uint d4 = gid % D4;
+        Vec4Buf XN4 = Vec4Buf(pc.a_addr);
+        Vec4Buf UP4 = Vec4Buf(pc.b_addr);
+        Vec4Buf MX4 = Vec4Buf(pc.c_addr);
+        vec4 acc = vec4(0.0);
+        for (uint c = 0u; c < hc; c++) {
+            uint idx4 = (b * hc + c) * D4 + d4;
+            vec4 u = UP4.d[idx4];
+            vec4 g = 1.0 / (1.0 + exp(-u));
+            acc += XN4.d[idx4] * g;
+        }
+        MX4.d[gid] = acc * (1.0 / float(hc));
     }
 }

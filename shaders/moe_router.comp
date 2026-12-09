@@ -247,7 +247,7 @@ void main() {
 
             U32Buf IND = U32Buf(pc.j_addr);
             uint nGroups = max(g, 1u);
-            bool useWmma = (pc.batch >= 32u);
+            bool useWmma = (pc.batch >= 32u) || ((pc.flags & 2u) != 0u);
             IND.d[0] = useWmma ? ((pc.moe_ffn + 63u) >> 6)
                                : (((pc.flags & 1u) != 0u) ? (pc.moe_ffn >> 5) : ((pc.moe_ffn + 3u) >> 2));
             IND.d[1] = nGroups;

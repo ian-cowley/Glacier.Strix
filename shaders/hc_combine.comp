@@ -8,7 +8,10 @@
 // Dispatch: gx = (batch * hc * d_model + 255) / 256, local_size_x = 256.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint VEC4_OPT = 0u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t res_hc_addr;
@@ -23,6 +26,25 @@ layout(push_constant) uniform PC {
 
 void main() {
     uint gid = gl_GlobalInvocationID.x;
+    if (VEC4_OPT != 0u) {
+        uint D4 = pc.d_model >> 2;
+        uint total4 = pc.batch * pc.hc * D4;
+        if (gid >= total4) return;
+        uint d4 = gid % D4;
+        uint tmp = gid / D4;
+        uint c = tmp % pc.hc;
+        uint b = tmp / pc.hc;
+
+        Vec4Buf RES4 = Vec4Buf(pc.res_hc_addr);
+        Vec4Buf OUT4 = Vec4Buf(pc.block_out_addr);
+        F32Buf INJ   = F32Buf(pc.lo_inj_addr);
+
+        float inj = INJ.d[b * pc.lo_inj_stride + pc.inj_offset + c];
+        float scale = 2.0 / (1.0 + exp(-inj));
+        RES4.d[gid] += scale * OUT4.d[b * D4 + d4];
+        return;
+    }
+
     uint total = pc.batch * pc.hc * pc.d_model;
     if (gid >= total) return;
 

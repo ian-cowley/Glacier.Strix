@@ -1,0 +1,182 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Full-K Wave32 BDA Q8_0 Direct-FP32 GEMV for Hyper-Connection Down Projection (K=8192, N=260).
+// 256 threads/WG (8 Wave32 subgroups) = 1 thread per Q8_0 block -> covers full K=8192 in ONE pass!
+// Processes 4 output rows per WG, keeping X[blk] in registers for 4x fewer L2/DRAM X reads.
+// Dispatch: gx = (N + 3) / 4, gy = 1, gz = 1, local_size_x = 256 (requiredSubgroupSize = 32).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t _unused;
+    uint64_t y_addr;
+    uint K;            // multiple of 32 (e.g. 8192 -> nb32 = 256 -> 1 iter/thread!)
+    uint N;            // e.g. 260
+    uint B;            // 1..MAX_B
+    uint flags;        // bit 0: accumulate (+=)
+} pc;
+
+shared float sRed[4][8];
+
+vec4 unpackS8x4(uint lo16, uint hi16) {
+    int w4 = int(lo16 | (hi16 << 16));
+    return vec4(
+        float(bitfieldExtract(w4, 0, 8)),
+        float(bitfieldExtract(w4, 8, 8)),
+        float(bitfieldExtract(w4, 16, 8)),
+        float(bitfieldExtract(w4, 24, 8))
+    );
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint warp = t >> 5;
+    uint lane = t & 31u;
+    uint rowBase = gl_WorkGroupID.x * 4u;
+    if (rowBase >= pc.N) return;
+
+    uint nb32 = pc.K >> 5;
+    uint k4 = pc.K >> 2;
+    uint64_t rowStrideB = uint64_t(nb32) * 34ul;
+
+    uint64_t wAddr0 = pc.w_addr + uint64_t(min(rowBase + 0u, pc.N - 1u)) * rowStrideB;
+    uint64_t wAddr1 = pc.w_addr + uint64_t(min(rowBase + 1u, pc.N - 1u)) * rowStrideB;
+    uint64_t wAddr2 = pc.w_addr + uint64_t(min(rowBase + 2u, pc.N - 1u)) * rowStrideB;
+    uint64_t wAddr3 = pc.w_addr + uint64_t(min(rowBase + 3u, pc.N - 1u)) * rowStrideB;
+
+    Vec4Buf X4 = Vec4Buf(pc.x_addr);
+    F32Buf  Y  = F32Buf(pc.y_addr);
+    bool addOut = (pc.flags & 1u) != 0u;
+
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; bi++) {
+        if (bi < pc.B) {
+            float acc0 = 0.0;
+            float acc1 = 0.0;
+            float acc2 = 0.0;
+            float acc3 = 0.0;
+            uint xBase = bi * k4;
+
+            for (uint blk = t; blk < nb32; blk += 256u) {
+                uint xb = xBase + blk * 8u;
+                vec4 x0 = X4.d[xb + 0u];
+                vec4 x1 = X4.d[xb + 1u];
+                vec4 x2 = X4.d[xb + 2u];
+                vec4 x3 = X4.d[xb + 3u];
+                vec4 x4 = X4.d[xb + 4u];
+                vec4 x5 = X4.d[xb + 5u];
+                vec4 x6 = X4.d[xb + 6u];
+                vec4 x7 = X4.d[xb + 7u];
+
+                uint bo = blk * 17u;
+
+                {
+                    float wd = unpackHalf2x16(uint(U16Buf(wAddr0).d[bo])).x;
+                    u16vec4 v0 = U16x4Buf(wAddr0 + uint64_t(bo + 1u)  * 2ul).d[0];
+                    u16vec4 v1 = U16x4Buf(wAddr0 + uint64_t(bo + 5u)  * 2ul).d[0];
+                    u16vec4 v2 = U16x4Buf(wAddr0 + uint64_t(bo + 9u)  * 2ul).d[0];
+                    u16vec4 v3 = U16x4Buf(wAddr0 + uint64_t(bo + 13u) * 2ul).d[0];
+                    float s = dot(unpackS8x4(uint(v0.x), uint(v0.y)), x0)
+                            + dot(unpackS8x4(uint(v0.z), uint(v0.w)), x1)
+                            + dot(unpackS8x4(uint(v1.x), uint(v1.y)), x2)
+                            + dot(unpackS8x4(uint(v1.z), uint(v1.w)), x3)
+                            + dot(unpackS8x4(uint(v2.x), uint(v2.y)), x4)
+                            + dot(unpackS8x4(uint(v2.z), uint(v2.w)), x5)
+                            + dot(unpackS8x4(uint(v3.x), uint(v3.y)), x6)
+                            + dot(unpackS8x4(uint(v3.z), uint(v3.w)), x7);
+                    acc0 = fma(wd, s, acc0);
+                }
+                if (rowBase + 1u < pc.N) {
+                    float wd = unpackHalf2x16(uint(U16Buf(wAddr1).d[bo])).x;
+                    u16vec4 v0 = U16x4Buf(wAddr1 + uint64_t(bo + 1u)  * 2ul).d[0];
+                    u16vec4 v1 = U16x4Buf(wAddr1 + uint64_t(bo + 5u)  * 2ul).d[0];
+                    u16vec4 v2 = U16x4Buf(wAddr1 + uint64_t(bo + 9u)  * 2ul).d[0];
+                    u16vec4 v3 = U16x4Buf(wAddr1 + uint64_t(bo + 13u) * 2ul).d[0];
+                    float s = dot(unpackS8x4(uint(v0.x), uint(v0.y)), x0)
+                            + dot(unpackS8x4(uint(v0.z), uint(v0.w)), x1)
+                            + dot(unpackS8x4(uint(v1.x), uint(v1.y)), x2)
+                            + dot(unpackS8x4(uint(v1.z), uint(v1.w)), x3)
+                            + dot(unpackS8x4(uint(v2.x), uint(v2.y)), x4)
+                            + dot(unpackS8x4(uint(v2.z), uint(v2.w)), x5)
+                            + dot(unpackS8x4(uint(v3.x), uint(v3.y)), x6)
+                            + dot(unpackS8x4(uint(v3.z), uint(v3.w)), x7);
+                    acc1 = fma(wd, s, acc1);
+                }
+                if (rowBase + 2u < pc.N) {
+                    float wd = unpackHalf2x16(uint(U16Buf(wAddr2).d[bo])).x;
+                    u16vec4 v0 = U16x4Buf(wAddr2 + uint64_t(bo + 1u)  * 2ul).d[0];
+                    u16vec4 v1 = U16x4Buf(wAddr2 + uint64_t(bo + 5u)  * 2ul).d[0];
+                    u16vec4 v2 = U16x4Buf(wAddr2 + uint64_t(bo + 9u)  * 2ul).d[0];
+                    u16vec4 v3 = U16x4Buf(wAddr2 + uint64_t(bo + 13u) * 2ul).d[0];
+                    float s = dot(unpackS8x4(uint(v0.x), uint(v0.y)), x0)
+                            + dot(unpackS8x4(uint(v0.z), uint(v0.w)), x1)
+                            + dot(unpackS8x4(uint(v1.x), uint(v1.y)), x2)
+                            + dot(unpackS8x4(uint(v1.z), uint(v1.w)), x3)
+                            + dot(unpackS8x4(uint(v2.x), uint(v2.y)), x4)
+                            + dot(unpackS8x4(uint(v2.z), uint(v2.w)), x5)
+                            + dot(unpackS8x4(uint(v3.x), uint(v3.y)), x6)
+                            + dot(unpackS8x4(uint(v3.z), uint(v3.w)), x7);
+                    acc2 = fma(wd, s, acc2);
+                }
+                if (rowBase + 3u < pc.N) {
+                    float wd = unpackHalf2x16(uint(U16Buf(wAddr3).d[bo])).x;
+                    u16vec4 v0 = U16x4Buf(wAddr3 + uint64_t(bo + 1u)  * 2ul).d[0];
+                    u16vec4 v1 = U16x4Buf(wAddr3 + uint64_t(bo + 5u)  * 2ul).d[0];
+                    u16vec4 v2 = U16x4Buf(wAddr3 + uint64_t(bo + 9u)  * 2ul).d[0];
+                    u16vec4 v3 = U16x4Buf(wAddr3 + uint64_t(bo + 13u) * 2ul).d[0];
+                    float s = dot(unpackS8x4(uint(v0.x), uint(v0.y)), x0)
+                            + dot(unpackS8x4(uint(v0.z), uint(v0.w)), x1)
+                            + dot(unpackS8x4(uint(v1.x), uint(v1.y)), x2)
+                            + dot(unpackS8x4(uint(v1.z), uint(v1.w)), x3)
+                            + dot(unpackS8x4(uint(v2.x), uint(v2.y)), x4)
+                            + dot(unpackS8x4(uint(v2.z), uint(v2.w)), x5)
+                            + dot(unpackS8x4(uint(v3.x), uint(v3.y)), x6)
+                            + dot(unpackS8x4(uint(v3.z), uint(v3.w)), x7);
+                    acc3 = fma(wd, s, acc3);
+                }
+            }
+
+            float sg0 = subgroupAdd(acc0);
+            float sg1 = subgroupAdd(acc1);
+            float sg2 = subgroupAdd(acc2);
+            float sg3 = subgroupAdd(acc3);
+            if (lane == 0u) {
+                sRed[0][warp] = sg0;
+                sRed[1][warp] = sg1;
+                sRed[2][warp] = sg2;
+                sRed[3][warp] = sg3;
+            }
+            barrier();
+
+            if (t < 32u) {
+                uint r = t >> 3;
+                uint w = t & 7u;
+                float v = sRed[r][w];
+                v += subgroupShuffleXor(v, 4u);
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 1u);
+                if (w == 0u && rowBase + r < pc.N) {
+                    uint yidx = bi * pc.N + rowBase + r;
+                    if (addOut) Y.d[yidx] += v;
+                    else Y.d[yidx] = v;
+                }
+            }
+            if (bi + 1u < pc.B) {
+                barrier();
+            }
+        }
+    }
+}

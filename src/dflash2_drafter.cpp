@@ -431,8 +431,13 @@ void DFlash2Drafter::cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int3
 
 void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, uint32_t n_tokens) {
     if (!loaded_ || n_tokens == 0) return;
+    const bool use_le8 = vk_->dflash_le8_enabled() && (n_tokens <= 8u);
     // 1. inp_g = RMSNorm(taps @ fc^T, enc_norm) — pass 0ul q8 to avoid stale VkKernelDispatch q8_cache!
-    vk_->cmd_linear(cb, fc_, taps_.bda, 0ul, 0ul, inj_h_.bda, n_tokens, false);
+    if (use_le8 && fc_.type == GgmlType::Q8_0) {
+        vk_->cmd_dflash_le8_linear(cb, fc_, taps_.bda, inj_h_.bda, n_tokens);
+    } else {
+        vk_->cmd_linear(cb, fc_, taps_.bda, 0ul, 0ul, inj_h_.bda, n_tokens, false);
+    }
     rt_->cmd_barrier_compute(cb);
 
     {
@@ -450,8 +455,16 @@ void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, 
     // 2. Project K, V for all 5 layers and write into sliding-window ring KV cache
     for (int32_t il = 0; il < n_layers_; ++il) {
         const auto& lw = layers_[il];
-        vk_->cmd_linear(cb, lw.attn_k, inj_h_.bda, 0ul, 0ul, inj_k_.bda, n_tokens, false);
-        vk_->cmd_linear(cb, lw.attn_v, inj_h_.bda, 0ul, 0ul, inj_v_.bda, n_tokens, false);
+        if (use_le8 && lw.attn_k.type == GgmlType::Q8_0) {
+            vk_->cmd_dflash_le8_linear(cb, lw.attn_k, inj_h_.bda, inj_k_.bda, n_tokens);
+        } else {
+            vk_->cmd_linear(cb, lw.attn_k, inj_h_.bda, 0ul, 0ul, inj_k_.bda, n_tokens, false);
+        }
+        if (use_le8 && lw.attn_v.type == GgmlType::Q8_0) {
+            vk_->cmd_dflash_le8_linear(cb, lw.attn_v, inj_h_.bda, inj_v_.bda, n_tokens);
+        } else {
+            vk_->cmd_linear(cb, lw.attn_v, inj_h_.bda, 0ul, 0ul, inj_v_.bda, n_tokens, false);
+        }
         rt_->cmd_barrier_compute(cb);
 
         DFlashOpsPC pc{};
@@ -496,6 +509,14 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
     }
 
     const bool use_shortlist = (!use_full_lmhead && shortlist && shortlist->valid());
+    const bool use_le8 = vk_->dflash_le8_enabled() && (B <= 8u);
+    auto dflash_linear = [&](const TensorRef& w, uint64_t x_bda, uint64_t y_bda) {
+        if (use_le8 && w.type == GgmlType::Q8_0) {
+            vk_->cmd_dflash_le8_linear(cb, w, x_bda, y_bda, B);
+        } else {
+            vk_->cmd_linear(cb, w, x_bda, 0ul, 0ul, y_bda, B, false);
+        }
+    };
 
     // 2. Single command buffer for all 5 DFlash2 layers + final norm + draft LM head!
     rt_->begin_cmd(cb, true);
@@ -518,7 +539,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
 
         // 2b. Dynamic conv projection + pre-attn conv (side=0): blk_norm_ -> blk_conv_
-        vk_->cmd_linear(cb, lw.attn_conv_proj, blk_norm_.bda, 0ul, 0ul, blk_dyn_.bda, B, false);
+        dflash_linear(lw.attn_conv_proj, blk_norm_.bda, blk_dyn_.bda);
         rt_->cmd_barrier_compute(cb);
         {
             DFlashOpsPC pc{};
@@ -536,9 +557,9 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
 
         // 2c. Q, K, V projections
-        vk_->cmd_linear(cb, lw.attn_q, blk_conv_.bda, 0ul, 0ul, blk_q_.bda, B, false);
-        vk_->cmd_linear(cb, lw.attn_k, blk_conv_.bda, 0ul, 0ul, blk_k_.bda, B, false);
-        vk_->cmd_linear(cb, lw.attn_v, blk_conv_.bda, 0ul, 0ul, blk_v_.bda, B, false);
+        dflash_linear(lw.attn_q, blk_conv_.bda, blk_q_.bda);
+        dflash_linear(lw.attn_k, blk_conv_.bda, blk_k_.bda);
+        dflash_linear(lw.attn_v, blk_conv_.bda, blk_v_.bda);
         rt_->cmd_barrier_compute(cb);
 
         // 2d. Q/K per-head RMSNorm + NeoX RoPE (ring_len=0 -> in-place only!)
@@ -581,7 +602,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
 
         // 2f. O projection + post-attn conv (side=1) + residual add into blk_h_
-        vk_->cmd_linear(cb, lw.attn_output, blk_attn_.bda, 0ul, 0ul, blk_out_.bda, B, false);
+        dflash_linear(lw.attn_output, blk_attn_.bda, blk_out_.bda);
         rt_->cmd_barrier_compute(cb);
         {
             DFlashOpsPC pc{};
@@ -618,7 +639,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), B);
             rt_->cmd_barrier_compute(cb);
         }
-        vk_->cmd_linear(cb, lw.ffn_conv_proj, blk_norm_.bda, 0ul, 0ul, blk_dyn_.bda, B, false);
+        dflash_linear(lw.ffn_conv_proj, blk_norm_.bda, blk_dyn_.bda);
         rt_->cmd_barrier_compute(cb);
         {
             DFlashOpsPC pc{};
@@ -635,20 +656,25 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             rt_->cmd_barrier_compute(cb);
         }
 
-        vk_->cmd_linear(cb, lw.ffn_gate, blk_conv_.bda, 0ul, 0ul, blk_gate_.bda, B, false);
-        vk_->cmd_linear(cb, lw.ffn_up,   blk_conv_.bda, 0ul, 0ul, blk_up_.bda,   B, false);
-        rt_->cmd_barrier_compute(cb);
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_gate_.bda;
-            pc.b_addr = blk_up_.bda;
-            pc.c_addr = blk_act_.bda;
-            pc.mode   = 3u;
-            pc.p0     = B * static_cast<uint32_t>(ffn_dim_);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (pc.p0 + 255u) / 256u);
+        if (use_le8 && lw.ffn_gate.type == GgmlType::Q8_0 && lw.ffn_up.type == GgmlType::Q8_0) {
+            vk_->cmd_dflash_le8_swiglu(cb, lw.ffn_gate, lw.ffn_up, blk_conv_.bda, blk_act_.bda, B);
             rt_->cmd_barrier_compute(cb);
+        } else {
+            dflash_linear(lw.ffn_gate, blk_conv_.bda, blk_gate_.bda);
+            dflash_linear(lw.ffn_up,   blk_conv_.bda, blk_up_.bda);
+            rt_->cmd_barrier_compute(cb);
+            {
+                DFlashOpsPC pc{};
+                pc.a_addr = blk_gate_.bda;
+                pc.b_addr = blk_up_.bda;
+                pc.c_addr = blk_act_.bda;
+                pc.mode   = 3u;
+                pc.p0     = B * static_cast<uint32_t>(ffn_dim_);
+                rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (pc.p0 + 255u) / 256u);
+                rt_->cmd_barrier_compute(cb);
+            }
         }
-        vk_->cmd_linear(cb, lw.ffn_down, blk_act_.bda, 0ul, 0ul, blk_out_.bda, B, false);
+        dflash_linear(lw.ffn_down, blk_act_.bda, blk_out_.bda);
         rt_->cmd_barrier_compute(cb);
         {
             DFlashOpsPC pc{};

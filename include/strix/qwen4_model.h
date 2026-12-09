@@ -348,6 +348,8 @@ struct Qwen4Scratch {
     VkBufferRef csv_cand_logits;   // [max_verify_k, 4096] F32
     VkBufferRef argmax_out;        // [max_verify_k] uint32 (host-visible!)
     VkBufferRef argmax_val;        // [max_verify_k] F32
+    VkBufferRef lm_extrema_ids;    // [max_verify_k, 4096] uint32 (Two-Stage Chunk-Extrema LM head)
+    VkBufferRef lm_extrema_vals;   // [max_verify_k, 4096] F32
 };
 
 // Loader entry points implemented in src/gguf_loader.cpp
@@ -493,6 +495,18 @@ public:
     // GPU-side greedy argmax over [batch, n_cols] -> argmax_out[batch], argmax_val[batch].
     void cmd_argmax(VkCommandBuffer cb, uint64_t logits_bda, uint32_t n_cols, uint32_t batch,
                     uint64_t out_ids_bda, uint64_t out_vals_bda);
+
+    // Combined full LM head + greedy argmax (routes to Two-Stage Chunk-Extrema when STRIX_LMHEAD_EXTREMA=1).
+    void cmd_lm_head_and_argmax(VkCommandBuffer cb, const TensorRef& output_w, Qwen4Scratch& sc,
+                                const Qwen4Config& cfg, uint32_t batch);
+
+    // Zero-LDS M<=8 Q8_0 DFlash2 WMMA linear & fused gate+up+SwiGLU (STRIX_DFLASH_LE8=1).
+    bool dflash_le8_enabled() const;
+    bool shared_overlap_enabled() const;
+    void cmd_dflash_le8_linear(VkCommandBuffer cb, const TensorRef& w, uint64_t x_f32_bda,
+                               uint64_t y_f32_bda, uint32_t batch);
+    void cmd_dflash_le8_swiglu(VkCommandBuffer cb, const TensorRef& w_gate, const TensorRef& w_up,
+                               uint64_t x_f32_bda, uint64_t y_f32_bda, uint32_t batch);
 
     // --- Tier 2 Optional Online FWHT (Fast Walsh-Hadamard Transform) ---
     void cmd_fwht(VkCommandBuffer cb, uint64_t data_bda, uint32_t block_size, uint32_t total_elems);
