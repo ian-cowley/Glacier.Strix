@@ -2,6 +2,14 @@
 
 All notable changes to `Glacier.Strix` are documented here chronologically.
 
+## 2026-12-09
+
+### Added & Changed
+- **Safe-Fallback Hybrid Drafter Router & UTF-8 Stream Guard (`HybridDrafterRouter`, `src/mtp_speculator.cpp`, `src/strix_main.cpp`, `src/strix_server.cpp`, `tests/test_hybrid_router.cpp`):** Defaults `--hybrid-router` ON when both `DFlash2` and `blk.40` MTP are loaded (`--no-hybrid-router` disables, `--drafter-long-ctx 8192`), routing `pos >= 8192` or `< 2.50` tokens/pass after an 8-pass `DFlash2` probation to `blk.40` MTP, and trimming trailing incomplete UTF-8 sequences in `strix_server.cpp`. Verified on EVO-X1 (`Outlier24`, `--ctx 32768 --kv int8`): **`+9.1%` prose (`25.90 -> 28.25 tok/s`), `+6.4%` code (`28.12 -> 29.91 tok/s`), `+12.1%` 16K ctx (`26.63 -> 29.86 tok/s`)**, `kl_quality_gate.py` `100.00%`, `qwen4_agentic_sweep.py` `6/6` PASS.
+- **`CN=16` Chunked WY DeltaNet Prefill (`shaders/gdn_chunk_prefill.comp`, `src/vk_kernels.cpp`):** Adds `IS_C16=1` specialization (`26,624 B` LDS, `128` VGPRs, `0` spills, `Subgroups/SIMD=8`) defaulted ON for `batch >= 16` (`STRIX_GDN_C16=0` fallback). Verified on EVO-X1 (`Outlier24`, `--ctx 32768 --kv int8`): **`pp512 +3.7%` (`449.1 -> 465.8 t/s`), `pp2048 +2.6%` (`427.1 -> 438.3 t/s`), `pp8192 +2.4%` (`401.8 -> 411.2 t/s`), `pp16384 +2.0%` (`391.7 -> 399.7 t/s`)**, `kl_quality_gate.py` `100.00%` PASS.
+- **Concurrent Shared-Expert Overlap (`src/vk_kernels.cpp`, `src/qwen4_runner.cpp`):** Overlaps shared-expert `gate+up+SwiGLU` beside `moe_router` Mode 0 (or `ffn_gate_inp` when WMMA) and `shared_down` beside 1-WG `moe_router` Mode 1, eliminating redundant router/FFN barriers (default ON; `STRIX_SHARED_OVERLAP=0` disables). Verified on EVO-X1 (`Outlier24`, `--ctx 32768 --kv int8`): `mtp_only` **`+1.3%` prose / `+1.7%` code**, full (`Lookup+DFlash2+MTP`) **`+0.4%` prose / `+2.1%` code**, `GreedyExact=True`.
+- **Two-Stage Chunk-Extrema Greedy LM Head (`shaders/lm_head_extrema.comp`, `include/strix/qwen4_model.h`, `src/gguf_loader.cpp`, `src/vk_kernels.cpp`):** Fuses 64-row/WG `Q6_K`/`Q8_0` full-vocab GEMV with chunk extrema emission (Stage 1) and smallest-index tie-breaking chunk reduction (Stage 2) via `cmd_lm_head_and_argmax` (default ON; `STRIX_LMHEAD_EXTREMA=0` disables). Verified on EVO-X1 (`Outlier24`, `--ctx 32768 --kv int8`): `mtp_only` **`+1.7%` prose (`29.18 -> 29.67 t/s`) / `+2.2%` code (`32.62 -> 33.32 t/s`)**, `GreedyExact=True`, `kl_quality_gate.py` `100.00%` PASS.
+
 ## 2026-12-08
 
 ### Added
