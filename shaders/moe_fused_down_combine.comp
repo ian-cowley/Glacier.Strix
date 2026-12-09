@@ -23,7 +23,6 @@ layout(constant_id = 1) const uint MODE      = 0u; // 0..3
 layout(constant_id = 2) const uint MAX_CHUNK = 1u; // 1, 3, 5, or 8
 layout(constant_id = 3) const uint QTYPE_SH  = 3u; // shared expert down qtype (for MODE==0)
 layout(constant_id = 4) const uint USE_DP4A  = 0u; // 0=FP32 act, 1=Q8_1 DP4A (for MODE 0/1)
-layout(constant_id = 5) const uint SMALL_B   = 0u; // 1=M<=16 Small-B verify WMMA (half acc VGPRs, zero hi-tile)
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
@@ -881,9 +880,9 @@ void main() {
         uint nb32 = pc.K >> 5;
         uint sgRowBase = rowBase + sg * 16u;
 
-        for (uint c0 = 0u; c0 < cnt; c0 += ((SMALL_B != 0u) ? 16u : 32u)) {
-            uint nChunk = min((SMALL_B != 0u) ? 16u : 32u, cnt - c0);
-            bool hasHi = (SMALL_B == 0u) && (nChunk > 16u);
+        for (uint c0 = 0u; c0 < cnt; c0 += 32u) {
+            uint nChunk = min(32u, cnt - c0);
+            bool hasHi = (nChunk > 16u);
             if (t < 32u) {
                 sPairs[t] = (t < nChunk) ? U32Buf(pc.idx_d_addr).d[start + c0 + t] : 0u;
             }

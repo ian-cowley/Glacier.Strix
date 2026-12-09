@@ -496,17 +496,12 @@ public:
     void cmd_argmax(VkCommandBuffer cb, uint64_t logits_bda, uint32_t n_cols, uint32_t batch,
                     uint64_t out_ids_bda, uint64_t out_vals_bda);
 
-    // Combined full LM head + greedy argmax (routes to Two-Stage Chunk-Extrema when STRIX_LMHEAD_EXTREMA=1).
+    // Combined full LM head + greedy argmax (routes to Two-Stage Chunk-Extrema unless STRIX_LMHEAD_EXTREMA=0).
     void cmd_lm_head_and_argmax(VkCommandBuffer cb, const TensorRef& output_w, Qwen4Scratch& sc,
                                 const Qwen4Config& cfg, uint32_t batch);
 
-    // Zero-LDS M<=8 Q8_0 DFlash2 WMMA linear & fused gate+up+SwiGLU (STRIX_DFLASH_LE8=1).
-    bool dflash_le8_enabled() const;
+    // Concurrent shared-expert overlap beside MoE router/histogram (enabled by default; STRIX_SHARED_OVERLAP=0 disables).
     bool shared_overlap_enabled() const;
-    void cmd_dflash_le8_linear(VkCommandBuffer cb, const TensorRef& w, uint64_t x_f32_bda,
-                               uint64_t y_f32_bda, uint32_t batch);
-    void cmd_dflash_le8_swiglu(VkCommandBuffer cb, const TensorRef& w_gate, const TensorRef& w_up,
-                               uint64_t x_f32_bda, uint64_t y_f32_bda, uint32_t batch);
 
     // --- Tier 2 Optional Online FWHT (Fast Walsh-Hadamard Transform) ---
     void cmd_fwht(VkCommandBuffer cb, uint64_t data_bda, uint32_t block_size, uint32_t total_elems);
