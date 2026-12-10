@@ -1261,6 +1261,42 @@ void writeSwiglu16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumula
 }
 #endif
 
+float dotRow2048CachedQ4Q5(uint qtype, uint64_t wBase, uint row, uint blk, uint g, uint sl, uint sh,
+                           vec2 ds0, vec2 ds1, int xq[16]) {
+    if (qtype == 0u) {
+        U32Buf W = U32Buf(wBase + uint64_t(row) * 8ul * 144ul);
+        uint wi = blk * 36u;
+        vec2 dm = unpackHalf2x16(W.d[wi]);
+        uint s0 = W.d[wi + 1u], s1 = W.d[wi + 2u], s2 = W.d[wi + 3u];
+        float sc0, m0, sc1, m1;
+        scaleMin(sl, s0, s1, s2, sc0, m0);
+        scaleMin(sh, s0, s1, s2, sc1, m1);
+        uint qOff = wi + 4u + g * 8u;
+        int il = 0, ih = 0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint q = W.d[qOff + j];
+            il += dotPacked4x8EXT(int(q & 0x0F0F0F0Fu), xq[j]);
+            ih += dotPacked4x8EXT(int((q >> 4) & 0x0F0F0F0Fu), xq[8u + j]);
+        }
+        return dm.x * (sc0 * ds0.x * float(il) + sc1 * ds1.x * float(ih)) - dm.y * (m0 * ds0.y + m1 * ds1.y);
+    }
+    U32Buf W = U32Buf(wBase + uint64_t(row) * 8ul * 176ul);
+    uint wi = blk * 44u;
+    vec2 dm = unpackHalf2x16(W.d[wi]);
+    uint s0 = W.d[wi + 1u], s1 = W.d[wi + 2u], s2 = W.d[wi + 3u];
+    float sc0, m0, sc1, m1;
+    scaleMin(sl, s0, s1, s2, sc0, m0);
+    scaleMin(sh, s0, s1, s2, sc1, m1);
+    uint hbOff = wi + 4u, qOff = wi + 12u + g * 8u;
+    int il = 0, ih = 0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint hb = W.d[hbOff + j], q = W.d[qOff + j];
+        il += dotPacked4x8EXT(int((q & 0x0F0F0F0Fu) | (((hb >> sl) & 0x01010101u) << 4)), xq[j]);
+        ih += dotPacked4x8EXT(int(((q >> 4) & 0x0F0F0F0Fu) | (((hb >> sh) & 0x01010101u) << 4)), xq[8u + j]);
+    }
+    return dm.x * (sc0 * ds0.x * float(il) + sc1 * ds1.x * float(ih)) - dm.y * (m0 * ds0.y + m1 * ds1.y);
+}
+
 void main() {
     F32Buf OUT = F32Buf(pc.out_addr);
 
@@ -1597,18 +1633,35 @@ void main() {
             uint expId = U32Buf(pc.idx_a_addr).d[slot];
             uint64_t wgBase = pc.wg_addr + uint64_t(expId) * pc.g_exp_stride;
             uint64_t wuBase = pc.wu_addr + uint64_t(expId) * pc.u_exp_stride;
-            for (uint r = warp; r < 32u; r += 4u) {
-                uint row = rBase + r;
-                float gv = subgroupAdd(dotRow1Dp4a(QTYPE_G, wgBase, row, pc.K, lane, 0u, XQ, XDS));
-                float uv = subgroupAdd(dotRow1Dp4a(QTYPE_U, wuBase, row, pc.K, lane, 0u, XQ, XDS));
-                if (lane == 0u) sOut[0][r] = (gv / (1.0 + exp(-gv))) * uv;
+
+            if (pc.K == 2048u && QTYPE_G <= 1u && QTYPE_U <= 1u) {
+                uint blk = lane >> 2, g = lane & 3u, sl = 2u * g, sh = 2u * g + 1u;
+                uint xblk = blk * 8u + g * 2u;
+                uint xb = xblk * 8u;
+                int xq[16];
+                [[unroll]] for (uint j = 0u; j < 16u; j++) xq[j] = int(XQ.d[xb + j]);
+                vec2 ds0 = XDS.d[xblk + 0u];
+                vec2 ds1 = XDS.d[xblk + 1u];
+                for (uint r = warp; r < 32u; r += 4u) {
+                    uint row = rBase + r;
+                    float gv = subgroupAdd(dotRow2048CachedQ4Q5(QTYPE_G, wgBase, row, blk, g, sl, sh, ds0, ds1, xq));
+                    float uv = subgroupAdd(dotRow2048CachedQ4Q5(QTYPE_U, wuBase, row, blk, g, sl, sh, ds0, ds1, xq));
+                    if (lane == 0u) sOut[0][r] = (gv / (1.0 + exp(-gv))) * uv;
+                }
+            } else {
+                for (uint r = warp; r < 32u; r += 4u) {
+                    uint row = rBase + r;
+                    float gv = subgroupAdd(dotRow1Dp4a(QTYPE_G, wgBase, row, pc.K, lane, 0u, XQ, XDS));
+                    float uv = subgroupAdd(dotRow1Dp4a(QTYPE_U, wuBase, row, pc.K, lane, 0u, XQ, XDS));
+                    if (lane == 0u) sOut[0][r] = (gv / (1.0 + exp(-gv))) * uv;
+                }
             }
             barrier();
             if (warp == 0u) {
                 float v = sOut[0][lane];
                 float m = subgroupMax(abs(v));
                 float s = subgroupAdd(v);
-                float d = m * (1.0 / 127.0);
+                float d = m / 127.0;
                 float invD = (m > 0.0) ? (127.0 / m) : 0.0;
                 int q = clamp(int(roundEven(v * invD)), -127, 127);
                 uint bL = lane & ~3u;
@@ -1649,7 +1702,7 @@ void main() {
                     float v = sOut[0][lane];
                     float m = subgroupMax(abs(v));
                     float s = subgroupAdd(v);
-                    float d = m * (1.0 / 127.0);
+                    float d = m / 127.0;
                     float invD = (m > 0.0) ? (127.0 / m) : 0.0;
                     int q = clamp(int(roundEven(v * invD)), -127, 127);
                     uint bL = lane & ~3u;
@@ -1702,7 +1755,7 @@ void main() {
                     float v = sOut[0][ti * 32u + lane];
                     float m = subgroupMax(abs(v));
                     float s = subgroupAdd(v);
-                    float d = m * (1.0 / 127.0);
+                    float d = m / 127.0;
                     float invD = (m > 0.0) ? (127.0 / m) : 0.0;
                     int q = clamp(int(roundEven(v * invD)), -127, 127);
                     uint bL = lane & ~3u;
@@ -1737,7 +1790,7 @@ void main() {
                 float v = sOut[0][lane];
                 float m = subgroupMax(abs(v));
                 float s = subgroupAdd(v);
-                float d = m * (1.0 / 127.0);
+                float d = m / 127.0;
                 float invD = (m > 0.0) ? (127.0 / m) : 0.0;
                 int q = clamp(int(roundEven(v * invD)), -127, 127);
                 uint bL = lane & ~3u;
@@ -1772,7 +1825,7 @@ void main() {
             float v = sOut[0][ti * 32u + lane];
             float m = subgroupMax(abs(v));
             float s = subgroupAdd(v);
-            float d = m * (1.0 / 127.0);
+            float d = m / 127.0;
             float invD = (m > 0.0) ? (127.0 / m) : 0.0;
             int q = clamp(int(roundEven(v * invD)), -127, 127);
             uint bL = lane & ~3u;
