@@ -764,6 +764,106 @@ TensorRef upload_tensor(VkMegaArena& arena, const GgufArchive& arch, const std::
     return tr;
 }
 
+TensorRef bind_host_tensor(const GgufArchive& arch, const std::string& name, bool required, std::string* err) {
+    const GgufTensorInfo* ti = arch.find_tensor(name);
+    if (!ti) {
+        if (required && err) *err = "Missing required GGUF tensor: " + name;
+        return {};
+    }
+    if (!ti->host_ptr) {
+        if (err) *err = "Host mmap pointer unavailable for CPU-resident tensor: " + name;
+        return {};
+    }
+    TensorRef tr{};
+    tr.bda      = 0;
+    tr.host_ptr = const_cast<uint8_t*>(ti->host_ptr);
+    tr.type     = ti->type;
+    for (int d = 0; d < 4; ++d) tr.ne[d] = static_cast<uint32_t>(ti->ne[d]);
+    tr.bytes    = ti->byte_size;
+    return tr;
+}
+
+size_t estimate_gpu_runtime_overhead_bytes(const Qwen4Config& cfg, const RuntimeOptions& opts) {
+    const size_t max_seq   = static_cast<size_t>(cfg.max_seq_len);
+    const size_t max_blks  = static_cast<size_t>(cfg.qsa_max_blocks());
+    const size_t n_qsa_all = 11ULL;
+    const size_t qsa_kv    = n_qsa_all * (2ULL * max_seq * cfg.qsa_kv_stride_bytes() +
+                                          max_seq * static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t) +
+                                          max_blks * static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t));
+    const size_t n_gdn     = 30ULL;
+    const size_t gdn_elem  = opts.use_bf16_deltanet_state ? 2ULL : 4ULL;
+    const size_t gdn_st    = n_gdn * (static_cast<size_t>(cfg.ssm_conv_kernel - 1) * cfg.gdn_conv_channels() * sizeof(float) +
+                                      static_cast<size_t>(cfg.ssm_dt_rank) * cfg.ssm_state_size * cfg.ssm_state_size * gdn_elem);
+    const size_t act_misc  = 256ULL * 1024ULL * 1024ULL; // activations, TreeWY, logits, staging
+    const size_t pfx_pool  = 384ULL * 1024ULL * 1024ULL; // hot prefix slots + alignment slabs
+    const size_t dflash_est = opts.dflash2_gguf_path.empty() ? 0ULL : (1600ULL * 1024ULL * 1024ULL);
+    const size_t sl_est     = opts.shortlist_path.empty() ? 0ULL : (32ULL * 1024ULL * 1024ULL);
+    const size_t headroom   = 512ULL * 1024ULL * 1024ULL; // 1 GiB arena slab alignment & runtime slack
+    return qsa_kv + gdn_st + act_misc + pfx_pool + dflash_est + sl_est + headroom;
+}
+
+int32_t compute_auto_moe_cpu_layers(const GgufArchive& arch,
+                                    const Qwen4Config& cfg,
+                                    const RuntimeOptions& opts) {
+    if (opts.vram_budget_gb <= 0.0f || cfg.n_layers <= 0) return 0;
+
+    size_t non_routed_bytes = 0;
+    auto add_tensor_bytes = [&](const std::string& name) {
+        if (const auto* ti = arch.find_tensor(name)) {
+            non_routed_bytes += ti->byte_size;
+        }
+    };
+    add_tensor_bytes("output_hc_norm.weight");
+    add_tensor_bytes("output_hc_down.weight");
+    add_tensor_bytes("output_hc_up.weight");
+    add_tensor_bytes(arch.find_tensor("output.weight") ? "output.weight" : "token_embd.weight");
+
+    std::vector<size_t> routed_bytes(static_cast<size_t>(cfg.n_layers), 0);
+    for (const auto& ti : arch.tensors()) {
+        if (ti.name.rfind("blk.", 0) != 0) continue;
+        const size_t dot1 = ti.name.find('.', 4);
+        if (dot1 == std::string::npos) continue;
+        const int32_t il = std::atoi(ti.name.substr(4, dot1 - 4).c_str());
+        const std::string suf = ti.name.substr(dot1 + 1);
+        if (il >= 0 && il < cfg.n_layers &&
+            (suf == "ffn_gate_exps.weight" || suf == "ffn_up_exps.weight" || suf == "ffn_down_exps.weight")) {
+            routed_bytes[static_cast<size_t>(il)] += ti.byte_size;
+        } else if (il >= 0 && il <= cfg.n_layers) {
+            non_routed_bytes += ti.byte_size;
+        }
+    }
+
+    size_t total_routed_bytes = 0;
+    for (size_t b : routed_bytes) total_routed_bytes += b;
+
+    const size_t overhead_bytes = estimate_gpu_runtime_overhead_bytes(cfg, opts);
+    const size_t total_gpu_est  = non_routed_bytes + total_routed_bytes + overhead_bytes;
+    const size_t budget_bytes   = static_cast<size_t>(
+        std::max(0.0, static_cast<double>(opts.vram_budget_gb) * 1024.0 * 1024.0 * 1024.0));
+
+    if (total_gpu_est <= budget_bytes) {
+        return 0;
+    }
+
+    size_t offloaded = 0;
+    int32_t cpu_layers = 0;
+    for (int32_t il = cfg.n_layers - 1; il >= 0; --il) {
+        offloaded += routed_bytes[static_cast<size_t>(il)];
+        ++cpu_layers;
+        if (total_gpu_est - offloaded <= budget_bytes) {
+            break;
+        }
+    }
+
+    std::fprintf(stderr,
+                 "[strix] --vram-budget-gb %.2f: GPU est %.2f GiB -> offloading %d/%d tail MoE layers to CPU (saving %.2f GiB VRAM)\n",
+                 opts.vram_budget_gb,
+                 static_cast<double>(total_gpu_est) / (1024.0 * 1024.0 * 1024.0),
+                 cpu_layers, cfg.n_layers,
+                 static_cast<double>(offloaded) / (1024.0 * 1024.0 * 1024.0));
+    return cpu_layers;
+}
+
 bool load_layer_weights(VkMegaArena& arena,
                         const GgufArchive& arch,
                         const Qwen4Config& cfg,
@@ -771,14 +871,16 @@ bool load_layer_weights(VkMegaArena& arena,
                         int gdn_slot,
                         int qsa_slot,
                         bool is_mtp,
+                        bool cpu_routed_moe,
                         Qwen4LayerWeights& lw,
                         std::string* err) {
     const std::string pfx = "blk." + std::to_string(il) + ".";
-    lw.layer_idx    = il;
-    lw.is_recurrent = (!is_mtp && il < static_cast<int>(cfg.is_recurrent.size())) ? cfg.is_recurrent[il] : false;
-    lw.has_ple      = (!is_mtp && il == cfg.ple.ple_layer && arch.find_tensor(pfx + "ple_key.weight") != nullptr);
-    lw.gdn_slot     = lw.is_recurrent ? gdn_slot : -1;
-    lw.qsa_slot     = lw.is_recurrent ? -1 : qsa_slot;
+    lw.layer_idx         = il;
+    lw.is_recurrent      = (!is_mtp && il < static_cast<int>(cfg.is_recurrent.size())) ? cfg.is_recurrent[il] : false;
+    lw.has_ple           = (!is_mtp && il == cfg.ple.ple_layer && arch.find_tensor(pfx + "ple_key.weight") != nullptr);
+    lw.routed_moe_on_cpu = (!is_mtp && cpu_routed_moe);
+    lw.gdn_slot          = lw.is_recurrent ? gdn_slot : -1;
+    lw.qsa_slot          = lw.is_recurrent ? -1 : qsa_slot;
 
     // Hyper-Connections (pre-attn + pre-ffn)
     lw.hc_attn_norm        = upload_tensor(arena, arch, pfx + "hc_attn_norm.weight", true, err);
@@ -850,18 +952,26 @@ bool load_layer_weights(VkMegaArena& arena,
             !lw.attn_output.valid() || !lw.idx_q_proj.valid() || !lw.idx_k_proj.valid()) return false;
     }
 
-    // MoE FFN + Shared Expert
+    // MoE FFN + Shared Expert (keep ffn_*_exps host-resident when lw.routed_moe_on_cpu == true!)
     lw.ffn_gate_inp       = upload_tensor(arena, arch, pfx + "ffn_gate_inp.weight", true, err);
-    lw.ffn_gate_exps      = upload_tensor(arena, arch, pfx + "ffn_gate_exps.weight", true, err);
-    lw.ffn_up_exps        = upload_tensor(arena, arch, pfx + "ffn_up_exps.weight", true, err);
-    lw.ffn_down_exps      = upload_tensor(arena, arch, pfx + "ffn_down_exps.weight", true, err);
+    if (lw.routed_moe_on_cpu) {
+        lw.ffn_gate_exps  = bind_host_tensor(arch, pfx + "ffn_gate_exps.weight", true, err);
+        lw.ffn_up_exps    = bind_host_tensor(arch, pfx + "ffn_up_exps.weight", true, err);
+        lw.ffn_down_exps  = bind_host_tensor(arch, pfx + "ffn_down_exps.weight", true, err);
+    } else {
+        lw.ffn_gate_exps  = upload_tensor(arena, arch, pfx + "ffn_gate_exps.weight", true, err);
+        lw.ffn_up_exps    = upload_tensor(arena, arch, pfx + "ffn_up_exps.weight", true, err);
+        lw.ffn_down_exps  = upload_tensor(arena, arch, pfx + "ffn_down_exps.weight", true, err);
+    }
     lw.ffn_gate_inp_shexp = upload_tensor(arena, arch, pfx + "ffn_gate_inp_shexp.weight", true, err);
     lw.ffn_gate_shexp     = upload_tensor(arena, arch, pfx + "ffn_gate_shexp.weight", true, err);
     lw.ffn_up_shexp       = upload_tensor(arena, arch, pfx + "ffn_up_shexp.weight", true, err);
     lw.ffn_down_shexp     = upload_tensor(arena, arch, pfx + "ffn_down_shexp.weight", true, err);
-    if (!lw.ffn_gate_inp.valid() || !lw.ffn_gate_exps.valid() || !lw.ffn_up_exps.valid() ||
-        !lw.ffn_down_exps.valid() || !lw.ffn_gate_shexp.valid() || !lw.ffn_up_shexp.valid() ||
-        !lw.ffn_down_shexp.valid()) return false;
+    const bool routed_ok = lw.routed_moe_on_cpu
+        ? (lw.ffn_gate_exps.host_ptr != nullptr && lw.ffn_up_exps.host_ptr != nullptr && lw.ffn_down_exps.host_ptr != nullptr)
+        : (lw.ffn_gate_exps.valid() && lw.ffn_up_exps.valid() && lw.ffn_down_exps.valid());
+    if (!lw.ffn_gate_inp.valid() || !routed_ok ||
+        !lw.ffn_gate_shexp.valid() || !lw.ffn_up_shexp.valid() || !lw.ffn_down_shexp.valid()) return false;
 
     lw.gate_exp_stride = static_cast<uint64_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_gate_exps.type, cfg.d_model);
     lw.up_exp_stride   = static_cast<uint64_t>(cfg.moe_ffn) * ggml_row_bytes(lw.ffn_up_exps.type, cfg.d_model);
@@ -997,6 +1107,14 @@ bool load_qwen4_weights(VkRuntime& rt,
     c.max_batch   = std::max(8, opts.max_batch);
     c.kv_int8     = opts.use_int8_kv;
 
+    if (opts.moe_cpu_layers > 0) {
+        c.moe_cpu_layers = std::clamp(opts.moe_cpu_layers, 0, c.n_layers);
+    } else if (opts.vram_budget_gb > 0.0f) {
+        c.moe_cpu_layers = compute_auto_moe_cpu_layers(a, c, opts);
+    } else {
+        c.moe_cpu_layers = 0;
+    }
+
     // Vocab size from output.weight or token_embd.weight
     const GgufTensorInfo* out_ti = a.find_tensor("output.weight");
     const GgufTensorInfo* emb_ti = a.find_tensor("token_embd.weight");
@@ -1021,16 +1139,19 @@ bool load_qwen4_weights(VkRuntime& rt,
         return false;
     }
 
-    // Upload all 40 trunk layers
+    // Upload all 40 trunk layers (tail moe_cpu_layers keep routed experts on host CPU)
     out_weights.layers.resize(c.n_layers);
     int gdn_slot = 0;
     int qsa_slot = 0;
+    const int32_t first_cpu_layer = c.n_layers - c.moe_cpu_layers;
     for (int il = 0; il < c.n_layers; ++il) {
         bool is_recr = c.is_recurrent[il];
+        bool cpu_moe = (c.moe_cpu_layers > 0 && il >= first_cpu_layer);
         if (!load_layer_weights(out_weights.weight_arena, a, c, il,
                                 is_recr ? gdn_slot : -1,
                                 is_recr ? -1 : qsa_slot,
                                 /*is_mtp=*/false,
+                                cpu_moe,
                                 out_weights.layers[il], err)) {
             return false;
         }
@@ -1044,6 +1165,7 @@ bool load_qwen4_weights(VkRuntime& rt,
     if (a.find_tensor(mtp_pfx + "nextn.eh_proj.weight") != nullptr) {
         if (!load_layer_weights(out_weights.weight_arena, a, c, c.n_layers,
                                 -1, qsa_slot, /*is_mtp=*/true,
+                                /*cpu_routed_moe=*/false,
                                 out_weights.mtp_layer, err)) {
             return false;
         }
@@ -1202,6 +1324,25 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     sc.argmax_val       = alloc_hz(Kver * sizeof(float));
     sc.lm_extrema_ids   = alloc_z(Kver * 4096 * sizeof(uint32_t));
     sc.lm_extrema_vals  = alloc_z(Kver * 4096 * sizeof(float));
+
+    if (cfg.moe_cpu_layers > 0) {
+        auto align64 = [](size_t n) -> size_t { return (n + 63ULL) & ~63ULL; };
+        auto& lay = sc.moe_cpu_layout;
+        size_t off = 0;
+        lay.mixed_off        = off; off += align64(B * D * sizeof(float));
+        lay.topk_ids_off     = off; off += align64(B * topk * sizeof(uint32_t));
+        lay.topk_weights_off = off; off += align64(B * topk * sizeof(float));
+        lay.topk_act_k_off   = off; off += align64(B * sizeof(uint32_t));
+        lay.shared_gate_off  = off; off += align64(B * sizeof(float));
+        lay.sh_down_off      = off; off += align64(B * D * sizeof(float));
+        lay.proj_out_off     = off; off += align64(B * D * sizeof(float));
+        lay.total_bytes      = off;
+        sc.moe_cpu_xfer      = rt.alloc_buffer(lay.total_bytes, /*host_cached=*/true, /*device_only=*/false);
+        if (!sc.moe_cpu_xfer.valid() || !sc.moe_cpu_xfer.host_ptr) {
+            if (err) *err = "Failed to allocate host-cached Tiered CPU-MoE transfer buffer";
+            return false;
+        }
+    }
 
     if (!sc.step_ctrl.valid() || !sc.logits.valid() || !sc.k_cache.back().valid()) {
         if (err) *err = "Failed to allocate Qwen4 scratch/state buffers";

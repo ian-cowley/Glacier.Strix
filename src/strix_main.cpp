@@ -144,6 +144,8 @@ void print_usage(const char* prog) {
         "  --adaptive-k <thresh>  Tier 2: Adaptive Top-k prob threshold (e.g. 0.88)\n"
         "  --adaptive-k-min <k>   Tier 2: Min experts kept for Adaptive-k (default: 5)\n"
         "  --moe-spec <B>         Tier 2: MoE-Spec verify expert budget per layer (e.g. 16)\n"
+        "  --moe-cpu-layers <N>   Tiered MoE: Keep tail N trunk routed MoE layers on CPU (default: 0)\n"
+        "  --vram-budget-gb <GB>  Tiered MoE: Auto-pick tail CPU MoE layers to fit VRAM budget in GiB\n"
         "  --verify-golden <dir>  Verify Stage 0 parity against golden JSON dir (e.g. /tmp/strix_golden)\n"
         "  --bench                Run controlled pp715/pp2608 + tg128 benchmark\n"
         "  --needle-bench         Run 3-needle long-context verification benchmark (default: 32K,128K)\n"
@@ -189,6 +191,14 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("STRIX_DRAFTER_LONG_CTX")) {
         const int32_t v = std::atoi(e);
         if (v > 0) opts.drafter_long_ctx = v;
+    }
+    if (const char* e = std::getenv("STRIX_MOE_CPU_LAYERS")) {
+        const int32_t v = std::atoi(e);
+        if (v >= 0) opts.moe_cpu_layers = v;
+    }
+    if (const char* e = std::getenv("STRIX_VRAM_BUDGET_GB")) {
+        const float v = std::strtof(e, nullptr);
+        if (v > 0.0f) opts.vram_budget_gb = v;
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -240,6 +250,8 @@ int main(int argc, char** argv) {
         else if (a == "--adaptive-k")              opts.adaptive_k_threshold = std::strtof(next_val().c_str(), nullptr);
         else if (a == "--adaptive-k-min")          opts.adaptive_k_min = std::atoi(next_val().c_str());
         else if (a == "--moe-spec")                opts.moe_spec_budget = std::atoi(next_val().c_str());
+        else if (a == "--moe-cpu-layers")          opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--vram-budget-gb")          opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
         else if (a == "--verify-golden")           golden_dir = next_val();
         else if (a == "--bench")                   run_bench = true;
         else if (a == "--needle-bench")            run_needle_bench = true;
@@ -301,13 +313,14 @@ int main(int argc, char** argv) {
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     const double weight_gib = static_cast<double>(engine.runner.weights().weight_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
     const double state_gib  = static_cast<double>(engine.runner.scratch().state_arena.total_slab_bytes()) / (1024.0 * 1024.0 * 1024.0);
-    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | KV=%s | Batch=%d | Ctx=%d | UMA=%.2f GiB (W=%.2f + S=%.2f) | PLE=%s | Shortlist=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d) | HybridRouter=%s(long_ctx=%d)\n",
+    std::printf("[strix-bench] Loaded %s in %.2fs | GPU=%s | KV=%s | Batch=%d | Ctx=%d | UMA=%.2f GiB (W=%.2f + S=%.2f) | MoE-CPU=%d | PLE=%s | Shortlist=%s | Hadamard=%s | MTP=%s(depth=%d,tree=%d,adaptive=%d) | Lookup=%s(max=%d) | HybridRouter=%s(long_ctx=%d)\n",
                 model_path.c_str(), load_s,
                 engine.runner.vk_rt().caps().device_name.c_str(),
                 opts.use_int8_kv ? "INT8" : "FP16",
                 engine.runner.config().max_batch,
                 engine.runner.config().max_seq_len,
                 weight_gib + state_gib, weight_gib, state_gib,
+                engine.runner.config().moe_cpu_layers,
                 engine.runner.ple().is_enabled() ? (engine.runner.ple().is_direct() ? "DIRECT" : "ON") : "OFF",
                 engine.runner.shortlist().valid() ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",

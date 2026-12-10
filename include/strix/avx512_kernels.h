@@ -136,4 +136,46 @@ void tmac_vbmi_gemv_2bit(const uint8_t* packed_weights,
                          int32_t n_rows,
                          int32_t n_cols);
 
+// ============================================================================
+// Tiered CPU-MoE Routed Forward (AVX-512 VNNI / AVX2+FMA+F16C / Scalar)
+// Supports Q4_K, Q5_K, Q6_K, Q3_K, Q8_0 across B=1 decode, B=2..8 verify, B=1..512 prefill,
+// plus optional H_512 FWHT before down (has_had_down) and GPU/CPU shared-expert combine.
+// ============================================================================
+struct MoeCpuLayerParams {
+    GgmlType       gate_type        = GgmlType::Q4_K;
+    GgmlType       up_type          = GgmlType::Q4_K;
+    GgmlType       down_type        = GgmlType::Q5_K;
+    const uint8_t* gate_exps        = nullptr;
+    const uint8_t* up_exps          = nullptr;
+    const uint8_t* down_exps        = nullptr;
+    uint64_t       gate_exp_stride  = 0;
+    uint64_t       up_exp_stride    = 0;
+    uint64_t       down_exp_stride  = 0;
+
+    // Optional CPU fallback for shared expert when GPU shared_overlap is disabled (STRIX_SHARED_OVERLAP=0)
+    GgmlType       sh_gate_type     = GgmlType::Q8_0;
+    GgmlType       sh_up_type       = GgmlType::Q8_0;
+    GgmlType       sh_down_type     = GgmlType::Q8_0;
+    const uint8_t* gate_shexp       = nullptr;
+    const uint8_t* up_shexp         = nullptr;
+    const uint8_t* down_shexp       = nullptr;
+
+    int32_t        d_model          = 2048;
+    int32_t        moe_ffn          = 512;
+    int32_t        shared_ffn       = 512;
+    int32_t        n_experts        = 256;
+    int32_t        top_k            = 8;
+    bool           has_had_down     = false;
+};
+
+void moe_routed_forward(const MoeCpuLayerParams& params,
+                        const float* mixed_in,
+                        const uint32_t* topk_ids,
+                        const float* topk_weights,
+                        const uint32_t* topk_act_k,
+                        const float* shared_gate,
+                        const float* sh_down_in,
+                        float* proj_out,
+                        int32_t batch);
+
 } // namespace strix::avx512
