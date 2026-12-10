@@ -2477,6 +2477,36 @@ TeamRouter::Lease TeamRouter::acquire_idle_fastest_route(const std::unordered_se
     return Lease(this, best, std::move(d), "");
 }
 
+TeamRouter::Lease TeamRouter::acquire_preferred_idle_route(const std::string& preferred_id,
+                                                             const std::string& affinity_key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_ || states_.empty()) return Lease{};
+
+    std::string req = trim_ws(preferred_id);
+    const std::string req_low = to_lower(req);
+    if (req_low.compare(0, 5, "team/") == 0) req = req.substr(5);
+    else if (req_low.compare(0, 6, "swarm/") == 0) req = req.substr(6);
+    if (req.empty()) return Lease{};
+
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& st : states_) {
+        if (!st->config.enabled) continue;
+        if (!(st->config.id == req || iequals(st->config.id, req))) continue;
+        if (now < st->unhealthy_until) return Lease{};
+        if (st->in_flight >= std::max(1, st->config.max_concurrency)) return Lease{};
+
+        st->in_flight++;
+        st->total_requests++;
+        RouteDecision d;
+        d.found          = true;
+        d.allow_failover = true;
+        d.member         = st->config;
+        d.matched_by     = "preferred";
+        return Lease(this, st, std::move(d), affinity_key);
+    }
+    return Lease{};
+}
+
 void TeamRouter::record_wire_stats_internal(const std::shared_ptr<MemberState>& state,
                                             uint64_t raw_tx, uint64_t wire_tx,
                                             uint64_t raw_rx, uint64_t wire_rx) {
@@ -2786,6 +2816,7 @@ namespace {
 struct DispatchTaskSpec {
     std::string id;
     std::string target_member; // "auto", "fastest", member id, role, or alias
+    std::string prefer_member; // soft preference when target_member is a pool target; falls back to target_member if busy/unhealthy
     std::string affinity_key;
     std::string chat_body;     // OpenAI chat completions JSON with stream=false
     bool        allow_hedge = false;
@@ -2845,7 +2876,9 @@ bool is_pool_target(const std::string& t) {
 
 } // namespace
 
-std::pair<int, std::string> TeamRouter::dispatch(const std::string& req_body, const LocalChatFn& local_fn) {
+std::pair<int, std::string> TeamRouter::dispatch(const std::string&           req_body,
+                                                 const LocalChatFn&           local_fn,
+                                                 const DispatchEventCallback& on_event) {
     if (!enabled()) {
         return {400, "{\"error\":{\"message\":\"Team router is not enabled\",\"type\":\"invalid_request_error\"}}"};
     }
@@ -2926,7 +2959,8 @@ std::pair<int, std::string> TeamRouter::dispatch(const std::string& req_body, co
         if (spec.target_member.empty()) {
             spec.target_member = get_json_str(ri.item_json, "model", "auto");
         }
-        spec.allow_hedge = (hedge_ms > 0) && is_pool_target(spec.target_member);
+        spec.prefer_member = trim_ws(get_json_str(ri.item_json, "prefer_member", ""));
+        spec.allow_hedge   = (hedge_ms > 0) && is_pool_target(spec.target_member);
 
         std::string msgs_effective = ri.msgs_raw;
         int override_max_tok = -1;
@@ -3075,10 +3109,41 @@ std::pair<int, std::string> TeamRouter::dispatch(const std::string& req_body, co
 
     // Pre-acquire initial leases in order so concurrent "auto"/role tasks spread deterministically
     // across all idle healthy members before worker threads begin executing.
-    std::vector<Lease> initial_leases;
-    initial_leases.reserve(specs.size());
-    for (const auto& spec : specs) {
-        initial_leases.push_back(acquire_route(spec.target_member, spec.affinity_key, {}, /*fallback_to_local=*/false));
+    // Note: reserve explicit/prefer_member leases FIRST so an earlier generic "auto" task cannot steal
+    // the node explicitly preferred by another task, then fill remaining pool slots.
+    std::vector<Lease> initial_leases(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (!is_pool_target(specs[i].target_member)) {
+            initial_leases[i] = acquire_route(specs[i].target_member, specs[i].affinity_key, {}, /*fallback_to_local=*/false);
+        } else if (!specs[i].prefer_member.empty()) {
+            initial_leases[i] = acquire_preferred_idle_route(specs[i].prefer_member, specs[i].affinity_key);
+        }
+    }
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (!initial_leases[i].valid()) {
+            initial_leases[i] = acquire_route(specs[i].target_member, specs[i].affinity_key, {}, /*fallback_to_local=*/false);
+        }
+    }
+
+    std::mutex event_mu;
+    auto emit_sse = [&](const std::string& name, const std::string& payload) {
+        if (!on_event) return;
+        std::lock_guard<std::mutex> lk(event_mu);
+        on_event(name, payload);
+    };
+
+    if (on_event) {
+        std::ostringstream start_js;
+        start_js << "{\"team\":\"" << json_escape(team_name())
+                 << "\",\"task_count\":" << specs.size() << ",\"tasks\":[";
+        for (size_t i = 0; i < specs.size(); ++i) {
+            if (i > 0) start_js << ",";
+            const std::string m_id = initial_leases[i].valid() ? initial_leases[i].member().id : specs[i].target_member;
+            start_js << "{\"id\":\"" << json_escape(specs[i].id)
+                     << "\",\"member\":\"" << json_escape(m_id) << "\"}";
+        }
+        start_js << "]}";
+        emit_sse("dispatch_start", start_js.str());
     }
 
     std::vector<DispatchTaskResult> results(specs.size());
@@ -3087,92 +3152,105 @@ std::pair<int, std::string> TeamRouter::dispatch(const std::string& req_body, co
 
     for (size_t i = 0; i < specs.size(); ++i) {
         workers.emplace_back([&, i, lease = std::move(initial_leases[i])]() mutable {
+            const bool allow_fallback = is_pool_target(specs[i].target_member);
             if (!specs[i].allow_hedge || !lease.valid() || lease.member().backend == "local") {
                 DispatchTaskResult r = run_single_call(specs[i].target_member, specs[i].affinity_key,
                                                        specs[i].chat_body, std::move(lease),
-                                                       /*fallback_auto_if_missing=*/false, nullptr);
+                                                       allow_fallback, nullptr);
                 r.id = specs[i].id;
                 results[i] = std::move(r);
-                return;
-            }
+            } else {
+                // Optional straggler hedging for remote auto-routed tasks
+                struct HedgeRace {
+                    std::mutex              mu;
+                    std::condition_variable cv;
+                    bool                    primary_done = false;
+                    bool                    has_winner   = false;
+                    int                     finished     = 0;
+                    DispatchTaskResult      winner;
+                    DispatchTaskResult      last_result;
+                };
+                auto race           = std::make_shared<HedgeRace>();
+                auto primary_cancel = std::make_shared<std::atomic<bool>>(false);
+                auto hedge_cancel   = std::make_shared<std::atomic<bool>>(false);
+                const std::string primary_member_id = lease.member().id;
 
-            // Optional straggler hedging for remote auto-routed tasks
-            struct HedgeRace {
-                std::mutex              mu;
-                std::condition_variable cv;
-                bool                    primary_done = false;
-                bool                    has_winner   = false;
-                int                     finished     = 0;
-                DispatchTaskResult      winner;
-                DispatchTaskResult      last_result;
-            };
-            auto race           = std::make_shared<HedgeRace>();
-            auto primary_cancel = std::make_shared<std::atomic<bool>>(false);
-            auto hedge_cancel   = std::make_shared<std::atomic<bool>>(false);
-            const std::string primary_member_id = lease.member().id;
-
-            std::thread t_primary([&, race, primary_cancel, hedge_cancel, l = std::move(lease)]() mutable {
-                DispatchTaskResult r = run_single_call(specs[i].target_member, specs[i].affinity_key,
-                                                       specs[i].chat_body, std::move(l),
-                                                       /*fallback_auto_if_missing=*/false, primary_cancel);
-                r.id = specs[i].id;
-                {
-                    std::lock_guard<std::mutex> lk(race->mu);
-                    race->primary_done = true;
-                    race->finished++;
-                    if (r.ok && !race->has_winner) {
-                        race->has_winner = true;
-                        race->winner     = std::move(r);
-                        hedge_cancel->store(true, std::memory_order_relaxed);
-                    } else {
-                        race->last_result = std::move(r);
+                std::thread t_primary([&, race, primary_cancel, hedge_cancel, l = std::move(lease)]() mutable {
+                    DispatchTaskResult r = run_single_call(specs[i].target_member, specs[i].affinity_key,
+                                                           specs[i].chat_body, std::move(l),
+                                                           allow_fallback, primary_cancel);
+                    r.id = specs[i].id;
+                    {
+                        std::lock_guard<std::mutex> lk(race->mu);
+                        race->primary_done = true;
+                        race->finished++;
+                        if (r.ok && !race->has_winner) {
+                            race->has_winner = true;
+                            race->winner     = std::move(r);
+                            hedge_cancel->store(true, std::memory_order_relaxed);
+                        } else {
+                            race->last_result = std::move(r);
+                        }
                     }
-                }
-                race->cv.notify_all();
-            });
-
-            std::thread t_hedge;
-            bool launched_hedge = false;
-            {
-                std::unique_lock<std::mutex> lk(race->mu);
-                race->cv.wait_for(lk, std::chrono::milliseconds(hedge_ms), [&]() {
-                    return race->primary_done || race->has_winner;
+                    race->cv.notify_all();
                 });
-                if (!race->primary_done && !race->has_winner) {
-                    Lease hedge_lease = acquire_idle_fastest_route({primary_member_id});
-                    if (hedge_lease.valid()) {
-                        launched_hedge = true;
-                        t_hedge = std::thread([&, race, primary_cancel, hedge_cancel, hl = std::move(hedge_lease)]() mutable {
-                            DispatchTaskResult r = run_single_call(specs[i].target_member, "",
-                                                                   specs[i].chat_body, std::move(hl),
-                                                                   /*fallback_auto_if_missing=*/false, hedge_cancel);
-                            r.id     = specs[i].id;
-                            r.hedged = true;
-                            {
-                                std::lock_guard<std::mutex> lk2(race->mu);
-                                race->finished++;
-                                if (r.ok && !race->has_winner) {
-                                    race->has_winner = true;
-                                    race->winner     = std::move(r);
-                                    primary_cancel->store(true, std::memory_order_relaxed);
-                                } else if (!race->has_winner) {
-                                    race->last_result = std::move(r);
+
+                std::thread t_hedge;
+                bool launched_hedge = false;
+                {
+                    std::unique_lock<std::mutex> lk(race->mu);
+                    race->cv.wait_for(lk, std::chrono::milliseconds(hedge_ms), [&]() {
+                        return race->primary_done || race->has_winner;
+                    });
+                    if (!race->primary_done && !race->has_winner) {
+                        Lease hedge_lease = acquire_idle_fastest_route({primary_member_id});
+                        if (hedge_lease.valid()) {
+                            launched_hedge = true;
+                            t_hedge = std::thread([&, race, primary_cancel, hedge_cancel, hl = std::move(hedge_lease)]() mutable {
+                                DispatchTaskResult r = run_single_call(specs[i].target_member, "",
+                                                                       specs[i].chat_body, std::move(hl),
+                                                                       /*fallback_auto_if_missing=*/false, hedge_cancel);
+                                r.id     = specs[i].id;
+                                r.hedged = true;
+                                {
+                                    std::lock_guard<std::mutex> lk2(race->mu);
+                                    race->finished++;
+                                    if (r.ok && !race->has_winner) {
+                                        race->has_winner = true;
+                                        race->winner     = std::move(r);
+                                        primary_cancel->store(true, std::memory_order_relaxed);
+                                    } else if (!race->has_winner) {
+                                        race->last_result = std::move(r);
+                                    }
                                 }
-                            }
-                            race->cv.notify_all();
-                        });
+                                race->cv.notify_all();
+                            });
+                        }
                     }
                 }
+
+                if (launched_hedge) {
+                    std::unique_lock<std::mutex> lk(race->mu);
+                    race->cv.wait(lk, [&]() { return race->has_winner || race->finished >= 2; });
+                }
+                if (t_primary.joinable()) t_primary.join();
+                if (t_hedge.joinable())   t_hedge.join();
+
+                results[i] = race->has_winner ? std::move(race->winner) : std::move(race->last_result);
             }
 
-            if (launched_hedge) {
-                std::unique_lock<std::mutex> lk(race->mu);
-                race->cv.wait(lk, [&]() { return race->has_winner || race->finished >= 2; });
+            if (on_event) {
+                const auto& r = results[i];
+                std::ostringstream wjs;
+                wjs << "{\"id\":\"" << json_escape(r.id)
+                    << "\",\"member\":\"" << json_escape(r.member)
+                    << "\",\"ok\":" << (r.ok ? "true" : "false")
+                    << ",\"hedged\":" << (r.hedged ? "true" : "false")
+                    << ",\"latency_ms\":" << format_fixed(r.latency_ms, 2)
+                    << ",\"content\":\"" << json_escape(r.content) << "\""
+                    << ",\"error\":\"" << json_escape(r.error) << "\"}";
+                emit_sse("worker_done", wjs.str());
             }
-            if (t_primary.joinable()) t_primary.join();
-            if (t_hedge.joinable())   t_hedge.join();
-
-            results[i] = race->has_winner ? std::move(race->winner) : std::move(race->last_result);
         });
     }
     for (auto& w : workers) {
@@ -3211,6 +3289,7 @@ std::pair<int, std::string> TeamRouter::dispatch(const std::string& req_body, co
 
     DispatchTaskResult synth_res;
     if (do_synth) {
+        emit_sse("synthesis_start", std::string("{\"member\":\"") + json_escape(synthesizer) + "\"}");
         std::string synth_sys_prompt = synth_prompt;
         std::string synth_user_msg;
 
@@ -3302,7 +3381,9 @@ std::pair<int, std::string> TeamRouter::dispatch(const std::string& req_body, co
        << ",\"sum_task_ms\":" << format_fixed(sum_task_ms, 2)
        << ",\"speedup\":" << format_fixed(speedup, 2) << "}";
 
-    return {200, js.str()};
+    const std::string out_json = js.str();
+    emit_sse("complete", out_json);
+    return {200, out_json};
 }
 
 } // namespace strix::team

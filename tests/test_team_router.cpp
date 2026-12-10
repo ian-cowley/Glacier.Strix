@@ -1054,6 +1054,67 @@ void test_strix_link_encrypted_dispatch_and_neuralese() {
     std::remove(psk_path.c_str());
 }
 
+void test_dispatch_prefer_member_and_sse_events() {
+    std::printf("[test] 10. Soft prefer_member routing + SSE dispatch event stream...\n");
+    const std::string cfg = R"({
+        "team_name": "sse-prefer-team",
+        "default_strategy": "fastest",
+        "members": [
+            {"id":"lead","role":"lead","backend":"local","model":"m-lead","max_concurrency":1,"priority":1},
+            {"id":"a7-177","role":"worker","backend":"local","model":"m-a7","max_concurrency":1,"priority":3}
+        ]
+    })";
+    strix::team::TeamRouter router;
+    std::string err;
+    EXPECT_TRUE(router.load_from_json(cfg, &err), "sse+prefer config loaded");
+
+    auto local_fn = [](const std::string& /*body*/, const strix::team::TeamMemberConfig& m) -> strix::team::LocalChatResult {
+        strix::team::LocalChatResult r;
+        r.ok = true;
+        r.status_code = 200;
+        r.response_json = "{\"id\":\"1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"from-" + m.id + "\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}";
+        return r;
+    };
+
+    const std::string req = R"({
+        "tasks": [
+            {"id":"arch","member":"lead","messages":[{"role":"user","content":"A"}]},
+            {"id":"risks","member":"auto","prefer_member":"a7-177","messages":[{"role":"user","content":"R"}]}
+        ],
+        "synthesize": true,
+        "synthesizer": "lead"
+    })";
+
+    std::vector<std::string> ev_names;
+    std::vector<std::string> ev_payloads;
+    const auto [code, json] = router.dispatch(
+        req,
+        local_fn,
+        [&](const std::string& name, const std::string& payload) {
+            ev_names.push_back(name);
+            ev_payloads.push_back(payload);
+        });
+
+    EXPECT_TRUE(code == 200, "sse dispatch returned 200");
+    EXPECT_TRUE(ev_names.size() == 5, "emitted dispatch_start, 2x worker_done, synthesis_start, complete");
+    if (ev_names.size() == 5) {
+        EXPECT_TRUE(ev_names[0] == "dispatch_start", "first event is dispatch_start");
+        EXPECT_TRUE(ev_names[1] == "worker_done" && ev_names[2] == "worker_done", "middle events are worker_done");
+        EXPECT_TRUE(ev_names[3] == "synthesis_start", "fourth event is synthesis_start");
+        EXPECT_TRUE(ev_names[4] == "complete", "fifth event is complete");
+        EXPECT_TRUE(ev_payloads[4] == json, "complete payload matches returned response json");
+    }
+    EXPECT_TRUE(json.find("\"id\":\"risks\",\"member\":\"a7-177\"") != std::string::npos,
+                "prefer_member routed risks to a7-177 while idle");
+
+    // Mark a7-177 unhealthy and ensure prefer_member falls back cleanly to lead!
+    router.mark_member_health("a7-177", false, "offline test");
+    const auto [code2, json2] = router.dispatch(req, local_fn);
+    EXPECT_TRUE(code2 == 200, "prefer_member fallback dispatch returned 200");
+    EXPECT_TRUE(json2.find("\"id\":\"risks\",\"member\":\"lead\"") != std::string::npos,
+                "unhealthy prefer_member fell back cleanly to healthy auto member");
+}
+
 } // namespace
 
 int main() {
@@ -1066,6 +1127,7 @@ int main() {
     test_fastest_ewma_routing();
     test_straggler_hedging();
     test_strix_link_encrypted_dispatch_and_neuralese();
+    test_dispatch_prefer_member_and_sse_events();
 
     if (g_failures == 0) {
         std::printf("[PASS] All team_router unit tests passed!\n");

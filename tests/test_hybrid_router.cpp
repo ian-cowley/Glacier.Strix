@@ -39,27 +39,37 @@ void test_long_ctx_gate() {
 }
 
 void test_probation_prose_switch() {
-    std::printf("[test] 3. 8-pass probation prose regime (< 2.50 tok/pass) switches to blk.40 MTP...\n");
+    std::printf("[test] 3. 8-pass probation prose regime (< 2.25 tok/pass & < 42%% acc) switches to blk.40 MTP...\n");
     strix::HybridDrafterRouter router;
     router.configure(true, 8192);
 
-    // 7 passes emitting 2 tokens each = 14 tokens; still in Probation
+    // 7 passes emitting 2 tokens each (1/3 accepted) = 14 tokens; still in Probation
     for (int p = 0; p < 7; ++p) {
         EXPECT_TRUE(router.should_use_dflash2(100 + p * 2, true, true), "probation pass uses DFlash2");
-        router.record_dflash2_pass(2, true);
+        router.record_dflash2_pass(2, true, /*n_accepted=*/1, /*n_drafted=*/3);
         EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::Probation, "still Probation before 8th pass");
     }
-    // 8th pass emits 5 tokens -> total 19 / 8 = 2.375 < 2.50 -> switch to blk.40 MTP
+    // 8th pass emits 3 tokens (2/3) -> total 17 / 8 = 2.125 < 2.25, accept 9/24 = 37.5% < 42% -> switch to blk.40 MTP
     EXPECT_TRUE(router.should_use_dflash2(114, true, true), "8th pass still uses DFlash2");
-    router.record_dflash2_pass(5, true);
-    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::SwitchedMtp, "19/8 < 2.50 must switch to MTP");
-    EXPECT_TRUE(!router.should_use_dflash2(119, true, true), "remainder of turn routes to blk.40 MTP");
+    router.record_dflash2_pass(3, true, /*n_accepted=*/2, /*n_drafted=*/3);
+    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::SwitchedMtp, "17/8 < 2.25 and 37.5% < 42% must switch to MTP");
+    EXPECT_TRUE(!router.should_use_dflash2(117, true, true), "remainder of turn routes to blk.40 MTP");
     EXPECT_TRUE(!router.should_use_dflash2(500, true, true), "stays on blk.40 MTP for remainder of turn");
+
+    // 50% accept on depth=3 (e.g. 2.375 tok/pass on rare code) locks into LockedDFlash instead of premature switch
+    router.reset_turn();
+    for (int p = 0; p < 5; ++p) {
+        router.record_dflash2_pass(2, true, /*n_accepted=*/1, /*n_drafted=*/3);
+    }
+    for (int p = 5; p < 8; ++p) {
+        router.record_dflash2_pass(3, true, /*n_accepted=*/2, /*n_drafted=*/3);
+    }
+    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::LockedDFlash, "2.375 tok/pass / 45.8% accept locks DFlash2");
 
     // New turn resets probation cleanly
     router.reset_turn();
     EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::Probation, "reset_turn restores Probation");
-    EXPECT_TRUE(router.passes == 0 && router.emitted == 0, "reset_turn zeroes counters");
+    EXPECT_TRUE(router.passes == 0 && router.emitted == 0 && router.probation_accepted == 0, "reset_turn zeroes counters");
     EXPECT_TRUE(router.should_use_dflash2(100, true, true), "new turn starts on DFlash2");
 }
 

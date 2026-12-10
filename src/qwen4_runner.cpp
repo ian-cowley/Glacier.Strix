@@ -4269,9 +4269,43 @@ bool run_prefix_cache_selftest(std::string* report) {
                    && !std::filesystem::exists(disk_root / "v1" / lru_a.filename, fs_ec);
     }
 
+    // 9. Cross-Turn Prompt-Lookup rolling pool & -1 boundary sentinel safety
+    bool cross_turn_lookup_ok = false;
+    {
+        MtpSpeculator spec(nullptr);
+        Qwen4Tokenizer dummy_tok;
+        spec.set_prompt_lookup(true, 6, 3);
+
+        const int32_t turn1[] = { 101, 102, 103, 104, 105, 106, 107, 108 };
+        spec.append_cross_turn_tokens(turn1, 8);
+
+        // Turn 2 ends with [101, 102, 103, 104] -> must draft [105, 106, 107, 108] from Turn 1
+        const int32_t turn2_hit[] = { 500, 501, 101, 102, 103, 104 };
+        spec.reset_context(turn2_hit, 6);
+        int32_t draft[8] = {};
+        int32_t match_ngram = 0;
+        const int32_t n_hit = spec.lookup_index().lookup(dummy_tok, 3, 6, false, draft, &match_ngram);
+        const bool hit_ok = (n_hit == 4 && draft[0] == 105 && draft[1] == 106 && draft[2] == 107 && draft[3] == 108);
+
+        // Turn 2 suffix bridging Turn 1 end [107, 108] + Turn 2 start [500, 501] must NOT match across -1 sentinel!
+        const int32_t turn2_bridge[] = { 700, 701, 107, 108, 500, 501 };
+        // Seed turn2_hit into pool then reset with bridge query
+        spec.append_cross_turn_tokens(turn2_hit, 6);
+        spec.reset_context(turn2_bridge, 6);
+        int32_t draft_bridge[8] = {};
+        const int32_t n_bridge = spec.lookup_index().lookup(dummy_tok, 3, 6, false, draft_bridge, nullptr);
+
+        // Rolling cap <= 8192 tokens
+        std::vector<int32_t> big(9000, 42);
+        spec.append_cross_turn_tokens(big.data(), static_cast<int32_t>(big.size()));
+        const bool cap_ok = (spec.cross_turn_pool_size() <= 8192);
+
+        cross_turn_lookup_ok = hit_ok && (n_bridge == 0) && cap_ok;
+    }
+
     const bool disk_ok = w_ok && reload_ok && disk_restore_exact && no_redemote_ok &&
                          crc_reject_ok && compat_reject_ok && disk_lru_ok;
-    const bool ok = ram_ok && disk_ok;
+    const bool ok = ram_ok && disk_ok && cross_turn_lookup_ok;
     if (report) {
         std::ostringstream oss;
         oss << "turn2_stripped_hit=" << hit_len << "/" << d2_turn2.size()
@@ -4283,7 +4317,8 @@ bool run_prefix_cache_selftest(std::string* report) {
             << ", disk_reload_crc_exact=" << (disk_restore_exact && reload_ok && no_redemote_ok ? "PASS" : "FAIL")
             << ", disk_crc_corrupt_reject=" << (crc_reject_ok ? "PASS" : "FAIL")
             << ", disk_compat_reject=" << (compat_reject_ok ? "PASS" : "FAIL")
-            << ", disk_lru_evict=" << (disk_lru_ok ? "PASS" : "FAIL");
+            << ", disk_lru_evict=" << (disk_lru_ok ? "PASS" : "FAIL")
+            << ", cross_turn_lookup_pool=" << (cross_turn_lookup_ok ? "PASS" : "FAIL");
         *report = oss.str();
     }
     return ok;

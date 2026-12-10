@@ -516,23 +516,26 @@ struct HybridDrafterRouter {
 
     static constexpr int32_t kProbationPasses   = 8;
     static constexpr int32_t kReprobePasses     = 4;
-    static constexpr double  kLockThreshold     = 2.50;
+    static constexpr double  kLockThreshold     = 2.25;
+    static constexpr double  kLockMinAcceptRate = 0.42;
     static constexpr double  kContinuousMinEmit = 2.00;
     static constexpr double  kContinuousMinAcc  = 0.25;
     static constexpr int32_t kLowStreakTrigger  = 6;
     static constexpr int32_t kReprobeCooldown   = 24;
 
-    bool    enabled          = false;
-    int32_t long_ctx         = 8192;
-    State   state            = State::Probation;
-    int32_t passes           = 0;
-    int32_t target_passes    = kProbationPasses;
-    int64_t emitted          = 0;
-    double  ema_emitted      = 3.0;
-    double  ema_accept       = 0.55;
-    int32_t low_streak       = 0;
-    int32_t reprobe_cooldown = 0;
-    bool    switched_by_ctx  = false;
+    bool    enabled            = false;
+    int32_t long_ctx           = 8192;
+    State   state              = State::Probation;
+    int32_t passes             = 0;
+    int32_t target_passes      = kProbationPasses;
+    int64_t emitted            = 0;
+    int64_t probation_accepted = 0;
+    int64_t probation_drafted  = 0;
+    double  ema_emitted        = 3.0;
+    double  ema_accept         = 0.55;
+    int32_t low_streak         = 0;
+    int32_t reprobe_cooldown   = 0;
+    bool    switched_by_ctx    = false;
 
     void configure(bool on, int32_t max_pos = 8192) {
         enabled  = on;
@@ -541,15 +544,17 @@ struct HybridDrafterRouter {
     }
 
     void reset_turn() {
-        state            = State::Probation;
-        passes           = 0;
-        target_passes    = kProbationPasses;
-        emitted          = 0;
-        ema_emitted      = 3.0;
-        ema_accept       = 0.55;
-        low_streak       = 0;
-        reprobe_cooldown = 0;
-        switched_by_ctx  = false;
+        state              = State::Probation;
+        passes             = 0;
+        target_passes      = kProbationPasses;
+        emitted            = 0;
+        probation_accepted = 0;
+        probation_drafted  = 0;
+        ema_emitted        = 3.0;
+        ema_accept         = 0.55;
+        low_streak         = 0;
+        reprobe_cooldown   = 0;
+        switched_by_ctx    = false;
     }
 
     bool should_use_dflash2(int32_t pos, bool has_dflash2, bool can_mtp) {
@@ -580,9 +585,18 @@ struct HybridDrafterRouter {
         if (state == State::Probation) {
             ++passes;
             emitted += n_emitted;
+            if (n_drafted > 0 && n_accepted >= 0) {
+                probation_accepted += n_accepted;
+                probation_drafted  += n_drafted;
+            }
             if (passes >= target_passes) {
                 const double mean_emitted = static_cast<double>(emitted) / static_cast<double>(passes);
-                if (mean_emitted < kLockThreshold && can_mtp) {
+                const double mean_acc = (probation_drafted > 0)
+                    ? (static_cast<double>(probation_accepted) / static_cast<double>(probation_drafted))
+                    : 0.0;
+                const bool pass_probation = (mean_emitted >= kLockThreshold)
+                                         || (probation_drafted > 0 && mean_acc >= kLockMinAcceptRate);
+                if (!pass_probation && can_mtp) {
                     state            = State::SwitchedMtp;
                     switched_by_ctx  = false;
                     reprobe_cooldown = kReprobeCooldown;
@@ -616,13 +630,15 @@ struct HybridDrafterRouter {
         if (!enabled || state != State::SwitchedMtp || switched_by_ctx || pos >= long_ctx) return;
         if (reprobe_cooldown > 0) --reprobe_cooldown;
         if (reprobe_cooldown <= 0) {
-            state         = State::Probation;
-            passes        = 0;
-            target_passes = kReprobePasses;
-            emitted       = 0;
-            ema_emitted   = 2.5;
-            ema_accept    = 0.45;
-            low_streak    = 0;
+            state              = State::Probation;
+            passes             = 0;
+            target_passes      = kReprobePasses;
+            emitted            = 0;
+            probation_accepted = 0;
+            probation_drafted  = 0;
+            ema_emitted        = 2.5;
+            ema_accept         = 0.45;
+            low_streak         = 0;
         }
     }
 
@@ -677,8 +693,18 @@ public:
     int32_t lookup_max() const { return lookup_max_; }
 
     void reset_context(const int32_t* prompt_tokens, int32_t n_prompt) {
-        if (prompt_lookup_enabled_) {
-            lookup_idx_.reset(prompt_tokens, n_prompt);
+        if (!prompt_lookup_enabled_) return;
+        lookup_idx_.reset(nullptr, 0);
+        if (!cross_turn_pool_.empty()) {
+            for (int32_t tok : cross_turn_pool_) {
+                lookup_idx_.push_token(tok);
+            }
+            lookup_idx_.push_token(-1); // boundary sentinel so cross-turn n-grams never bridge turns
+        }
+        if (prompt_tokens && n_prompt > 0) {
+            for (int32_t i = 0; i < n_prompt; ++i) {
+                lookup_idx_.push_token(prompt_tokens[i]);
+            }
         }
     }
     void push_context_token(int32_t tok) {
@@ -686,6 +712,27 @@ public:
             lookup_idx_.push_token(tok);
         }
     }
+    void append_cross_turn_tokens(const int32_t* toks, int32_t count) {
+        if (!toks || count <= 0) return;
+        constexpr size_t kMaxPoolTokens = 8192;
+        if (!cross_turn_pool_.empty()) {
+            cross_turn_pool_.push_back(-1);
+        }
+        const int32_t start = (count > static_cast<int32_t>(kMaxPoolTokens))
+            ? (count - static_cast<int32_t>(kMaxPoolTokens))
+            : 0;
+        cross_turn_pool_.insert(cross_turn_pool_.end(), toks + start, toks + count);
+        if (cross_turn_pool_.size() > kMaxPoolTokens) {
+            const size_t trim = cross_turn_pool_.size() - kMaxPoolTokens;
+            cross_turn_pool_.erase(cross_turn_pool_.begin(), cross_turn_pool_.begin() + static_cast<ptrdiff_t>(trim));
+            while (!cross_turn_pool_.empty() && cross_turn_pool_.front() < 0) {
+                cross_turn_pool_.erase(cross_turn_pool_.begin());
+            }
+        }
+    }
+    void clear_cross_turn_pool() { cross_turn_pool_.clear(); }
+    size_t cross_turn_pool_size() const { return cross_turn_pool_.size(); }
+    const PromptLookupIndex& lookup_index() const { return lookup_idx_; }
 
     // Execute one speculative round starting from `cur_token` at sequence position `pos`.
     // Emits 1..(depth+1) verified tokens into `out_tokens[0..max_out-1]` (strictly lossless under greedy or stochastic).
@@ -742,8 +789,9 @@ private:
     int32_t             lookup_hit_streak_     = 0;
     int32_t             ar_cooldown_rem_       = 0;
     int32_t             ar_low_streak_         = 0;
-    PromptLookupIndex   lookup_idx_{};
-    HybridDrafterRouter hybrid_router_{};
+    PromptLookupIndex    lookup_idx_{};
+    std::vector<int32_t> cross_turn_pool_{};
+    HybridDrafterRouter  hybrid_router_{};
 };
 
 // Standalone verification test for multi-turn prefix cache eviction, host-RAM spillover,

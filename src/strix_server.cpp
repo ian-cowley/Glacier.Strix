@@ -1750,53 +1750,97 @@ bool handle_local_chat_http(ServerContext&      ctx,
         const ResponseSink* sink;
         bool                filter_tool_xml;
         bool                in_tool_call;
+        bool                in_thinking;
         std::string         chunk_pfx;
         std::string         full_text;
         std::string         hold_buf;
         std::string         utf8_pending;
+        std::string         utf8_pending_r;
         std::string         pending_sse;
 
-        void emit_raw_chunk(const std::string& text) {
+        void emit_raw_chunk(const char* field, const std::string& text) {
             if (text.empty()) return;
             pending_sse += chunk_pfx;
-            pending_sse += "{\"content\":\"";
+            pending_sse += "{\"";
+            pending_sse += field;
+            pending_sse += "\":\"";
             pending_sse += json_escape(text);
             pending_sse += "\"},\"finish_reason\":null}]}\n\n";
         }
 
-        void emit_content(const std::string& text) {
+        void emit_utf8_field(const char* field, std::string& pending, const std::string& text) {
             if (text.empty()) return;
-            utf8_pending.append(text);
-            const size_t rem = trailing_incomplete_utf8_len(utf8_pending);
-            const size_t ready = utf8_pending.size() - rem;
+            pending.append(text);
+            const size_t rem = trailing_incomplete_utf8_len(pending);
+            const size_t ready = pending.size() - rem;
             if (ready > 0) {
-                emit_raw_chunk(utf8_pending.substr(0, ready));
-                utf8_pending.erase(0, ready);
+                emit_raw_chunk(field, pending.substr(0, ready));
+                pending.erase(0, ready);
+            }
+        }
+
+        void emit_content(const std::string& text) {
+            emit_utf8_field("content", utf8_pending, text);
+        }
+
+        void emit_reasoning(const std::string& text) {
+            emit_utf8_field("reasoning_content", utf8_pending_r, text);
+        }
+
+        void flush_utf8_field(const char* field, std::string& pending) {
+            if (!pending.empty()) {
+                const size_t rem = trailing_incomplete_utf8_len(pending);
+                if (rem < pending.size()) {
+                    emit_raw_chunk(field, pending.substr(0, pending.size() - rem));
+                }
+                pending.clear();
             }
         }
 
         void flush_utf8_tail() {
-            if (!utf8_pending.empty()) {
-                const size_t rem = trailing_incomplete_utf8_len(utf8_pending);
-                if (rem < utf8_pending.size()) {
-                    emit_raw_chunk(utf8_pending.substr(0, utf8_pending.size() - rem));
-                }
-                utf8_pending.clear();
-            }
+            flush_utf8_field("reasoning_content", utf8_pending_r);
+            flush_utf8_field("content", utf8_pending);
         }
     };
-    StreamCtx sctx{&sink, !p.tools.compact_defs.empty(), false, chunk_pfx, "", "", "", ""};
+    StreamCtx sctx{&sink, !p.tools.compact_defs.empty(), false, p.enable_thinking_eff, chunk_pfx, "", "", "", "", ""};
     sctx.full_text.reserve(static_cast<size_t>(std::max<int32_t>(64, max_tok)) * 6);
     sctx.pending_sse.reserve(4096);
 
     auto cb = [](int32_t /*tok*/, const char* piece, void* ud) -> int {
         auto* s = static_cast<StreamCtx*>(ud);
         s->full_text.append(piece);
-        if (!s->filter_tool_xml) {
-            s->emit_content(piece);
-            return 0;
+        if (s->in_thinking) {
+            s->hold_buf.append(piece);
+            size_t end_th = s->hold_buf.find("</think>");
+            if (end_th == std::string::npos) {
+                size_t keep = partial_tag_suffix_len(s->hold_buf, "</think>", 8);
+                size_t emit_len = s->hold_buf.size() - keep;
+                if (emit_len > 0) {
+                    s->emit_reasoning(s->hold_buf.substr(0, emit_len));
+                    s->hold_buf.erase(0, emit_len);
+                }
+                return 0;
+            }
+            if (end_th > 0) {
+                s->emit_reasoning(s->hold_buf.substr(0, end_th));
+            }
+            s->flush_utf8_field("reasoning_content", s->utf8_pending_r);
+            s->hold_buf.erase(0, end_th + 8);
+            s->in_thinking = false;
+            if (!s->filter_tool_xml) {
+                if (!s->hold_buf.empty()) {
+                    s->emit_content(s->hold_buf);
+                    s->hold_buf.clear();
+                }
+                return 0;
+            }
+        } else {
+            if (!s->filter_tool_xml) {
+                s->emit_content(piece);
+                return 0;
+            }
+            s->hold_buf.append(piece);
         }
-        s->hold_buf.append(piece);
         while (!s->hold_buf.empty()) {
             if (s->in_tool_call) {
                 size_t end_p = s->hold_buf.find("</tool_call>");
@@ -1846,7 +1890,10 @@ bool handle_local_chat_http(ServerContext&      ctx,
     ctx.engine.round_flush_cb = nullptr;
     ctx.engine.round_flush_ud = nullptr;
 
-    if (!sctx.in_tool_call && !sctx.hold_buf.empty()) {
+    if (sctx.in_thinking && !sctx.hold_buf.empty()) {
+        sctx.emit_reasoning(sctx.hold_buf);
+        sctx.hold_buf.clear();
+    } else if (!sctx.in_tool_call && !sctx.hold_buf.empty()) {
         sctx.emit_content(sctx.hold_buf);
         sctx.hold_buf.clear();
     }
@@ -2358,8 +2405,41 @@ void dispatch_http_request(ServerContext&           ctx,
         auto local_fn = [&ctx](const std::string& task_body, const strix::team::TeamMemberConfig& m) {
             return run_local_chat_buffered(ctx, task_body, m.id);
         };
-        const auto [status_code, resp_json] = ctx.team_router.dispatch(req.body, local_fn);
-        sink.send_json(status_code, resp_json);
+        const bool want_stream = strix::team::get_json_bool(req.body, "stream", false);
+        if (!want_stream) {
+            const auto [status_code, resp_json] = ctx.team_router.dispatch(req.body, local_fn);
+            sink.send_json(status_code, resp_json);
+            return;
+        }
+
+        bool stream_started = false;
+        bool stream_broken  = false;
+        const auto [status_code, resp_json] = ctx.team_router.dispatch(
+            req.body,
+            local_fn,
+            [&](const std::string& event_name, const std::string& data_json) {
+                if (stream_broken) return;
+                if (!stream_started) {
+                    if (!sink.begin_stream(200, "text/event-stream", /*is_sse=*/true)) {
+                        stream_broken = true;
+                        return;
+                    }
+                    stream_started = true;
+                }
+                const std::string frame = "event: " + event_name + "\ndata: " + data_json + "\n\n";
+                if (!sink.write_stream_chunk(frame)) {
+                    stream_broken = true;
+                }
+            });
+
+        if (!stream_started) {
+            sink.send_json(status_code, resp_json);
+            return;
+        }
+        if (!stream_broken) {
+            (void)sink.write_stream_chunk("data: [DONE]\n\n");
+        }
+        sink.end_stream();
         return;
     }
 

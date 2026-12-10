@@ -216,7 +216,8 @@ struct LocalChatResult {
     std::string error;
 };
 
-using LocalChatFn = std::function<LocalChatResult(const std::string& req_body, const TeamMemberConfig& member)>;
+using LocalChatFn         = std::function<LocalChatResult(const std::string& req_body, const TeamMemberConfig& member)>;
+using DispatchEventCallback = std::function<void(const std::string& event_name, const std::string& data_json)>;
 
 class TeamRouter {
 public:
@@ -286,6 +287,10 @@ public:
     // preferring the fastest idle member (used by straggler hedging).
     Lease acquire_idle_fastest_route(const std::unordered_set<std::string>& excluded_ids);
 
+    // Acquire a soft-preferred healthy & idle member lease (returns invalid Lease if unhealthy/busy/disabled).
+    Lease acquire_preferred_idle_route(const std::string& preferred_id,
+                                       const std::string& affinity_key = "");
+
     // Explicitly mark a member healthy or unhealthy (useful for tests & probes).
     void mark_member_health(const std::string& member_id,
                             bool               healthy,
@@ -302,7 +307,10 @@ public:
 
     // Execute POST /v1/team/dispatch (parallel fan-out, optional NSL v1 Neuralese, hedging & synthesis).
     // Returns HTTP status code (200 or 400) and response JSON body.
-    std::pair<int, std::string> dispatch(const std::string& req_body, const LocalChatFn& local_fn);
+    // When on_event is non-null, emits live SSE milestones: dispatch_start, worker_done, synthesis_start, complete.
+    std::pair<int, std::string> dispatch(const std::string&           req_body,
+                                         const LocalChatFn&           local_fn,
+                                         const DispatchEventCallback& on_event = nullptr);
 
 private:
     void record_wire_stats_internal(const std::shared_ptr<MemberState>& state,

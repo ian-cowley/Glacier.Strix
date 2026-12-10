@@ -2,6 +2,13 @@
 
 All notable changes to `Glacier.Strix` are documented here chronologically.
 
+## 2026-12-10
+
+### Added & Changed
+- **Real-Time SSE `reasoning_content` & Multi-Node Dispatch Routing (`include/strix/team_router.h`, `src/team_router.cpp`, `src/strix_server.cpp`, `tests/test_team_router.cpp`):** Adds `"stream": true` Server-Sent Events support on `POST /v1/team/dispatch` and `/v1/swarm/dispatch` emitting `dispatch_start`, `worker_done`, `synthesis_start`, and `complete` events (preserving JSON `400` responses on early validation failures), streams pre-`</think>` tokens in real time under `delta.reasoning_content` (and post-`</think>` tokens under `delta.content`) on `/v1/chat/completions` when `enable_thinking: true`, and adds soft `prefer_member` scheduling (`acquire_preferred_idle_route`) so specialized roles target diverse models with automatic idle-peer failover. Verified in live 4-node fleet tests (`4/4` healthy over `strixs` `X25519+ML-KEM-768+ChaCha20-Poly1305`, `24.42%` aggregate wire savings, `risks=a7-177`, `1.36x` parallel speedup, `1.26x` Neuralese shorthand wire ratio) and `test_team_router` (`10/10` PASS).
+- **`DFlash2` Probation Hardening & Cross-Turn Prompt-Lookup Pool (`src/engine_internal.h`, `src/mtp_speculator.cpp`, `src/qwen4_runner.cpp`, `tests/test_hybrid_router.cpp`):** Sets `HybridDrafterRouter` lock criteria to `>= 2.25` tokens/pass OR `>= 42%` acceptance over the 8-pass probation window (`cur_dflash_depth_` floored at `min(3, max_d)` during probation) so rare syntax/FFI turns stay on `DFlash2` without regressing prose, and adds an `8,192`-token rolling `cross_turn_pool_` separated by `-1` boundary sentinels so `PromptLookupIndex` carries identifiers across single-turn/team invocations while clearing cleanly across `reset_context`. Verified via `--test-prefix-cache` (`cross_turn_lookup_pool=PASS`) and live EVO-X1 `.200` `bench_fleet.py` (`code_spsc 46.1 t/s`, `rare_python_ctypes 47.1 t/s`, `prose 36.9 t/s`, `cross_turn_a 60.1 t/s`, `cross_turn_b_lookup 40.3 t/s`).
+- **Disk-Backed Prefix Cache & One-Command Fleet Benchmark (`scripts/bench_fleet.py`, `--cache-disk`, `--cache-disk-gb`):** Persists prefix-cache checkpoints across server restarts (`18 ckpts / 1768.6 MiB` loaded on `.200`) and adds `scripts/bench_fleet.py` to validate `/v1/team?probe=1`, streaming SSE `/v1/team/dispatch`, `DFlash2`/cross-turn decode, and cold vs warm prefix cache hits (`1648` tokens: `71.9 ms` warm hit vs `3321.6 ms` cold miss).
+
 ## 2026-12-09
 
 ### Added & Changed

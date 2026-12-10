@@ -76,7 +76,7 @@ void PromptLookupIndex::push_token(int32_t tok) {
     const int32_t idx = static_cast<int32_t>(tokens_.size());
     tokens_.push_back(tok);
 
-    if (idx >= 2) {
+    if (idx >= 2 && tokens_[idx - 2] >= 0 && tokens_[idx - 1] >= 0 && tok >= 0) {
         const uint32_t h3 = hash3(tokens_[idx - 2], tokens_[idx - 1], tok) & kHashMask;
         prev3_.push_back(head3_[h3]);
         head3_[h3] = idx;
@@ -84,7 +84,7 @@ void PromptLookupIndex::push_token(int32_t tok) {
         prev3_.push_back(-1);
     }
 
-    if (idx >= 3) {
+    if (idx >= 3 && tokens_[idx - 3] >= 0 && tokens_[idx - 2] >= 0 && tokens_[idx - 1] >= 0 && tok >= 0) {
         const uint32_t h4 = hash4(tokens_[idx - 3], tokens_[idx - 2], tokens_[idx - 1], tok) & kHashMask;
         prev4_.push_back(head4_[h4]);
         head4_[h4] = idx;
@@ -103,8 +103,8 @@ int32_t PromptLookupIndex::lookup(const Qwen4Tokenizer& tok,
     if (N < 5 || max_draft < min_draft || !out_draft) return 0;
 
     auto is_boundary = [&](int32_t id) -> bool {
-        // Stop before EOS / stop tokens / <|im_start|> (248045) / <|endoftext|> (248044)
-        return tok.is_stop_token(id) || id == 248045 || id == 248044;
+        // Stop before turn sentinels (<0) or EOS / stop tokens / <|im_start|> (248045) / <|endoftext|> (248044)
+        return id < 0 || tok.is_stop_token(id) || id == 248045 || id == 248044;
     };
 
     auto scan_chain = [&](const std::vector<int32_t>& head,
@@ -120,7 +120,8 @@ int32_t PromptLookupIndex::lookup(const Qwen4Tokenizer& tok,
 
             bool exact = true;
             for (int32_t j = 0; j < ngram; ++j) {
-                if (tokens_[p - j] != tokens_[N - 1 - j]) {
+                const int32_t tv = tokens_[p - j];
+                if (tv < 0 || tv != tokens_[N - 1 - j]) {
                     exact = false;
                     break;
                 }
@@ -138,6 +139,7 @@ int32_t PromptLookupIndex::lookup(const Qwen4Tokenizer& tok,
             // Prefer longest extended suffix match (up to 12 tokens); ties stay with most recent `p`
             int32_t ext = ngram;
             while (ext < 12 && (p - ext) >= 0 && (N - 1 - ext) >= 0 &&
+                   tokens_[p - ext] >= 0 &&
                    tokens_[p - ext] == tokens_[N - 1 - ext]) {
                 ++ext;
             }
@@ -157,10 +159,16 @@ int32_t PromptLookupIndex::lookup(const Qwen4Tokenizer& tok,
         return best_count;
     };
 
+    if (tokens_[N - 1] < 0 || tokens_[N - 2] < 0 || tokens_[N - 3] < 0) {
+        return 0;
+    }
+
     // 1. Primary 4-gram suffix match
-    const uint32_t h4 = hash4(tokens_[N - 4], tokens_[N - 3], tokens_[N - 2], tokens_[N - 1]) & kHashMask;
-    int32_t n4 = scan_chain(head4_, prev4_, h4, 4);
-    if (n4 >= min_draft) return n4;
+    if (tokens_[N - 4] >= 0) {
+        const uint32_t h4 = hash4(tokens_[N - 4], tokens_[N - 3], tokens_[N - 2], tokens_[N - 1]) & kHashMask;
+        int32_t n4 = scan_chain(head4_, prev4_, h4, 4);
+        if (n4 >= min_draft) return n4;
+    }
 
     // 2. Optional 3-gram fallback
     if (allow_3gram) {
@@ -247,6 +255,10 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         int32_t depth = max_d;
         if (adaptive_depth_) {
             if (cur_dflash_depth_ <= 0) cur_dflash_depth_ = std::min<int32_t>(max_d, 3);
+            if (hybrid_router_.enabled && hybrid_router_.state == HybridDrafterRouter::State::Probation) {
+                // Keep probation at >= 3 draft tokens so adaptive dips cannot starve pass yield before locking.
+                cur_dflash_depth_ = std::max<int32_t>(cur_dflash_depth_, std::min<int32_t>(3, max_d));
+            }
             depth = std::clamp<int32_t>(cur_dflash_depth_, 2, std::max<int32_t>(2, max_d));
             depth = std::min<int32_t>(depth, max_d);
         }
@@ -786,12 +798,15 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
     int32_t generated = 0;
     const int32_t max_tokens = gen.max_tokens > 0 ? gen.max_tokens : 128;
+    std::vector<int32_t> turn_emitted;
+    turn_emitted.reserve(static_cast<size_t>(std::min<int32_t>(max_tokens, 4096)));
 
     auto emit_one = [&](int32_t tok) -> bool {
         if (runner.tokenizer().is_stop_token(tok)) {
             return false;
         }
         ++generated;
+        turn_emitted.push_back(tok);
         if (callback) {
             std::string piece = runner.tokenizer().decode_token(tok, /*skip_special=*/false);
             if (callback(tok, piece.c_str(), user_data) != 0) {
@@ -824,6 +839,17 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
         pos = runner.current_pos();
     }
     const double t_d1 = now_ms();
+
+    // Seed rolling cross-turn prompt-lookup pool with prompt tail (up to 2048 tokens) + this turn's generated tokens.
+    if (speculator.prompt_lookup_enabled()) {
+        if (prompt_tokens && n_prompt > 0) {
+            const int32_t tail_n = std::min<int32_t>(n_prompt, 2048);
+            speculator.append_cross_turn_tokens(prompt_tokens + (n_prompt - tail_n), tail_n);
+        }
+        if (!turn_emitted.empty()) {
+            speculator.append_cross_turn_tokens(turn_emitted.data(), static_cast<int32_t>(turn_emitted.size()));
+        }
+    }
 
     // Save post-generation checkpoint (L_turn_end, non-boundary) so verbatim continuations cache Turn-1 output
     // without ever evicting the session's pre-thinking L_prompt boundary checkpoint!
