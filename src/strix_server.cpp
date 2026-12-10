@@ -2611,6 +2611,14 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("STRIX_CACHE_DISK_GB")) {
         try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(e)));
     }
+    if (const char* e = std::getenv("STRIX_MOE_CPU_LAYERS")) {
+        const int32_t v = std::atoi(e);
+        if (v >= 0) opts.moe_cpu_layers = v;
+    }
+    if (const char* e = std::getenv("STRIX_VRAM_BUDGET_GB")) {
+        const float v = std::strtof(e, nullptr);
+        if (v > 0.0f) opts.vram_budget_gb = v;
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2658,6 +2666,8 @@ int main(int argc, char** argv) {
         else if (a == "--adaptive-k")             opts.adaptive_k_threshold = std::strtof(next_val().c_str(), nullptr);
         else if (a == "--adaptive-k-min")         opts.adaptive_k_min = std::atoi(next_val().c_str());
         else if (a == "--moe-spec")               opts.moe_spec_budget = std::atoi(next_val().c_str());
+        else if (a == "--moe-cpu-layers")         opts.moe_cpu_layers = std::max(0, std::atoi(next_val().c_str()));
+        else if (a == "--vram-budget-gb")         opts.vram_budget_gb = std::max(0.0f, std::strtof(next_val().c_str(), nullptr));
         else if (a == "--bf16-gdn")               opts.use_bf16_deltanet_state = true;
         else if (a == "--hadamard")               opts.use_hadamard_tier2 = true;
         else if (a == "--kv") {
@@ -2775,10 +2785,11 @@ int main(int argc, char** argv) {
     const std::string disk_banner = opts.cache_disk_dir.empty()
         ? std::string("OFF")
         : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MoE-CPU=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                 host.c_str(), port,
                 opts.use_int8_kv ? "INT8" : "FP16",
                 engine.runner.config().max_batch,
+                engine.runner.config().moe_cpu_layers,
                 opts.use_mtp ? "ON" : "OFF",
                 mtp_adaptive ? "(adaptive)" : "",
                 engine.runner.dflash2().valid() ? (engine.runner.dflash2().quant_mode() == 2 ? "ON(Q4_K)" : (engine.runner.dflash2().quant_mode() == 1 ? "ON(Q8_0)" : "ON(BF16)")) : "OFF",

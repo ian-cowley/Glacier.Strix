@@ -1140,7 +1140,7 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
         std::memset(steer_buf_.host_ptr, 0, static_cast<size_t>(kMaxSteerLayers * 2) * kSteerSlotBytes);
     }
 
-    if (opts_.use_prerecorded_cb) {
+    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0) {
         record_prerecorded_single_cb();
     }
 
@@ -1182,6 +1182,7 @@ void Qwen4Runner::destroy() {
     }
     if (probe_hidden_buf_.valid()) { rt_.free_buffer(probe_hidden_buf_); }
     if (steer_buf_.valid())        { rt_.free_buffer(steer_buf_); }
+    if (scratch_.moe_cpu_xfer.valid()) { rt_.free_buffer(scratch_.moe_cpu_xfer); }
     clear_prefix_cache();
     {
         std::lock_guard<std::mutex> lk(prefix_meta_mu_);
@@ -2895,11 +2896,107 @@ void Qwen4Runner::record_layer(VkCommandBuffer cb,
                        opts_.adaptive_k_threshold,
                        opts_.adaptive_k_min,
                        is_tree_verify ? opts_.moe_spec_budget : 0);
-    if (!vk_.shared_overlap_enabled()) {
+    if (lw.routed_moe_on_cpu) {
+        const bool gpu_shared = vk_.shared_overlap_enabled();
+        if (gpu_shared) {
+            const bool use_wmma_moe = (ffn_batch >= 32u) && rt_.caps().has_coop_matrix_f16;
+            const bool has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
+            if (ffn_batch == 1u || (!use_wmma_moe && has_had_down)) {
+                rt_.cmd_barrier_compute(cb);
+                if (has_had_down) {
+                    vk_.cmd_fwht(cb, sc.sh_act_f32.bda, static_cast<uint32_t>(cfg.shared_ffn),
+                                 ffn_batch * static_cast<uint32_t>(cfg.shared_ffn));
+                    rt_.cmd_barrier_compute(cb);
+                }
+                vk_.cmd_linear(cb, lw.ffn_down_shexp, sc.sh_act_f32.bda,
+                               sc.sh_act_q8_q.bda, sc.sh_act_q8_ds.bda, sc.sh_down.bda, ffn_batch, false);
+            }
+        }
+
+        {
+            VkMemoryBarrier mb{};
+            mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cb,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
+
+        const auto& lay = sc.moe_cpu_layout;
+        const size_t ffn_b    = static_cast<size_t>(ffn_batch);
+        const size_t d_bytes  = ffn_b * static_cast<size_t>(cfg.d_model) * sizeof(float);
+        const size_t id_bytes = ffn_b * static_cast<size_t>(cfg.top_k) * sizeof(uint32_t);
+        const size_t wt_bytes = ffn_b * static_cast<size_t>(cfg.top_k) * sizeof(float);
+        const size_t ak_bytes = ffn_b * sizeof(uint32_t);
+        const size_t sg_bytes = ffn_b * sizeof(float);
+
+        auto copy_to_xfer = [&](const VkBufferRef& src, size_t dst_off, size_t bytes) {
+            VkBufferCopy cpy{src.offset, sc.moe_cpu_xfer.offset + dst_off, bytes};
+            vkCmdCopyBuffer(cb, src.buffer, sc.moe_cpu_xfer.buffer, 1, &cpy);
+        };
+        copy_to_xfer(sc.mixed,         lay.mixed_off,        d_bytes);
+        copy_to_xfer(sc.topk_ids,      lay.topk_ids_off,     id_bytes);
+        copy_to_xfer(sc.topk_weights,  lay.topk_weights_off, wt_bytes);
+        copy_to_xfer(sc.topk_active_k, lay.topk_act_k_off,   ak_bytes);
+        copy_to_xfer(sc.shared_gate,   lay.shared_gate_off,  sg_bytes);
+        if (gpu_shared) {
+            copy_to_xfer(sc.sh_down,   lay.sh_down_off,      d_bytes);
+        }
+
+        rt_.cmd_barrier_host_read(cb);
+        rt_.end_cmd(cb);
+        rt_.submit_and_wait(cb);
+
+        uint8_t* xbase = static_cast<uint8_t*>(sc.moe_cpu_xfer.host_ptr);
+        avx512::MoeCpuLayerParams mp{};
+        mp.gate_type       = lw.ffn_gate_exps.type;
+        mp.up_type         = lw.ffn_up_exps.type;
+        mp.down_type       = lw.ffn_down_exps.type;
+        mp.gate_exps       = static_cast<const uint8_t*>(lw.ffn_gate_exps.host_ptr);
+        mp.up_exps         = static_cast<const uint8_t*>(lw.ffn_up_exps.host_ptr);
+        mp.down_exps       = static_cast<const uint8_t*>(lw.ffn_down_exps.host_ptr);
+        mp.gate_exp_stride = lw.gate_exp_stride;
+        mp.up_exp_stride   = lw.up_exp_stride;
+        mp.down_exp_stride = lw.down_exp_stride;
+        if (!gpu_shared) {
+            mp.sh_gate_type = lw.ffn_gate_shexp.type;
+            mp.sh_up_type   = lw.ffn_up_shexp.type;
+            mp.sh_down_type = lw.ffn_down_shexp.type;
+            mp.gate_shexp   = static_cast<const uint8_t*>(lw.ffn_gate_shexp.host_ptr);
+            mp.up_shexp     = static_cast<const uint8_t*>(lw.ffn_up_shexp.host_ptr);
+            mp.down_shexp   = static_cast<const uint8_t*>(lw.ffn_down_shexp.host_ptr);
+        }
+        mp.d_model      = cfg.d_model;
+        mp.moe_ffn      = cfg.moe_ffn;
+        mp.shared_ffn   = cfg.shared_ffn;
+        mp.n_experts    = cfg.n_experts;
+        mp.top_k        = cfg.top_k;
+        mp.has_had_down = cfg.strix_hadamard_moe_down && (lw.layer_idx < cfg.n_layers);
+
+        avx512::moe_routed_forward(
+            mp,
+            reinterpret_cast<const float*>(xbase + lay.mixed_off),
+            reinterpret_cast<const uint32_t*>(xbase + lay.topk_ids_off),
+            reinterpret_cast<const float*>(xbase + lay.topk_weights_off),
+            reinterpret_cast<const uint32_t*>(xbase + lay.topk_act_k_off),
+            reinterpret_cast<const float*>(xbase + lay.shared_gate_off),
+            gpu_shared ? reinterpret_cast<const float*>(xbase + lay.sh_down_off) : nullptr,
+            reinterpret_cast<float*>(xbase + lay.proj_out_off),
+            static_cast<int32_t>(ffn_batch));
+
+        rt_.begin_cmd(cb, true);
+        VkBufferCopy up_cpy{sc.moe_cpu_xfer.offset + lay.proj_out_off, sc.proj_out.offset, d_bytes};
+        vkCmdCopyBuffer(cb, sc.moe_cpu_xfer.buffer, sc.proj_out.buffer, 1, &up_cpy);
+        rt_.cmd_barrier_transfer_to_compute(cb);
+    } else {
+        if (!vk_.shared_overlap_enabled()) {
+            rt_.cmd_barrier_compute(cb);
+        }
+        vk_.cmd_moe_ffn(cb, lw, sc, cfg, ffn_batch);
         rt_.cmd_barrier_compute(cb);
     }
-    vk_.cmd_moe_ffn(cb, lw, sc, cfg, ffn_batch);
-    rt_.cmd_barrier_compute(cb);
 
     if (!is_mtp && steer_enabled_ && lw.layer_idx >= 0 && lw.layer_idx < kMaxSteerLayers && steer_slot_active_[lw.layer_idx * 2 + 1]) {
         vk_.cmd_rank1_steer(cb, sc.proj_out.bda,
@@ -3110,7 +3207,8 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
             record_layer(work_cb_, weights_.layers[il], chunk_pos, static_cast<uint32_t>(chunk),
                          /*use_ctrl_block=*/false, /*is_mtp=*/false, /*is_tree_verify=*/false,
                          ffn_last_only, skip_ffn, is_last_layer ? il39_ffn_tail : 0u);
-            if ((il + 1) < cfg.n_layers && ((il + 1) % layers_per_cb) == 0) {
+            if (!weights_.layers[il].routed_moe_on_cpu &&
+                (il + 1) < cfg.n_layers && ((il + 1) % layers_per_cb) == 0) {
                 rt_.cmd_barrier_host_read(work_cb_);
                 rt_.end_cmd(work_cb_);
                 rt_.submit_and_wait(work_cb_);
@@ -4392,7 +4490,7 @@ void Qwen4Runner::clear_steering() {
     clear_prefix_cache();
     compute_compat_hash();
     reload_disk_index();
-    if (opts_.use_prerecorded_cb) {
+    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0) {
         record_prerecorded_single_cb();
     }
 }
@@ -4431,7 +4529,7 @@ int Qwen4Runner::load_steering_file(const std::string& path) {
     clear_prefix_cache();
     compute_compat_hash();
     reload_disk_index();
-    if (opts_.use_prerecorded_cb) {
+    if (opts_.use_prerecorded_cb && weights_.cfg.moe_cpu_layers == 0) {
         record_prerecorded_single_cb();
     }
     std::fprintf(stderr, "[strix-steer] loaded %d active steering slot(s) from %s\n", count, path.c_str());

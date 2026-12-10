@@ -88,6 +88,7 @@ struct Qwen4Config {
     int32_t max_batch       = 512; // max prefill chunk size (MoE compute-bound & multi-CB TDR-safe)
     int32_t max_verify_k    = 8;   // max speculative chain/tree verify nodes
     bool    kv_int8         = false; // per-64 symmetric INT8 QSA+MTP K/V cache (528 B/tok vs 1024 B/tok FP16)
+    int32_t moe_cpu_layers  = 0;   // tail trunk layers keeping routed ffn_*_exps on host CPU
 
     int32_t hc_dim() const { return hc_count * d_model; } // 8192
     int32_t gdn_conv_channels() const { return (2 * ssm_n_group + ssm_dt_rank) * ssm_state_size; } // 8192
@@ -134,12 +135,17 @@ struct RuntimeOptions {
     float       adaptive_k_threshold    = 1.0f; // 1.0 = off; e.g. 0.88 enables Adaptive-k
     int32_t     adaptive_k_min          = 8;    // 8 = off; e.g. 5 enables dynamic Top-5..8
     int32_t     moe_spec_budget         = 0;    // 0 = off; e.g. 16 or 20 caps unique experts during verify
+
+    // Tiered CPU-MoE Controls (default 0 = 100% GPU MoE, zero overhead)
+    int32_t     moe_cpu_layers          = 0;    // --moe-cpu-layers <N>: tail trunk layers with routed MoE on CPU
+    float       vram_budget_gb          = 0.0f; // --vram-budget-gb <GB>: auto-compute moe_cpu_layers when moe_cpu_layers == 0
 };
 
 struct Qwen4LayerWeights {
     int32_t layer_idx    = 0;
     bool    is_recurrent = true;
     bool    has_ple      = false;
+    bool    routed_moe_on_cpu = false; // true for tail moe_cpu_layers (ffn_*_exps host-only, bda == 0)
     int32_t gdn_slot     = -1; // 0..29 for DeltaNet layers
     int32_t qsa_slot     = -1; // 0..9 for trunk QSA, 10 for MTP blk.40
 
@@ -356,6 +362,20 @@ struct Qwen4Scratch {
     VkBufferRef argmax_val;        // [max_verify_k] F32
     VkBufferRef lm_extrema_ids;    // [max_verify_k, 4096] uint32 (Two-Stage Chunk-Extrema LM head)
     VkBufferRef lm_extrema_vals;   // [max_verify_k, 4096] F32
+
+    // Host-cached staging buffer for Tiered CPU-MoE (allocated only when cfg.moe_cpu_layers > 0)
+    struct MoeCpuXferLayout {
+        size_t mixed_off        = 0;
+        size_t topk_ids_off     = 0;
+        size_t topk_weights_off = 0;
+        size_t topk_act_k_off   = 0;
+        size_t shared_gate_off  = 0;
+        size_t sh_down_off      = 0;
+        size_t proj_out_off     = 0;
+        size_t total_bytes      = 0;
+    };
+    VkBufferRef      moe_cpu_xfer{};
+    MoeCpuXferLayout moe_cpu_layout{};
 };
 
 // Loader entry points implemented in src/gguf_loader.cpp
