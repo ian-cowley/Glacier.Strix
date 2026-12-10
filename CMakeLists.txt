@@ -227,6 +227,20 @@ if(STRIX_ENGINE_SOURCES AND STRIX_HAS_VK_KERNELS AND STRIX_HAS_AVX512)
             OUTPUT_NAME "glacier_strix"
             CXX_VISIBILITY_PRESET default
         )
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_api.cpp")
+            enable_testing()
+            add_executable(test_c_api tests/test_c_api.cpp)
+            target_include_directories(test_c_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+            target_compile_options(test_c_api PRIVATE ${STRIX_CXX_FLAGS})
+            if(WIN32)
+                target_compile_definitions(test_c_api PRIVATE STRIX_USE_SHARED)
+                add_custom_command(TARGET test_c_api POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:glacier_strix> $<TARGET_FILE_DIR:test_c_api>)
+            endif()
+            target_link_libraries(test_c_api PRIVATE glacier_strix)
+            add_test(NAME test_c_api COMMAND test_c_api)
+        endif()
     endif()
 
     # Standalone benchmark & parity verification CLI

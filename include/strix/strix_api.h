@@ -7,7 +7,7 @@
 #define STRIX_VERSION_MINOR 1
 #define STRIX_VERSION_PATCH 0
 #define STRIX_VERSION_STRING "0.1.0"
-#define STRIX_ABI_VERSION 1
+#define STRIX_ABI_VERSION 2
 
 #if defined(_WIN32)
 #  if defined(STRIX_BUILD_SHARED)
@@ -33,13 +33,17 @@ extern "C" {
 typedef struct strix_engine_t strix_engine_t;
 
 typedef struct strix_load_params_t {
+    uint32_t    struct_size;          // Must equal sizeof(strix_load_params_t) (set by strix_default_load_params)
+    int32_t     device_ordinal;       // Vulkan GPU ordinal (0 = Radeon 890M)
     const char* model_gguf_path;      // Main trunk GGUF (UD-Q4_K_XL or Tier 2 repack)
     const char* engram_gguf_path;     // Optional PLE Engram GGUF (NULL to disable)
     const char* mtp_gguf_path;        // Optional standalone MTP GGUF (NULL = use embedded blk.40)
     const char* shortlist_path;       // Optional 16K Q4_K shortlist sidecar
     const char* csv_svd_path;         // Optional CSV-SVD exact verify sidecar
     const char* shader_dir;           // Optional SPIR-V directory (NULL = compiled default)
-    int32_t     device_ordinal;       // Vulkan GPU ordinal (0 = Radeon 890M)
+    const char* dflash2_gguf_path;    // Optional DFlash2 block-diffusion drafter GGUF (NULL to disable)
+    const char* cache_disk_dir;       // Optional NVMe prefix cache directory (NULL/empty to disable)
+    const char* steer_path;           // Optional rank-1 steering binary path (NULL to disable)
     int32_t     max_seq_len;          // KV cache capacity (e.g. 8192 or 32768)
     int32_t     max_batch;            // Prefill chunk size (e.g. 512)
     int32_t     use_mtp;              // 1 = enable native MTP drafting
@@ -51,6 +55,17 @@ typedef struct strix_load_params_t {
     int32_t     adaptive_k_min;       // 8 = lossless off; e.g. 5 for Tier 2
     int32_t     moe_spec_budget;      // 0 = lossless off; e.g. 16 for Tier 2
     int32_t     use_int8_kv;          // 0 = FP16 KV (default), 1 = per-64 INT8 QSA+MTP KV
+    int32_t     use_engram_direct;    // -1 = env STRIX_ENGRAM_DIRECT (default), 0 = mmap, 1 = direct SSD streaming
+    int32_t     use_hadamard;         // 0 = auto/GGUF metadata (default), 1 = force online FWHT
+    int32_t     use_prompt_lookup;    // -1 = auto (ON when use_mtp != 0), 0 = OFF, 1 = ON
+    int32_t     lookup_max;           // Max verbatim draft tokens per Prompt-Lookup round (3..7, default 6)
+    int32_t     dflash2_q8;           // DFlash2 quant mode: 0 = BF16, 1 = Q8_0, 2 = Q4_K(big)+Q8_0(small) (default 2)
+    int32_t     dflash2_depth;        // Max DFlash2 draft tokens verified per round (1..7, default 5)
+    int32_t     use_hybrid_router;    // -1 = auto (ON when DFlash2+MTP loaded), 0 = OFF, 1 = ON
+    int32_t     drafter_long_ctx;     // pos >= drafter_long_ctx routes directly to blk.40 MTP (default 8192)
+    int32_t     cache_disk_gb;        // NVMe disk cache budget in GiB (0 = auto min(free/2, 64 GiB), default 64)
+    int32_t     steer_thinking_only;  // 0 = always active when steer_path loaded, 1 = active only when enable_thinking != 0
+    int32_t     moe_cpu_layers;       // Tail trunk layers keeping routed MoE experts on CPU (0 = all GPU, default 0)
 } strix_load_params_t;
 
 typedef struct strix_gen_params_t {

@@ -3,13 +3,17 @@
 #include "engine_internal.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstring>
 #include <exception>
 #include <memory>
 #include <string>
 
+static_assert(sizeof(strix_load_params_t) == 168, "strix_load_params_t ABI v2 must be 168 bytes");
+
 struct strix_engine_t {
     strix::StrixEngineImpl impl;
+    bool steer_thinking_only = false;
 };
 
 namespace {
@@ -21,6 +25,35 @@ static void write_err(char* err_buf, size_t err_buf_len, const std::string& msg)
     err_buf[n] = '\0';
 }
 
+template <typename Opts>
+concept HasMoeCpuLayersOpt = requires(Opts& o, int32_t v) {
+    o.moe_cpu_layers = v;
+};
+
+// Automatically wires RuntimeOptions::moe_cpu_layers once merged with @strix-tiered-moe,
+// while compiling cleanly on base commits without that field.
+template <typename Opts>
+void try_set_opt_moe_cpu_layers(Opts& o, int32_t v) {
+    if constexpr (HasMoeCpuLayersOpt<Opts>) {
+        o.moe_cpu_layers = v > 0 ? v : 0;
+    } else {
+        (void)o;
+        (void)v;
+    }
+}
+
+void apply_thinking_steering(strix_engine_t* engine, int32_t enable_thinking) {
+    if (!engine || !engine->impl.runner.steering_enabled()) return;
+    if (engine->steer_thinking_only) {
+        const bool want_pause = (enable_thinking == 0);
+        engine->impl.runner.set_steering_paused(want_pause);
+        engine->impl.runner.set_prefix_steer_tag(want_pause ? 0u : 1u);
+    } else {
+        engine->impl.runner.set_steering_paused(false);
+        engine->impl.runner.set_prefix_steer_tag(1u);
+    }
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -28,6 +61,7 @@ extern "C" {
 STRIX_API void strix_default_load_params(strix_load_params_t* params) {
     if (!params) return;
     std::memset(params, 0, sizeof(*params));
+    params->struct_size          = static_cast<uint32_t>(sizeof(strix_load_params_t));
     params->device_ordinal       = 0;
     params->max_seq_len          = 8192;
     params->max_batch            = 512;
@@ -40,6 +74,17 @@ STRIX_API void strix_default_load_params(strix_load_params_t* params) {
     params->adaptive_k_min       = 8;
     params->moe_spec_budget      = 0;
     params->use_int8_kv          = 0;
+    params->use_engram_direct    = -1;
+    params->use_hadamard         = 0;
+    params->use_prompt_lookup    = -1;
+    params->lookup_max           = 6;
+    params->dflash2_q8           = 2;
+    params->dflash2_depth        = 5;
+    params->use_hybrid_router    = -1;
+    params->drafter_long_ctx     = 8192;
+    params->cache_disk_gb        = 64;
+    params->steer_thinking_only  = 0;
+    params->moe_cpu_layers       = 0;
 }
 
 STRIX_API void strix_default_gen_params(strix_gen_params_t* params) {
@@ -54,7 +99,19 @@ STRIX_API void strix_default_gen_params(strix_gen_params_t* params) {
 }
 
 STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, size_t err_buf_len) {
-    if (!params || !params->model_gguf_path || params->model_gguf_path[0] == '\0') {
+    if (!params) {
+        write_err(err_buf, err_buf_len, "strix_load: params is required.");
+        return nullptr;
+    }
+    if (params->struct_size != static_cast<uint32_t>(sizeof(strix_load_params_t))) {
+        write_err(err_buf, err_buf_len,
+                  "strix_load: ABI struct_size mismatch (expected " +
+                  std::to_string(sizeof(strix_load_params_t)) + ", got " +
+                  std::to_string(params->struct_size) + "; STRIX_ABI_VERSION=" +
+                  std::to_string(STRIX_ABI_VERSION) + ").");
+        return nullptr;
+    }
+    if (!params->model_gguf_path || params->model_gguf_path[0] == '\0') {
         write_err(err_buf, err_buf_len, "strix_load: model_gguf_path is required.");
         return nullptr;
     }
@@ -72,6 +129,8 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
         if (params->mtp_gguf_path && params->mtp_gguf_path[0] != '\0') opts.mtp_gguf_path = params->mtp_gguf_path;
         if (params->shortlist_path && params->shortlist_path[0] != '\0') opts.shortlist_path = params->shortlist_path;
         if (params->csv_svd_path && params->csv_svd_path[0] != '\0') opts.csv_svd_path = params->csv_svd_path;
+        if (params->dflash2_gguf_path && params->dflash2_gguf_path[0] != '\0') opts.dflash2_gguf_path = params->dflash2_gguf_path;
+        if (params->cache_disk_dir && params->cache_disk_dir[0] != '\0') opts.cache_disk_dir = params->cache_disk_dir;
 
         opts.use_mtp              = params->use_mtp != 0;
         opts.mtp_depth            = params->mtp_depth > 0 ? params->mtp_depth : 2;
@@ -83,11 +142,39 @@ STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* er
         opts.adaptive_k_min       = params->adaptive_k_min > 0 ? params->adaptive_k_min : 8;
         opts.moe_spec_budget      = params->moe_spec_budget > 0 ? params->moe_spec_budget : 0;
 
+        opts.engram_direct        = (params->use_engram_direct >= 0) ? (params->use_engram_direct != 0 ? 1 : 0) : -1;
+        opts.use_hadamard_tier2   = params->use_hadamard != 0;
+        opts.dflash2_quant_mode   = (params->dflash2_q8 >= 0 && params->dflash2_q8 <= 2) ? params->dflash2_q8 : 2;
+        opts.dflash2_depth        = params->dflash2_depth > 0 ? std::clamp<int32_t>(params->dflash2_depth, 1, 7) : 5;
+        opts.drafter_long_ctx     = params->drafter_long_ctx >= 0 ? params->drafter_long_ctx : 8192;
+        opts.cache_disk_max_gb    = params->cache_disk_gb >= 0 ? params->cache_disk_gb : 64;
+        try_set_opt_moe_cpu_layers(opts, params->moe_cpu_layers);
+
+        const bool enable_prompt_lookup = (params->use_prompt_lookup >= 0) ? (params->use_prompt_lookup != 0) : opts.use_mtp;
+        const int32_t lookup_max = params->lookup_max > 0 ? std::clamp<int32_t>(params->lookup_max, 3, 7) : 6;
+        eng->impl.speculator.set_prompt_lookup(enable_prompt_lookup, lookup_max, 3);
+        eng->impl.enable_prefix_cache = !opts.cache_disk_dir.empty();
+
         std::string err;
         if (!eng->impl.runner.init(opts, params->model_gguf_path, &err)) {
             write_err(err_buf, err_buf_len, err.empty() ? "Qwen4Runner::init failed." : err);
             return nullptr;
         }
+
+        const bool both_drafters = eng->impl.runner.dflash2().valid() && opts.use_mtp && eng->impl.runner.weights().has_mtp_layer;
+        opts.hybrid_router = (params->use_hybrid_router >= 0) ? (params->use_hybrid_router != 0) : both_drafters;
+        eng->impl.speculator.set_hybrid_router(opts.hybrid_router, opts.drafter_long_ctx);
+
+        eng->steer_thinking_only = params->steer_thinking_only != 0;
+        if (params->steer_path && params->steer_path[0] != '\0') {
+            const int n_steer = eng->impl.runner.load_steering_file(params->steer_path);
+            if (n_steer <= 0) {
+                write_err(err_buf, err_buf_len, std::string("strix_load: failed to load steer_path: ") + params->steer_path);
+                return nullptr;
+            }
+            eng->impl.runner.set_prefix_steer_tag(eng->steer_thinking_only ? 0u : 1u);
+        }
+
         return eng.release();
     } catch (const std::exception& ex) {
         write_err(err_buf, err_buf_len, ex.what());
@@ -145,6 +232,7 @@ STRIX_API int32_t strix_step(strix_engine_t* engine,
         if (gp.seed != 0) {
             engine->impl.rng_state = gp.seed;
         }
+        apply_thinking_steering(engine, gp.enable_thinking);
 
         if (engine->impl.runner.options().use_mtp && max_out > 1 && engine->impl.runner.weights().has_mtp_layer) {
             return engine->impl.speculator.step(
@@ -185,6 +273,7 @@ STRIX_API int32_t strix_generate(strix_engine_t* engine,
         } else {
             strix_default_gen_params(&gp);
         }
+        apply_thinking_steering(engine, gp.enable_thinking);
         return engine->impl.generate(prompt_tokens, n_prompt, gp, callback, user_data, out_metrics);
     } catch (...) {
         return -3;

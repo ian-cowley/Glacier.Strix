@@ -1,4 +1,5 @@
 #include "strix/team_router.h"
+#include "strix/strix_api.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -804,8 +805,8 @@ void test_fastest_ewma_routing() {
     }
 
     const std::string status_js = router.build_team_status_json();
-    EXPECT_TRUE(status_js.find("\"version\":\"0.1.0\"") != std::string::npos, "status JSON exposes version");
-    EXPECT_TRUE(status_js.find("\"abi_version\":1") != std::string::npos, "status JSON exposes abi_version");
+    EXPECT_TRUE(status_js.find(std::string("\"version\":\"") + STRIX_VERSION_STRING + "\"") != std::string::npos, "status JSON exposes version");
+    EXPECT_TRUE(status_js.find("\"abi_version\":" + std::to_string(STRIX_ABI_VERSION)) != std::string::npos, "status JSON exposes abi_version");
     EXPECT_TRUE(status_js.find("\"ewma_tok_s\":100.00") != std::string::npos, "status JSON exposes ewma_tok_s");
     EXPECT_TRUE(status_js.find("\"ewma_latency_ms\":200.00") != std::string::npos, "status JSON exposes ewma_latency_ms");
 }
