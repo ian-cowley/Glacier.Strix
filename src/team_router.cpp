@@ -1,3 +1,4 @@
+#include "strix/strix_api.h"
 #include "strix/team_router.h"
 
 #ifdef _WIN32
@@ -2710,6 +2711,8 @@ std::string TeamRouter::build_team_status_json() const {
 
     std::ostringstream oss;
     oss << "{\"enabled\":" << (enabled_ ? "true" : "false")
+        << ",\"version\":\"" << STRIX_VERSION_STRING << "\""
+        << ",\"abi_version\":" << STRIX_ABI_VERSION
         << ",\"team_name\":\"" << json_escape(config_.team_name) << "\""
         << ",\"config_path\":\"" << json_escape(config_path_) << "\""
         << ",\"default_strategy\":\"" << strategy_to_string(config_.default_strategy) << "\""

@@ -804,6 +804,8 @@ void test_fastest_ewma_routing() {
     }
 
     const std::string status_js = router.build_team_status_json();
+    EXPECT_TRUE(status_js.find("\"version\":\"0.1.0\"") != std::string::npos, "status JSON exposes version");
+    EXPECT_TRUE(status_js.find("\"abi_version\":1") != std::string::npos, "status JSON exposes abi_version");
     EXPECT_TRUE(status_js.find("\"ewma_tok_s\":100.00") != std::string::npos, "status JSON exposes ewma_tok_s");
     EXPECT_TRUE(status_js.find("\"ewma_latency_ms\":200.00") != std::string::npos, "status JSON exposes ewma_latency_ms");
 }

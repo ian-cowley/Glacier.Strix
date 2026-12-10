@@ -1,5 +1,6 @@
 #include "engine_internal.h"
 #include "strix/neuralese.h"
+#include "strix/strix_api.h"
 #include "strix/strix_link.h"
 #include "strix/team_router.h"
 
@@ -2354,7 +2355,9 @@ void dispatch_http_request(ServerContext&           ctx,
     }
 
     if (req.path == "/health") {
-        sink.send_json(200, "{\"status\":\"ok\"}");
+        sink.send_json(200,
+            std::string("{\"status\":\"ok\",\"version\":\"") + STRIX_VERSION_STRING
+            + "\",\"abi_version\":" + std::to_string(STRIX_ABI_VERSION) + "}");
         return;
     }
 

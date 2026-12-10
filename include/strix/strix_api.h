@@ -3,6 +3,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define STRIX_VERSION_MAJOR 0
+#define STRIX_VERSION_MINOR 1
+#define STRIX_VERSION_PATCH 0
+#define STRIX_VERSION_STRING "0.1.0"
+#define STRIX_ABI_VERSION 1
+
 #if defined(_WIN32)
 #  if defined(STRIX_BUILD_SHARED)
 #    define STRIX_API __declspec(dllexport)
@@ -118,6 +124,10 @@ STRIX_API int32_t strix_vocab_size(const strix_engine_t* engine);
 STRIX_API int32_t strix_eos_token(const strix_engine_t* engine);
 STRIX_API int32_t strix_encode(const strix_engine_t* engine, const char* utf8_text, int32_t parse_special, int32_t* out_ids, int32_t max_ids);
 STRIX_API int32_t strix_decode(const strix_engine_t* engine, const int32_t* ids, int32_t n_ids, char* out_utf8, int32_t max_bytes);
+
+// Version & ABI compatibility checks for C# / Python P/Invoke clients.
+STRIX_API const char* strix_version(void);
+STRIX_API int32_t     strix_abi_version(void);
 
 #ifdef __cplusplus
 } // extern "C"

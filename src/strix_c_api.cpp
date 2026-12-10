@@ -238,4 +238,12 @@ STRIX_API int32_t strix_decode(const strix_engine_t* engine,
     }
 }
 
+STRIX_API const char* strix_version(void) {
+    return STRIX_VERSION_STRING;
+}
+
+STRIX_API int32_t strix_abi_version(void) {
+    return STRIX_ABI_VERSION;
+}
+
 } // extern "C"

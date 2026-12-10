@@ -201,7 +201,7 @@ Build outputs in `build/`:
 
 ## Multi-Node Team Dispatch, Disk Prefix Cache & Harness Notes
 
-`strix-serve` supports encrypted multi-node routing (`--team`, `--link-psk-file`) over `strixs` (`X25519+ML-KEM-768+ChaCha20-Poly1305`), real-time SSE `delta.reasoning_content` streaming when `enable_thinking: true`, and SSE streaming on `POST /v1/team/dispatch` (`"stream": true`, emitting `dispatch_start`, `worker_done`, `synthesis_start`, and `complete`), with soft `prefer_member` routing (for example routing `risks` to a diverse-model node like `gpt-oss-20b` with automatic failover) and persistent `--cache-disk` checkpoints (`1,648` tokens: `71.9 ms` warm hit). Run the end-to-end fleet check with:
+`strix-serve` (`v0.1.0`, `abi_version: 1` exposed on `GET /health`, `GET /v1/team`, and C ABI `strix_version()` / `strix_abi_version()`) supports encrypted multi-node routing (`--team`, `--link-psk-file`) over `strixs` (`X25519+ML-KEM-768+ChaCha20-Poly1305`), real-time SSE `delta.reasoning_content` streaming when `enable_thinking: true`, and SSE streaming on `POST /v1/team/dispatch` (`"stream": true`, emitting `dispatch_start`, `worker_done`, `synthesis_start`, and `complete`), with soft `prefer_member` routing (for example routing `risks` to a diverse-model node like `gpt-oss-20b` with automatic failover) and persistent `--cache-disk` checkpoints (`1,648` tokens: `71.9 ms` warm hit). Run the end-to-end fleet check with:
 
 ```bash
 python scripts/bench_fleet.py --lead http://<host>:8085
