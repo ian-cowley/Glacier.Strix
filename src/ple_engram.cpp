@@ -9,7 +9,10 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -199,19 +202,104 @@ inline int64_t steady_now_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+#ifdef _WIN32
+struct WinTlsEvent {
+    HANDLE ev = nullptr;
+    WinTlsEvent() : ev(::CreateEventA(nullptr, TRUE, FALSE, nullptr)) {}
+    ~WinTlsEvent() {
+        if (ev) ::CloseHandle(ev);
+    }
+};
+
+inline HANDLE get_tls_overlapped_event() {
+    thread_local WinTlsEvent tls_ev;
+    return tls_ev.ev;
+}
+
+bool read_at_win32_overlapped(HANDLE hFile, uint64_t offset, size_t want_bytes, void* dst, size_t* out_read) {
+    if (out_read) *out_read = 0;
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) return false;
+    HANDLE ev = get_tls_overlapped_event();
+    if (!ev) return false;
+
+    size_t done = 0;
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    while (done < want_bytes) {
+        const uint64_t cur = offset + done;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(want_bytes - done, 16ULL << 20));
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+        ov.hEvent     = ev;
+        ::ResetEvent(ev);
+        DWORD got = 0;
+        BOOL ok = ::ReadFile(hFile, p + done, chunk, &got, &ov);
+        if (!ok) {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                if (!::GetOverlappedResult(hFile, &ov, &got, TRUE)) {
+                    if (::GetLastError() == ERROR_HANDLE_EOF) {
+                        done += static_cast<size_t>(got);
+                        break;
+                    }
+                    return false;
+                }
+            } else if (err == ERROR_HANDLE_EOF) {
+                break;
+            } else {
+                return false;
+            }
+        }
+        if (got == 0) break;
+        done += static_cast<size_t>(got);
+    }
+    if (out_read) *out_read = done;
+    return done > 0;
+}
+#else
+bool read_at_posix_exact(int fd, uint64_t offset, size_t want_bytes, void* dst, size_t* out_read) {
+    if (out_read) *out_read = 0;
+    if (fd < 0) return false;
+    size_t done = 0;
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    while (done < want_bytes) {
+        const ssize_t r = ::pread(fd, p + done, want_bytes - done, static_cast<off_t>(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) break;
+        done += static_cast<size_t>(r);
+    }
+    if (out_read) *out_read = done;
+    return done > 0;
+}
+#endif
+
 } // namespace
 
 struct PleEngramEngine::Impl {
     static constexpr size_t kDefaultCacheBytes = 128ULL * 1024ULL * 1024ULL;
     static constexpr size_t kNumStripes        = 1024;
     static constexpr size_t kMaxInlineRowBytes = 1024;
+    static constexpr size_t kDirectPageAlign   = 4096ULL;
 
     struct CacheSet {
         int64_t tags[2] = {-1, -1};
         uint8_t lru     = 0;
     };
 
-    const uint8_t* table_ptr   = nullptr;
+    const uint8_t* table_ptr        = nullptr;
+    bool           direct_mode      = false;
+    bool           use_odirect      = true;
+    uint64_t       table_abs_offset = 0;
+    size_t         file_size        = 0;
+    int            borrowed_fd      = -1;
+    int            direct_fd        = -1;
+    void*          win_borrowed     = nullptr;
+    void*          win_unbuf        = nullptr;
+    std::atomic<bool> direct_io_fallback{false};
+
     GgmlType       table_type  = GgmlType::Q8_0;
     int64_t        total_rows  = 0;
     int32_t        head_dim    = 128;
@@ -245,7 +333,22 @@ struct PleEngramEngine::Impl {
     uint64_t                 work_gen     = 0;
     TaskBatch*               active_task  = nullptr;
 
-    // NVMe KeepWarm background thread (touches 1 page / 10ms for 250ms after PLE activity)
+    // Async prefill next-chunk prefetch worker (overlaps CPU PLE gather with GPU execution)
+    const PleEngramEngine*   prefetch_owner    = nullptr;
+    std::thread              prefetch_thread;
+    std::mutex               prefetch_mu;
+    std::condition_variable  prefetch_cv;
+    std::condition_variable  prefetch_done_cv;
+    bool                     prefetch_stop     = false;
+    bool                     prefetch_busy     = false;
+    bool                     prefetch_has_job  = false;
+    bool                     prefetch_valid    = false;
+    std::vector<int32_t>     prefetch_tokens;
+    std::array<int32_t, 2>   prefetch_prev_in  = {-1, -1};
+    std::array<int32_t, 2>   prefetch_prev_out = {-1, -1};
+    std::vector<float>       prefetch_buf;
+
+    // NVMe KeepWarm background thread (touches 1 page / 10ms for 250ms after PLE activity; mmap mode only)
     std::thread              keepwarm_thread;
     std::mutex               kw_mu;
     std::condition_variable  kw_cv;
@@ -262,10 +365,29 @@ struct PleEngramEngine::Impl {
         shutdown();
     }
 
-    void init_resources(const uint8_t* ptr, GgmlType type, int64_t rows, int32_t hdim,
-                        float scale, const float* lut) {
+    void init_resources(const PleEngramEngine* owner,
+                        const uint8_t* ptr,
+                        bool is_direct,
+                        const std::string& file_path,
+                        int fd,
+                        void* win_handle,
+                        uint64_t abs_off,
+                        size_t fsize,
+                        GgmlType type,
+                        int64_t rows,
+                        int32_t hdim,
+                        float scale,
+                        const float* lut) {
         shutdown();
-        table_ptr   = ptr;
+        prefetch_owner   = owner;
+        table_ptr        = ptr;
+        direct_mode      = is_direct;
+        table_abs_offset = abs_off;
+        file_size        = fsize;
+        borrowed_fd      = fd;
+        win_borrowed     = win_handle;
+        direct_io_fallback.store(false, std::memory_order_relaxed);
+
         table_type  = type;
         total_rows  = rows;
         head_dim    = hdim;
@@ -274,6 +396,50 @@ struct PleEngramEngine::Impl {
         table_scale = scale;
         fp8_lut     = lut;
         total_bytes = static_cast<size_t>(std::max<int64_t>(0, rows)) * row_bytes;
+
+        if (direct_mode) {
+            use_odirect = true;
+            if (const char* env = std::getenv("STRIX_ENGRAM_DIRECT_MODE")) {
+                if (std::strcmp(env, "pread") == 0 || std::strcmp(env, "buffered") == 0 || std::strcmp(env, "0") == 0) {
+                    use_odirect = false;
+                }
+            }
+            if (!file_path.empty()) {
+#ifdef _WIN32
+                if (use_odirect) {
+                    HANDLE h = ::CreateFileA(
+                        file_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+                        nullptr);
+                    if (h != INVALID_HANDLE_VALUE) {
+                        win_unbuf = static_cast<void*>(h);
+                    } else {
+                        direct_io_fallback.store(true, std::memory_order_relaxed);
+                    }
+                } else {
+                    direct_io_fallback.store(true, std::memory_order_relaxed);
+                }
+#else
+                if (use_odirect) {
+#ifdef O_DIRECT
+                    const int dfd = ::open(file_path.c_str(), O_RDONLY | O_DIRECT);
+                    if (dfd >= 0) {
+                        direct_fd = dfd;
+                    } else {
+                        direct_io_fallback.store(true, std::memory_order_relaxed);
+                    }
+#else
+                    direct_io_fallback.store(true, std::memory_order_relaxed);
+#endif
+                } else {
+                    direct_io_fallback.store(true, std::memory_order_relaxed);
+                }
+#endif
+            } else {
+                direct_io_fallback.store(true, std::memory_order_relaxed);
+            }
+        }
 
         size_t cache_bytes = kDefaultCacheBytes;
         if (const char* env = std::getenv("STRIX_PLE_CACHE_MB")) {
@@ -301,11 +467,17 @@ struct PleEngramEngine::Impl {
             workers.emplace_back([this]() { worker_loop(); });
         }
 
-        bool want_kw = (total_bytes >= (256ULL << 20));
+        prefetch_stop    = false;
+        prefetch_busy    = false;
+        prefetch_has_job = false;
+        prefetch_valid   = false;
+        prefetch_thread  = std::thread([this]() { prefetch_loop(); });
+
+        bool want_kw = !direct_mode && (total_bytes >= (256ULL << 20));
         if (const char* env = std::getenv("STRIX_PLE_KEEPWARM")) {
-            want_kw = (std::atoi(env) != 0);
+            want_kw = !direct_mode && (std::atoi(env) != 0);
         }
-        kw_enabled = want_kw && (table_ptr != nullptr) && (total_bytes >= 4096);
+        kw_enabled = want_kw && !direct_mode && (table_ptr != nullptr) && (total_bytes >= 4096);
         if (kw_enabled) {
             kw_stop.store(false, std::memory_order_relaxed);
             last_access_ns.store(0, std::memory_order_relaxed);
@@ -314,6 +486,20 @@ struct PleEngramEngine::Impl {
     }
 
     void shutdown() {
+        if (prefetch_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(prefetch_mu);
+                prefetch_stop    = true;
+                prefetch_has_job = false;
+                prefetch_cv.notify_all();
+            }
+            prefetch_thread.join();
+        }
+        prefetch_valid = false;
+        prefetch_busy  = false;
+        prefetch_tokens.clear();
+        prefetch_buf.clear();
+
         if (keepwarm_thread.joinable()) {
             kw_stop.store(true, std::memory_order_release);
             {
@@ -334,9 +520,94 @@ struct PleEngramEngine::Impl {
             }
             workers.clear();
         }
+#ifdef _WIN32
+        if (win_unbuf && win_unbuf != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(static_cast<HANDLE>(win_unbuf));
+            win_unbuf = nullptr;
+        }
+        win_borrowed = nullptr;
+#else
+        if (direct_fd >= 0) {
+            ::close(direct_fd);
+            direct_fd = -1;
+        }
+        borrowed_fd = -1;
+#endif
         sets.clear();
         cache_data.clear();
         n_sets = 0;
+        direct_mode = false;
+        table_ptr = nullptr;
+    }
+
+    inline bool read_row_direct(int64_t row,
+                                uint8_t* dst_raw,
+                                uint64_t* page_cache_off = nullptr,
+                                uint8_t* page_cache_buf = nullptr,
+                                size_t* page_cache_valid = nullptr) const {
+        const uint64_t abs_off = table_abs_offset + static_cast<uint64_t>(row) * row_bytes;
+        const uint64_t aligned_off = abs_off & ~(kDirectPageAlign - 1ULL);
+        const size_t   in_page_off = static_cast<size_t>(abs_off - aligned_off);
+        const size_t   aligned_len = (in_page_off + row_bytes + kDirectPageAlign - 1ULL) & ~(kDirectPageAlign - 1ULL);
+
+        if (page_cache_off && page_cache_buf && page_cache_valid &&
+            *page_cache_off == aligned_off && *page_cache_valid >= in_page_off + row_bytes) {
+            std::memcpy(dst_raw, page_cache_buf + in_page_off, row_bytes);
+            return true;
+        }
+
+#ifdef _WIN32
+        if (win_unbuf && !direct_io_fallback.load(std::memory_order_acquire) && aligned_len <= 8192) {
+            alignas(4096) uint8_t local_buf[8192];
+            uint8_t* scratch = page_cache_buf ? page_cache_buf : local_buf;
+            size_t got = 0;
+            if (read_at_win32_overlapped(static_cast<HANDLE>(win_unbuf), aligned_off, aligned_len, scratch, &got) &&
+                got >= in_page_off + row_bytes) {
+                std::memcpy(dst_raw, scratch + in_page_off, row_bytes);
+                if (page_cache_off && page_cache_buf && page_cache_valid) {
+                    *page_cache_off   = aligned_off;
+                    *page_cache_valid = got;
+                }
+                return true;
+            }
+            const_cast<Impl*>(this)->direct_io_fallback.store(true, std::memory_order_release);
+        }
+        if (win_borrowed) {
+            size_t got = 0;
+            if (read_at_win32_overlapped(static_cast<HANDLE>(win_borrowed), abs_off, row_bytes, dst_raw, &got) &&
+                got == row_bytes) {
+                return true;
+            }
+        }
+#else
+        if (direct_fd >= 0 && !direct_io_fallback.load(std::memory_order_acquire) && aligned_len <= 8192) {
+            alignas(4096) uint8_t local_buf[8192];
+            uint8_t* scratch = page_cache_buf ? page_cache_buf : local_buf;
+            size_t got = 0;
+            if (read_at_posix_exact(direct_fd, aligned_off, aligned_len, scratch, &got) &&
+                got >= in_page_off + row_bytes) {
+                std::memcpy(dst_raw, scratch + in_page_off, row_bytes);
+                if (page_cache_off && page_cache_buf && page_cache_valid) {
+                    *page_cache_off   = aligned_off;
+                    *page_cache_valid = got;
+                }
+                return true;
+            }
+            const_cast<Impl*>(this)->direct_io_fallback.store(true, std::memory_order_release);
+        }
+        if (borrowed_fd >= 0) {
+            size_t got = 0;
+            if (read_at_posix_exact(borrowed_fd, abs_off, row_bytes, dst_raw, &got) && got == row_bytes) {
+                (void)::posix_fadvise(borrowed_fd,
+                                      static_cast<off_t>(aligned_off),
+                                      static_cast<off_t>(aligned_len),
+                                      POSIX_FADV_DONTNEED);
+                return true;
+            }
+        }
+#endif
+        std::memset(dst_raw, 0, row_bytes);
+        return false;
     }
 
     inline void lock_stripe(size_t s) {
@@ -400,13 +671,24 @@ struct PleEngramEngine::Impl {
 
     void process_batch_slice(TaskBatch& tb) {
         constexpr size_t kChunk = 8;
+        alignas(4096) uint8_t page_buf[8192];
+        uint64_t page_off   = ~0ULL;
+        size_t   page_valid = 0;
+        uint8_t  raw_row[kMaxInlineRowBytes];
+
         while (true) {
             const size_t start = tb.next_idx.fetch_add(kChunk, std::memory_order_relaxed);
             if (start >= tb.n_unique) break;
             const size_t end = std::min(start + kChunk, tb.n_unique);
             for (size_t u = start; u < end; ++u) {
                 const int64_t row = tb.unique_rows[u];
-                const uint8_t* src = table_ptr + static_cast<size_t>(row) * row_bytes;
+                const uint8_t* src = nullptr;
+                if (direct_mode) {
+                    read_row_direct(row, raw_row, &page_off, page_buf, &page_valid);
+                    src = raw_row;
+                } else {
+                    src = table_ptr + static_cast<size_t>(row) * row_bytes;
+                }
                 insert_cache(row, src);
                 const uint32_t r0 = tb.miss_ranges[u];
                 const uint32_t r1 = tb.miss_ranges[u + 1];
@@ -424,10 +706,21 @@ struct PleEngramEngine::Impl {
                              float* dst_base,
                              size_t n_unique) {
         if (n_unique == 0) return;
-        if (n_unique < 6 || workers.empty()) {
+        const size_t min_par = direct_mode ? 2u : 6u;
+        if (n_unique < min_par || workers.empty()) {
+            alignas(4096) uint8_t page_buf[8192];
+            uint64_t page_off   = ~0ULL;
+            size_t   page_valid = 0;
+            uint8_t  raw_row[kMaxInlineRowBytes];
             for (size_t u = 0; u < n_unique; ++u) {
                 const int64_t row = unique_rows[u];
-                const uint8_t* src = table_ptr + static_cast<size_t>(row) * row_bytes;
+                const uint8_t* src = nullptr;
+                if (direct_mode) {
+                    read_row_direct(row, raw_row, &page_off, page_buf, &page_valid);
+                    src = raw_row;
+                } else {
+                    src = table_ptr + static_cast<size_t>(row) * row_bytes;
+                }
                 insert_cache(row, src);
                 for (uint32_t m = miss_ranges[u]; m < miss_ranges[u + 1]; ++m) {
                     float* out = dst_base + static_cast<size_t>(dst_slots[m]) * head_dim;
@@ -457,6 +750,34 @@ struct PleEngramEngine::Impl {
         }
     }
 
+    void prefetch_loop() {
+        while (true) {
+            std::vector<int32_t>   toks;
+            std::array<int32_t, 2> pin{};
+            {
+                std::unique_lock<std::mutex> lk(prefetch_mu);
+                prefetch_cv.wait(lk, [&]() { return prefetch_stop || prefetch_has_job; });
+                if (prefetch_stop) return;
+                prefetch_has_job = false;
+                toks             = prefetch_tokens;
+                pin              = prefetch_prev_in;
+            }
+            std::array<int32_t, 2> pout = pin;
+            if (prefetch_owner && !toks.empty()) {
+                prefetch_owner->gather_batch_with_prev(
+                    toks.data(), static_cast<int32_t>(toks.size()),
+                    pin, prefetch_buf.data(), &pout);
+            }
+            {
+                std::lock_guard<std::mutex> lk(prefetch_mu);
+                prefetch_prev_out = pout;
+                prefetch_valid    = !toks.empty();
+                prefetch_busy     = false;
+                prefetch_done_cv.notify_all();
+            }
+        }
+    }
+
     void worker_loop() {
         uint64_t seen_gen = 0;
         while (true) {
@@ -479,6 +800,7 @@ struct PleEngramEngine::Impl {
     }
 
     void keepwarm_loop() {
+        if (direct_mode || !table_ptr) return;
         size_t cursor_page = 0;
         const size_t total_pages = total_bytes / 4096ULL;
         while (!kw_stop.load(std::memory_order_acquire)) {
@@ -493,7 +815,7 @@ struct PleEngramEngine::Impl {
                 });
                 continue;
             }
-            if (total_pages > 0 && table_ptr) {
+            if (total_pages > 0 && table_ptr && !direct_mode) {
                 const size_t off = (cursor_page % total_pages) * 4096ULL;
                 const volatile uint8_t b = table_ptr[off];
                 (void)b;
@@ -516,7 +838,9 @@ void PleEngramEngine::destroy() {
         delete impl_;
         impl_ = nullptr;
     }
-    table_ptr_ = nullptr;
+    table_ptr_      = nullptr;
+    direct_enabled_ = false;
+    total_rows_     = 0;
 }
 
 void ple_compute_ngram_rows(const PleConfig& cfg,
@@ -562,6 +886,7 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
     cfg_ = cfg;
     prev_ = {-1, -1};
     table_ptr_ = nullptr;
+    direct_enabled_ = false;
     table_scale_ = 1.0f;
 
     const GgufTensorInfo* ti = archive.find_tensor("per_layer_token_embd.weight");
@@ -578,24 +903,79 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
         return false;
     }
 
-    table_ptr_  = ti->host_ptr;
-    table_type_ = ti->type;
-    total_rows_ = static_cast<int64_t>(ti->ne[1]);
+    const auto& files = archive.files();
+    if (ti->file_idx < 0 || static_cast<size_t>(ti->file_idx) >= files.size()) {
+        if (err) *err = "PLE table file_idx out of range";
+        return false;
+    }
+    const GgufMappedFile& mf = files[ti->file_idx];
+
+    table_ptr_      = ti->host_ptr;
+    direct_enabled_ = (table_ptr_ == nullptr);
+    table_type_     = ti->type;
+    total_rows_     = static_cast<int64_t>(ti->ne[1]);
+    const uint64_t table_abs_offset = mf.data_offset + ti->offset;
+    const size_t rb = ggml_row_bytes(table_type_, cfg_.head_dim);
+    if (direct_enabled_ && (rb == 0 || rb > Impl::kMaxInlineRowBytes)) {
+        if (err) {
+            *err = "PLE direct mode unsupported row_bytes=" + std::to_string(rb);
+        }
+        direct_enabled_ = false;
+        return false;
+    }
+
+    if (direct_enabled_) {
+#ifdef _WIN32
+        if (mf.path.empty() && !mf.win_handle) {
+            if (err) *err = "PLE direct mode missing Win32 file handle/path";
+            direct_enabled_ = false;
+            return false;
+        }
+#else
+        if (mf.path.empty() && mf.fd < 0) {
+            if (err) *err = "PLE direct mode missing POSIX file descriptor/path";
+            direct_enabled_ = false;
+            return false;
+        }
+#endif
+    }
 
     bool has_scale_tensor = false;
     if (const GgufTensorInfo* sc = archive.find_tensor("per_layer_token_embd.scale")) {
-        if (sc->host_ptr) {
+        uint8_t raw_scale[16]{};
+        const uint8_t* scale_ptr = sc->host_ptr;
+        if (!scale_ptr && sc->byte_size > 0 && sc->byte_size <= sizeof(raw_scale) &&
+            sc->file_idx >= 0 && static_cast<size_t>(sc->file_idx) < files.size()) {
+            const GgufMappedFile& smf = files[sc->file_idx];
+            const uint64_t sc_off = smf.data_offset + sc->offset;
+            size_t got = 0;
+#ifdef _WIN32
+            if (read_at_win32_overlapped(static_cast<HANDLE>(smf.win_handle), sc_off, sc->byte_size, raw_scale, &got) &&
+                got == sc->byte_size) {
+                scale_ptr = raw_scale;
+            }
+#else
+            if (read_at_posix_exact(smf.fd, sc_off, sc->byte_size, raw_scale, &got) &&
+                got == sc->byte_size) {
+                scale_ptr = raw_scale;
+                const uint64_t page_off = sc_off & ~4095ULL;
+                const uint64_t page_len = ((sc_off + sc->byte_size + 4095ULL) & ~4095ULL) - page_off;
+                (void)::posix_fadvise(smf.fd, static_cast<off_t>(page_off), static_cast<off_t>(page_len), POSIX_FADV_DONTNEED);
+            }
+#endif
+        }
+        if (scale_ptr) {
             if (sc->type == GgmlType::F32) {
-                std::memcpy(&table_scale_, sc->host_ptr, sizeof(float));
+                std::memcpy(&table_scale_, scale_ptr, sizeof(float));
                 has_scale_tensor = true;
             } else if (sc->type == GgmlType::BF16) {
                 uint16_t raw = 0;
-                std::memcpy(&raw, sc->host_ptr, sizeof(uint16_t));
+                std::memcpy(&raw, scale_ptr, sizeof(uint16_t));
                 table_scale_ = bf16_to_fp32(raw);
                 has_scale_tensor = true;
             } else if (sc->type == GgmlType::F16) {
                 uint16_t raw = 0;
-                std::memcpy(&raw, sc->host_ptr, sizeof(uint16_t));
+                std::memcpy(&raw, scale_ptr, sizeof(uint16_t));
                 table_scale_ = fp16_to_fp32(raw);
                 has_scale_tensor = true;
             }
@@ -616,11 +996,28 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
     }
 
     impl_ = new Impl();
-    impl_->init_resources(table_ptr_, table_type_, total_rows_, cfg_.head_dim, table_scale_, fp8_lut_.data());
+    impl_->init_resources(this,
+                          table_ptr_,
+                          direct_enabled_,
+                          mf.path,
+                          mf.fd,
+                          mf.win_handle,
+                          table_abs_offset,
+                          mf.file_size,
+                          table_type_,
+                          total_rows_,
+                          cfg_.head_dim,
+                          table_scale_,
+                          fp8_lut_.data());
     return true;
 }
 
 void PleEngramEngine::reset() {
+    wait_prefetch_batch();
+    if (impl_) {
+        std::lock_guard<std::mutex> lk(impl_->prefetch_mu);
+        impl_->prefetch_valid = false;
+    }
     prev_ = {-1, -1};
 }
 
@@ -638,7 +1035,7 @@ void PleEngramEngine::push_token(int32_t token) {
 }
 
 void PleEngramEngine::prefetch_rows(const int64_t rows[16]) const {
-    if (!table_ptr_) return;
+    if (!table_ptr_ || direct_enabled_) return;
     const size_t row_bytes = ggml_row_bytes(table_type_, cfg_.head_dim);
     const int32_t n_heads  = cfg_.total_heads();
     constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(4095);
@@ -673,14 +1070,14 @@ void PleEngramEngine::prefetch_rows(const int64_t rows[16]) const {
 
 void PleEngramEngine::gather_to_host(const int64_t rows[16], float* dst_2048, bool parallel_cold) const {
     const int32_t emb_dim = cfg_.emb_dim();
-    if (!table_ptr_) {
+    if (!is_enabled()) {
         std::memset(dst_2048, 0, static_cast<size_t>(emb_dim) * sizeof(float));
         return;
     }
 
     if (impl_) impl_->touch_keepwarm();
 
-    const int32_t n_heads  = cfg_.total_heads();
+    const int32_t n_heads  = std::min<int32_t>(cfg_.total_heads(), 16);
     const int32_t hdim     = cfg_.head_dim;
     const size_t row_bytes = ggml_row_bytes(table_type_, hdim);
     uint8_t cached_raw[Impl::kMaxInlineRowBytes];
@@ -724,14 +1121,22 @@ void PleEngramEngine::gather_to_host(const int64_t rows[16], float* dst_2048, bo
     }
     u_ranges[n_unique] = static_cast<uint32_t>(n_miss);
 
-    if (impl_ && (parallel_cold || n_unique >= 8)) {
+    if (impl_ && (parallel_cold || n_unique >= static_cast<size_t>(direct_enabled_ ? 2 : 8))) {
         impl_->run_parallel_misses(u_rows, u_ranges, u_slots, dst_2048, n_unique);
         return;
     }
 
+    uint8_t raw_tmp[Impl::kMaxInlineRowBytes];
     for (size_t u = 0; u < n_unique; ++u) {
         const int64_t row = u_rows[u];
-        const uint8_t* src = table_ptr_ + static_cast<size_t>(row) * row_bytes;
+        const uint8_t* src = nullptr;
+        if (direct_enabled_) {
+            if (impl_) impl_->read_row_direct(row, raw_tmp);
+            else std::memset(raw_tmp, 0, row_bytes);
+            src = raw_tmp;
+        } else {
+            src = table_ptr_ + static_cast<size_t>(row) * row_bytes;
+        }
         if (impl_) impl_->insert_cache(row, src);
         for (uint32_t m = u_ranges[u]; m < u_ranges[u + 1]; ++m) {
             float* out = dst_2048 + static_cast<size_t>(u_slots[m]) * hdim;
@@ -741,22 +1146,38 @@ void PleEngramEngine::gather_to_host(const int64_t rows[16], float* dst_2048, bo
 }
 
 void PleEngramEngine::gather_batch(const int32_t* tokens, int32_t n_tokens, float* dst_batch, bool advance_state) {
-    if (n_tokens <= 0) return;
+    gather_batch_with_prev(tokens, n_tokens, prev_, dst_batch, advance_state ? &prev_ : nullptr);
+}
+
+void PleEngramEngine::gather_batch_with_prev(const int32_t* tokens,
+                                             int32_t n_tokens,
+                                             const std::array<int32_t, 2>& prev_in,
+                                             float* dst_batch,
+                                             std::array<int32_t, 2>* out_prev) const {
+    if (n_tokens <= 0) {
+        if (out_prev) *out_prev = prev_in;
+        return;
+    }
     const int32_t emb_dim = cfg_.emb_dim();
     const int32_t n_heads = cfg_.total_heads();
     const int32_t hdim    = cfg_.head_dim;
 
-    if (!table_ptr_) {
+    if (!is_enabled()) {
         std::memset(dst_batch, 0, static_cast<size_t>(n_tokens) * emb_dim * sizeof(float));
-        if (advance_state) {
-            for (int32_t t = 0; t < n_tokens; ++t) push_token(tokens[t]);
+        if (out_prev) {
+            std::array<int32_t, 2> cur = prev_in;
+            for (int32_t t = 0; t < n_tokens; ++t) {
+                cur[0] = cur[1];
+                cur[1] = tokens[t];
+            }
+            *out_prev = cur;
         }
         return;
     }
 
     if (impl_) impl_->touch_keepwarm();
 
-    std::array<int32_t, 2> cur_prev = prev_;
+    std::array<int32_t, 2> cur_prev = prev_in;
     struct Miss {
         int64_t row;
         int32_t slot;
@@ -803,42 +1224,44 @@ void PleEngramEngine::gather_batch(const int32_t* tokens, int32_t n_tokens, floa
         }
         miss_ranges.push_back(static_cast<uint32_t>(misses.size()));
 
-        // Batched page-ahead on sorted unique missing offsets
         const size_t row_bytes = ggml_row_bytes(table_type_, hdim);
-        constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(4095);
+        if (!direct_enabled_ && table_ptr_) {
+            // Batched page-ahead on sorted unique missing offsets (mmap mode only)
+            constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(4095);
 #ifdef _WIN32
-        std::vector<WIN32_MEMORY_RANGE_ENTRY> win_entries;
-        win_entries.reserve(std::min<size_t>(unique_rows.size(), 4096));
-        uintptr_t prev_page = ~uintptr_t(0);
-        for (int64_t row : unique_rows) {
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(row) * row_bytes);
-            const uintptr_t page = addr & kPageMask;
-            if (page != prev_page) {
-                win_entries.push_back(WIN32_MEMORY_RANGE_ENTRY{reinterpret_cast<PVOID>(page), (addr - page) + row_bytes});
-                prev_page = page;
+            std::vector<WIN32_MEMORY_RANGE_ENTRY> win_entries;
+            win_entries.reserve(std::min<size_t>(unique_rows.size(), 4096));
+            uintptr_t prev_page = ~uintptr_t(0);
+            for (int64_t row : unique_rows) {
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(row) * row_bytes);
+                const uintptr_t page = addr & kPageMask;
+                if (page != prev_page) {
+                    win_entries.push_back(WIN32_MEMORY_RANGE_ENTRY{reinterpret_cast<PVOID>(page), (addr - page) + row_bytes});
+                    prev_page = page;
+                }
             }
-        }
-        if (!win_entries.empty()) {
-            ::PrefetchVirtualMemory(::GetCurrentProcess(),
-                                    static_cast<ULONG>(win_entries.size()),
-                                    win_entries.data(), 0);
-        }
+            if (!win_entries.empty()) {
+                ::PrefetchVirtualMemory(::GetCurrentProcess(),
+                                        static_cast<ULONG>(win_entries.size()),
+                                        win_entries.data(), 0);
+            }
 #else
-        uintptr_t prev_page = ~uintptr_t(0);
-        for (int64_t row : unique_rows) {
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(row) * row_bytes);
-            const uintptr_t page = addr & kPageMask;
-            if (page != prev_page) {
-                madvise(reinterpret_cast<void*>(page), (addr - page) + row_bytes, MADV_WILLNEED);
-                prev_page = page;
+            uintptr_t prev_page = ~uintptr_t(0);
+            for (int64_t row : unique_rows) {
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(row) * row_bytes);
+                const uintptr_t page = addr & kPageMask;
+                if (page != prev_page) {
+                    madvise(reinterpret_cast<void*>(page), (addr - page) + row_bytes, MADV_WILLNEED);
+                    prev_page = page;
+                }
             }
-        }
 #endif
+        }
 
         if (impl_) {
             impl_->run_parallel_misses(unique_rows.data(), miss_ranges.data(),
                                        dst_slots.data(), dst_batch, unique_rows.size());
-        } else {
+        } else if (table_ptr_) {
             for (size_t u = 0; u < unique_rows.size(); ++u) {
                 const uint8_t* src = table_ptr_ + static_cast<size_t>(unique_rows[u]) * row_bytes;
                 for (uint32_t m = miss_ranges[u]; m < miss_ranges[u + 1]; ++m) {
@@ -850,9 +1273,74 @@ void PleEngramEngine::gather_batch(const int32_t* tokens, int32_t n_tokens, floa
         }
     }
 
-    if (advance_state) {
-        prev_ = cur_prev;
+    if (out_prev) {
+        *out_prev = cur_prev;
     }
+}
+
+void PleEngramEngine::begin_prefetch_batch(const int32_t* tokens,
+                                           int32_t n_tokens,
+                                           const std::array<int32_t, 2>& prev_in) {
+    if (!impl_ || !is_enabled() || !tokens || n_tokens <= 0) return;
+    wait_prefetch_batch();
+
+    std::lock_guard<std::mutex> lk(impl_->prefetch_mu);
+    if (impl_->prefetch_stop) return;
+    impl_->prefetch_tokens.assign(tokens, tokens + n_tokens);
+    const size_t need_floats = static_cast<size_t>(n_tokens) * static_cast<size_t>(cfg_.emb_dim());
+    if (impl_->prefetch_buf.size() < need_floats) {
+        impl_->prefetch_buf.resize(need_floats);
+    }
+    impl_->prefetch_prev_in = prev_in;
+    impl_->prefetch_valid   = false;
+    impl_->prefetch_busy    = true;
+    impl_->prefetch_has_job = true;
+    impl_->prefetch_cv.notify_one();
+}
+
+void PleEngramEngine::wait_prefetch_batch() {
+    if (!impl_) return;
+    std::unique_lock<std::mutex> lk(impl_->prefetch_mu);
+    impl_->prefetch_done_cv.wait(lk, [&]() {
+        return !impl_->prefetch_busy && !impl_->prefetch_has_job;
+    });
+}
+
+bool PleEngramEngine::try_consume_prefetch_batch(const int32_t* tokens,
+                                                 int32_t chunk,
+                                                 float* dst_batch,
+                                                 bool advance_state) {
+    if (!impl_ || !tokens || chunk <= 0 || !dst_batch) return false;
+    wait_prefetch_batch();
+
+    std::array<int32_t, 2> next_prev{};
+    bool full_match = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->prefetch_mu);
+        if (!impl_->prefetch_valid ||
+            impl_->prefetch_prev_in != prev_ ||
+            chunk > static_cast<int32_t>(impl_->prefetch_tokens.size()) ||
+            std::memcmp(impl_->prefetch_tokens.data(), tokens, static_cast<size_t>(chunk) * sizeof(int32_t)) != 0) {
+            impl_->prefetch_valid = false;
+            return false;
+        }
+        const size_t copy_floats = static_cast<size_t>(chunk) * static_cast<size_t>(cfg_.emb_dim());
+        std::memcpy(dst_batch, impl_->prefetch_buf.data(), copy_floats * sizeof(float));
+        full_match = (chunk == static_cast<int32_t>(impl_->prefetch_tokens.size()));
+        next_prev  = impl_->prefetch_prev_out;
+        impl_->prefetch_valid = false;
+    }
+
+    if (advance_state) {
+        if (full_match) {
+            prev_ = next_prev;
+        } else {
+            for (int32_t b = 0; b < chunk; ++b) {
+                push_token(tokens[b]);
+            }
+        }
+    }
+    return true;
 }
 
 void PleEngramEngine::gather_tree(const int32_t* tokens, const int32_t* parent_idx, int32_t n_nodes, float* dst_batch) const {
@@ -861,7 +1349,7 @@ void PleEngramEngine::gather_tree(const int32_t* tokens, const int32_t* parent_i
     const int32_t n_heads = cfg_.total_heads();
     const int32_t hdim    = cfg_.head_dim;
 
-    if (!table_ptr_) {
+    if (!is_enabled()) {
         std::memset(dst_batch, 0, static_cast<size_t>(n_nodes) * emb_dim * sizeof(float));
         return;
     }

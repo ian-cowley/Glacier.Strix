@@ -17,6 +17,8 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -285,12 +287,15 @@ bool read_gguf_kv(ByteReader& r, uint32_t vtype, GgufKvValue& out) {
     }
 }
 
-void unmap_file_view(void* base, size_t size, int fd) {
+void unmap_file_view(void* base, size_t size, int fd, void* win_handle = nullptr) {
 #ifdef _WIN32
     (void)size;
     (void)fd;
     if (base) {
         ::UnmapViewOfFile(base);
+    }
+    if (win_handle && win_handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(static_cast<HANDLE>(win_handle));
     }
 #else
     if (base && base != MAP_FAILED && size > 0) {
@@ -301,6 +306,57 @@ void unmap_file_view(void* base, size_t size, int fd) {
     }
 #endif
 }
+
+#ifdef _WIN32
+bool read_prefix_win32(HANDLE hFile, size_t want_bytes, std::vector<uint8_t>& out) {
+    out.resize(want_bytes);
+    HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+    size_t done = 0;
+    while (done < want_bytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(want_bytes - done, 16ULL << 20));
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(done & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(done) >> 32);
+        ov.hEvent     = ev;
+        ::ResetEvent(ev);
+        DWORD got = 0;
+        BOOL ok = ::ReadFile(hFile, out.data() + done, chunk, &got, &ov);
+        if (!ok) {
+            if (::GetLastError() == ERROR_IO_PENDING) {
+                if (!::GetOverlappedResult(hFile, &ov, &got, TRUE)) {
+                    ::CloseHandle(ev);
+                    return false;
+                }
+            } else {
+                ::CloseHandle(ev);
+                return false;
+            }
+        }
+        if (got == 0) break;
+        done += static_cast<size_t>(got);
+    }
+    ::CloseHandle(ev);
+    out.resize(done);
+    return done == want_bytes;
+}
+#else
+bool read_prefix_posix(int fd, size_t want_bytes, std::vector<uint8_t>& out) {
+    out.resize(want_bytes);
+    size_t done = 0;
+    while (done < want_bytes) {
+        const ssize_t r = ::pread(fd, out.data() + done, want_bytes - done, static_cast<off_t>(done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) break;
+        done += static_cast<size_t>(r);
+    }
+    out.resize(done);
+    return done == want_bytes;
+}
+#endif
 
 } // namespace
 
@@ -327,9 +383,10 @@ GgufArchive& GgufArchive::operator=(GgufArchive&& other) noexcept {
 
 void GgufArchive::close() {
     for (auto& f : files_) {
-        unmap_file_view(f.mmap_base, f.file_size, f.fd);
-        f.mmap_base = nullptr;
-        f.fd = -1;
+        unmap_file_view(f.mmap_base, f.file_size, f.fd, f.win_handle);
+        f.mmap_base  = nullptr;
+        f.fd         = -1;
+        f.win_handle = nullptr;
     }
     files_.clear();
     tensors_.clear();
@@ -339,26 +396,34 @@ void GgufArchive::close() {
 
 bool GgufArchive::open(const std::string& path, std::string* err) {
     close();
-    return parse_file(path, /*load_metadata=*/true, /*overwrite_tensors=*/true, /*random_access=*/false, err);
+    return parse_file(path, /*load_metadata=*/true, /*overwrite_tensors=*/true, /*random_access=*/false, /*no_mmap=*/false, err);
 }
 
 bool GgufArchive::attach_shard(const std::string& path,
                                bool overwrite_tensors,
                                bool random_access,
-                               std::string* err) {
-    return parse_file(path, /*load_metadata=*/false, overwrite_tensors, random_access, err);
+                               std::string* err,
+                               bool no_mmap) {
+    return parse_file(path, /*load_metadata=*/false, overwrite_tensors, random_access, no_mmap, err);
 }
 
 bool GgufArchive::parse_file(const std::string& path,
                              bool load_metadata,
                              bool overwrite_tensors,
                              bool random_access,
+                             bool no_mmap,
                              std::string* err) {
+    void*  base       = nullptr;
+    int    fd         = -1;
+    void*  win_handle = nullptr;
+    size_t fsize      = 0;
+
 #ifdef _WIN32
     const DWORD access_hint = random_access ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
+    const DWORD open_flags  = FILE_ATTRIBUTE_NORMAL | access_hint | (no_mmap ? FILE_FLAG_OVERLAPPED : 0u);
     HANDLE hFile = ::CreateFileA(
         path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | access_hint, nullptr);
+        OPEN_EXISTING, open_flags, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
         if (err) *err = "Failed to open GGUF file: " + path;
         return false;
@@ -369,22 +434,25 @@ bool GgufArchive::parse_file(const std::string& path,
         if (err) *err = "Invalid GGUF file size: " + path;
         return false;
     }
-    const size_t fsize = static_cast<size_t>(li.QuadPart);
-    HANDLE hMap = ::CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    ::CloseHandle(hFile); // Mapping object retains kernel reference to underlying file
-    if (!hMap) {
-        if (err) *err = "CreateFileMappingA failed for GGUF file: " + path;
-        return false;
+    fsize = static_cast<size_t>(li.QuadPart);
+    if (no_mmap) {
+        win_handle = static_cast<void*>(hFile);
+    } else {
+        HANDLE hMap = ::CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        ::CloseHandle(hFile); // Mapping object retains kernel reference to underlying file
+        if (!hMap) {
+            if (err) *err = "CreateFileMappingA failed for GGUF file: " + path;
+            return false;
+        }
+        base = ::MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+        ::CloseHandle(hMap); // Mapped view retains kernel reference until UnmapViewOfFile
+        if (!base) {
+            if (err) *err = "MapViewOfFile failed for GGUF file: " + path;
+            return false;
+        }
     }
-    void* base = ::MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
-    ::CloseHandle(hMap); // Mapped view retains kernel reference until UnmapViewOfFile
-    if (!base) {
-        if (err) *err = "MapViewOfFile failed for GGUF file: " + path;
-        return false;
-    }
-    const int fd = -1;
 #else
-    int fd = ::open(path.c_str(), O_RDONLY);
+    fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         if (err) *err = "Failed to open GGUF file: " + path;
         return false;
@@ -396,95 +464,148 @@ bool GgufArchive::parse_file(const std::string& path,
         return false;
     }
 
-    size_t fsize = static_cast<size_t>(st.st_size);
-    void* base = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) {
-        ::close(fd);
-        if (err) *err = "mmap failed for GGUF file: " + path;
-        return false;
+    fsize = static_cast<size_t>(st.st_size);
+    if (no_mmap) {
+        (void)::posix_fadvise(fd, 0, 0, random_access ? POSIX_FADV_RANDOM : POSIX_FADV_SEQUENTIAL);
+    } else {
+        base = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (base == MAP_FAILED) {
+            ::close(fd);
+            if (err) *err = "mmap failed for GGUF file: " + path;
+            return false;
+        }
+        madvise(base, fsize, random_access ? MADV_RANDOM : MADV_SEQUENTIAL);
     }
-    madvise(base, fsize, random_access ? MADV_RANDOM : MADV_SEQUENTIAL);
 #endif
 
     GgufMappedFile mf{};
-    mf.path      = path;
-    mf.fd        = fd;
-    mf.mmap_base = static_cast<uint8_t*>(base);
-    mf.file_size = fsize;
+    mf.path       = path;
+    mf.fd         = fd;
+    mf.win_handle = win_handle;
+    mf.no_mmap    = no_mmap;
+    mf.mmap_base  = static_cast<uint8_t*>(base);
+    mf.file_size  = fsize;
 
-    ByteReader r(mf.mmap_base, mf.file_size);
-    uint32_t magic = r.read<uint32_t>();
-    if (magic != 0x46554747u) { // "GGUF"
-        unmap_file_view(base, fsize, fd);
-        if (err) *err = "Invalid GGUF magic in: " + path;
-        return false;
-    }
+    std::vector<uint8_t> hdr_buf;
+    std::vector<GgufTensorInfo> file_tensors;
+    const int file_idx = static_cast<int>(files_.size());
+    std::unordered_map<std::string, GgufKvValue> local_kv;
+    size_t hdr_end_pos = 0;
 
-    mf.version      = r.read<uint32_t>();
-    mf.tensor_count = r.read<uint64_t>();
-    mf.kv_count     = r.read<uint64_t>();
-    mf.alignment    = 32;
+    size_t probe_bytes = no_mmap ? std::min<size_t>(fsize, 256ULL * 1024ULL) : fsize;
+    const size_t max_probe = std::min<size_t>(fsize, 64ULL * 1024ULL * 1024ULL);
 
-    for (uint64_t i = 0; i < mf.kv_count && r.ok(); ++i) {
-        std::string key = r.read_string();
-        uint32_t vtype  = r.read<uint32_t>();
-        if (key == "general.alignment") {
-            GgufKvValue av;
-            if (read_gguf_kv(r, vtype, av)) {
-                if (auto* u = std::get_if<uint64_t>(&av)) mf.alignment = static_cast<uint32_t>(*u);
-                if (load_metadata) kv_[key] = std::move(av);
-            }
-        } else if (load_metadata) {
-            GgufKvValue val;
-            if (!read_gguf_kv(r, vtype, val)) {
-                unmap_file_view(base, fsize, fd);
-                if (err) *err = "Failed reading GGUF KV key: " + key;
+    while (true) {
+        const uint8_t* parse_base = mf.mmap_base;
+        size_t parse_len = mf.file_size;
+        if (no_mmap) {
+#ifdef _WIN32
+            if (!read_prefix_win32(static_cast<HANDLE>(win_handle), probe_bytes, hdr_buf)) {
+#else
+            if (!read_prefix_posix(fd, probe_bytes, hdr_buf)) {
+#endif
+                unmap_file_view(base, fsize, fd, win_handle);
+                if (err) *err = "Failed reading GGUF header in: " + path;
                 return false;
             }
-            kv_[std::move(key)] = std::move(val);
-        } else {
-            skip_gguf_val(r, vtype);
+            parse_base = hdr_buf.data();
+            parse_len  = hdr_buf.size();
         }
-    }
 
-    std::vector<GgufTensorInfo> file_tensors;
-    file_tensors.reserve(static_cast<size_t>(mf.tensor_count));
-    const int file_idx = static_cast<int>(files_.size());
-
-    for (uint64_t i = 0; i < mf.tensor_count && r.ok(); ++i) {
-        GgufTensorInfo ti{};
-        ti.name   = r.read_string();
-        ti.n_dims = r.read<uint32_t>();
-        for (uint32_t d = 0; d < ti.n_dims && d < 4; ++d) {
-            ti.ne[d] = r.read<uint64_t>();
+        ByteReader r(parse_base, parse_len);
+        uint32_t magic = r.read<uint32_t>();
+        if (!r.ok() || magic != 0x46554747u) { // "GGUF"
+            unmap_file_view(base, fsize, fd, win_handle);
+            if (err) *err = "Invalid GGUF magic in: " + path;
+            return false;
         }
-        for (uint32_t d = 4; d < ti.n_dims; ++d) {
-            (void)r.read<uint64_t>();
-        }
-        ti.type     = static_cast<GgmlType>(r.read<uint32_t>());
-        ti.offset   = r.read<uint64_t>();
-        ti.file_idx = file_idx;
-        ti.byte_size = ggml_tensor_bytes(ti.type, ti.ne[0], ti.ne[1], ti.ne[2], ti.ne[3]);
-        file_tensors.push_back(std::move(ti));
-    }
 
-    if (!r.ok()) {
-        unmap_file_view(base, fsize, fd);
-        if (err) *err = "Truncated or malformed GGUF header in: " + path;
+        mf.version      = r.read<uint32_t>();
+        mf.tensor_count = r.read<uint64_t>();
+        mf.kv_count     = r.read<uint64_t>();
+        mf.alignment    = 32;
+        local_kv.clear();
+        file_tensors.clear();
+
+        bool kv_fail = false;
+        for (uint64_t i = 0; i < mf.kv_count && r.ok(); ++i) {
+            std::string key = r.read_string();
+            uint32_t vtype  = r.read<uint32_t>();
+            if (!r.ok()) break;
+            if (key == "general.alignment") {
+                GgufKvValue av;
+                if (read_gguf_kv(r, vtype, av)) {
+                    if (auto* u = std::get_if<uint64_t>(&av)) mf.alignment = static_cast<uint32_t>(*u);
+                    if (load_metadata) local_kv[key] = std::move(av);
+                } else {
+                    kv_fail = true;
+                    break;
+                }
+            } else if (load_metadata) {
+                GgufKvValue val;
+                if (!read_gguf_kv(r, vtype, val)) {
+                    kv_fail = true;
+                    break;
+                }
+                local_kv[std::move(key)] = std::move(val);
+            } else {
+                skip_gguf_val(r, vtype);
+            }
+        }
+
+        if (r.ok() && !kv_fail) {
+            if (mf.tensor_count <= (1ULL << 22)) {
+                file_tensors.reserve(static_cast<size_t>(mf.tensor_count));
+            }
+            for (uint64_t i = 0; i < mf.tensor_count && r.ok(); ++i) {
+                GgufTensorInfo ti{};
+                ti.name   = r.read_string();
+                ti.n_dims = r.read<uint32_t>();
+                for (uint32_t d = 0; d < ti.n_dims && d < 4; ++d) {
+                    ti.ne[d] = r.read<uint64_t>();
+                }
+                for (uint32_t d = 4; d < ti.n_dims; ++d) {
+                    (void)r.read<uint64_t>();
+                }
+                ti.type      = static_cast<GgmlType>(r.read<uint32_t>());
+                ti.offset    = r.read<uint64_t>();
+                ti.file_idx  = file_idx;
+                ti.byte_size = ggml_tensor_bytes(ti.type, ti.ne[0], ti.ne[1], ti.ne[2], ti.ne[3]);
+                file_tensors.push_back(std::move(ti));
+            }
+        }
+
+        if (r.ok() && !kv_fail) {
+            hdr_end_pos = r.pos();
+            break;
+        }
+        if (no_mmap && probe_bytes < max_probe) {
+            probe_bytes = std::min<size_t>(max_probe, probe_bytes * 2ULL);
+            continue;
+        }
+        unmap_file_view(base, fsize, fd, win_handle);
+        if (err) *err = kv_fail ? ("Failed reading GGUF KV in: " + path)
+                                : ("Truncated or malformed GGUF header in: " + path);
         return false;
+    }
+
+    if (load_metadata) {
+        for (auto& kvp : local_kv) {
+            kv_[std::move(kvp.first)] = std::move(kvp.second);
+        }
     }
 
     const uint64_t align = std::max<uint32_t>(mf.alignment, 1);
-    mf.data_offset = (r.pos() + align - 1) & ~(align - 1);
+    mf.data_offset = (hdr_end_pos + align - 1) & ~(align - 1);
 
     for (auto& ti : file_tensors) {
         const uint64_t abs_off = mf.data_offset + ti.offset;
         if (abs_off + ti.byte_size > mf.file_size) {
-            unmap_file_view(base, fsize, fd);
+            unmap_file_view(base, fsize, fd, win_handle);
             if (err) *err = "Tensor out of file bounds: " + ti.name;
             return false;
         }
-        ti.host_ptr = mf.mmap_base + abs_off;
+        ti.host_ptr = no_mmap ? nullptr : (mf.mmap_base + abs_off);
 
         auto it = tensor_index_.find(ti.name);
         if (it != tensor_index_.end()) {
@@ -497,6 +618,12 @@ bool GgufArchive::parse_file(const std::string& path,
             tensors_.push_back(std::move(ti));
         }
     }
+
+#ifndef _WIN32
+    if (no_mmap && fd >= 0) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
 
     files_.push_back(std::move(mf));
     return true;
@@ -767,8 +894,15 @@ bool load_qwen4_weights(VkRuntime& rt,
         return false;
     }
 
+    bool use_engram_direct = false;
+    if (opts.engram_direct >= 0) {
+        use_engram_direct = (opts.engram_direct != 0);
+    } else if (const char* e = std::getenv("STRIX_ENGRAM_DIRECT")) {
+        use_engram_direct = (std::atoi(e) != 0);
+    }
+
     if (!opts.engram_gguf_path.empty()) {
-        if (!out_weights.archive.attach_shard(opts.engram_gguf_path, /*overwrite=*/false, /*random_access=*/true, err)) {
+        if (!out_weights.archive.attach_shard(opts.engram_gguf_path, /*overwrite=*/false, /*random_access=*/true, err, /*no_mmap=*/use_engram_direct)) {
             return false;
         }
     }

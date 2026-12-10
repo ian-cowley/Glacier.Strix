@@ -63,7 +63,8 @@ public:
     bool init(const GgufArchive& archive, const PleConfig& cfg, std::string* err = nullptr);
     void destroy();
 
-    bool is_enabled() const { return table_ptr_ != nullptr; }
+    bool is_enabled() const { return table_ptr_ != nullptr || direct_enabled_; }
+    bool is_direct() const { return direct_enabled_; }
     bool is_fp8_e4m3() const { return table_type_ == GgmlType::I8; }
     const PleConfig& config() const { return cfg_; }
     const uint8_t* table_base() const { return table_ptr_; }
@@ -97,6 +98,30 @@ public:
     // writing [n_tokens, 2048] floats into dst_batch. Updates prev_ only if advance_state == true.
     void gather_batch(const int32_t* tokens, int32_t n_tokens, float* dst_batch, bool advance_state = true);
 
+    // Stateless batch hash + gather using explicit predecessor window `prev_in`,
+    // optionally writing the resulting rolling predecessor window to `out_prev`.
+    // Safe for concurrent background prefetch during GPU prefill of an earlier chunk.
+    void gather_batch_with_prev(const int32_t* tokens,
+                                int32_t n_tokens,
+                                const std::array<int32_t, 2>& prev_in,
+                                float* dst_batch,
+                                std::array<int32_t, 2>* out_prev = nullptr) const;
+
+    // Launch asynchronous gather_batch_with_prev into internal staging buffer for a future prefill chunk.
+    void begin_prefetch_batch(const int32_t* tokens,
+                              int32_t n_tokens,
+                              const std::array<int32_t, 2>& prev_in);
+
+    // Wait for any in-flight begin_prefetch_batch() to finish (no-op if none active).
+    void wait_prefetch_batch();
+
+    // If a completed/in-flight prefetch matches (tokens, chunk <= n_prefetched, prev_),
+    // copies `chunk` rows into `dst_batch`, updates `prev_` if advance_state == true, and returns true.
+    bool try_consume_prefetch_batch(const int32_t* tokens,
+                                    int32_t chunk,
+                                    float* dst_batch,
+                                    bool advance_state = true);
+
     // Convenience for speculative tree verify: each node i has explicit parent_idx[i] (-1 = root after prev_).
     void gather_tree(const int32_t* tokens, const int32_t* parent_idx, int32_t n_nodes, float* dst_batch) const;
 
@@ -104,8 +129,9 @@ private:
     struct Impl;
 
     PleConfig                cfg_{};
-    const uint8_t*           table_ptr_   = nullptr;
-    GgmlType                 table_type_  = GgmlType::Q8_0;
+    const uint8_t*           table_ptr_      = nullptr;
+    bool                     direct_enabled_ = false;
+    GgmlType                 table_type_     = GgmlType::Q8_0;
     int64_t                  total_rows_  = 0;
     float                    table_scale_ = 1.0f;
     std::array<int32_t, 2>   prev_        = {-1, -1};

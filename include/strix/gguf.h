@@ -89,6 +89,8 @@ using GgufKvValue = std::variant<
 struct GgufMappedFile {
     std::string path;
     int         fd           = -1;
+    void*       win_handle   = nullptr; // Win32 HANDLE kept open in direct (no_mmap) mode
+    bool        no_mmap      = false;
     uint8_t*    mmap_base    = nullptr;
     size_t      file_size    = 0;
     uint64_t    data_offset  = 0;
@@ -115,10 +117,12 @@ public:
     // Attach an auxiliary GGUF file (e.g. engram PLE table or standalone MTP).
     // When overwrite_tensors is true (e.g. standalone Q8_0 MTP), matching tensor names replace trunk entries.
     // When random_access is true (e.g. 21.76 GB Engram), issues MADV_RANDOM on mmap.
+    // When no_mmap is true, parses only the header and keeps fd/handle open for bounded-RAM direct I/O.
     bool attach_shard(const std::string& path,
                       bool overwrite_tensors = false,
                       bool random_access = false,
-                      std::string* err = nullptr);
+                      std::string* err = nullptr,
+                      bool no_mmap = false);
 
     void close();
 
@@ -145,6 +149,7 @@ private:
                     bool load_metadata,
                     bool overwrite_tensors,
                     bool random_access,
+                    bool no_mmap,
                     std::string* err);
 
     std::vector<GgufMappedFile>             files_;

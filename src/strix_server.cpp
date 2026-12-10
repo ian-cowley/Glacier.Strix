@@ -226,6 +226,21 @@ concept HasPrefixRamOpt = requires(Opts& o, int32_t mb) {
 };
 
 template <typename Opts>
+concept HasEngramDirectOpt = requires(Opts& o, int32_t v) {
+    o.engram_direct = v;
+};
+
+template <typename Opts>
+void try_set_opt_engram_direct(Opts& o, int32_t v) {
+    if constexpr (HasEngramDirectOpt<Opts>) {
+        o.engram_direct = v;
+    } else {
+        (void)o;
+        (void)v;
+    }
+}
+
+template <typename Opts>
 concept HasCacheDiskOpts = requires(Opts& o, std::string d, int32_t gb) {
     o.cache_disk_dir    = d;
     o.cache_disk_max_gb = gb;
@@ -2579,6 +2594,9 @@ int main(int argc, char** argv) {
     opts.max_batch   = 512;
     opts.use_mtp     = true;
     opts.mtp_depth   = 2;
+    if (const char* e = std::getenv("STRIX_ENGRAM_DIRECT")) {
+        try_set_opt_engram_direct(opts, (std::atoi(e) != 0) ? 1 : 0);
+    }
     if (const char* e = std::getenv("STRIX_HYBRID_ROUTER")) {
         hybrid_router_flag = (std::atoi(e) != 0) ? 1 : 0;
         if (hybrid_router_flag == 1) opts.use_mtp = true;
@@ -2602,6 +2620,8 @@ int main(int argc, char** argv) {
         };
         if (a == "-m" || a == "--model")          model_path = next_val();
         else if (a == "--engram" || a == "--ple") opts.engram_gguf_path = next_val();
+        else if (a == "--engram-direct")          try_set_opt_engram_direct(opts, 1);
+        else if (a == "--no-engram-direct")       try_set_opt_engram_direct(opts, 0);
         else if (a == "--mtp-gguf")               opts.mtp_gguf_path = next_val();
         else if (a == "--steer")                  steer_path = next_val();
         else if (a == "--steer-thinking-only")    steer_thinking_only = true;

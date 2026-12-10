@@ -1208,6 +1208,7 @@ void Qwen4Runner::destroy() {
     vk_.destroy();
     scratch_.state_arena.destroy();
     weights_.weight_arena.destroy();
+    ple_.destroy();
     weights_.archive.close();
     rt_.destroy();
     single_cb_valid_ = false;
@@ -3009,6 +3010,17 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
         shortlist_.ensure_tokens(tokens, n_tokens, weights_.output);
     }
 
+    bool ple_async_overlap = ple_.is_enabled();
+    if (ple_async_overlap) {
+        if (const char* e = std::getenv("STRIX_ENGRAM_ASYNC")) {
+            if (std::atoi(e) == 0) ple_async_overlap = false;
+        }
+    }
+    struct PlePrefetchGuard {
+        PleEngramEngine& ple;
+        ~PlePrefetchGuard() { ple.wait_prefetch_batch(); }
+    } ple_prefetch_guard{ple_};
+
     int32_t offset = 0;
     while (offset < n_tokens) {
         int32_t chunk = std::min<int32_t>(cfg.max_batch, n_tokens - offset);
@@ -3053,9 +3065,20 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
                                           emb_dst + static_cast<size_t>(b) * cfg.d_model);
         }
 
-        // Gather PLE 3-gram Engram rows for the whole chunk (advancing rolling predecessor window)
+        // Gather PLE 3-gram Engram rows for the whole chunk (advancing rolling predecessor window),
+        // consuming any prefetched result overlapped with the prior chunk's GPU execution.
         if (ple_.is_enabled()) {
-            ple_.gather_batch(tokens + offset, chunk, static_cast<float*>(sc.ple_emb.host_ptr), /*advance_state=*/true);
+            if (!ple_async_overlap ||
+                !ple_.try_consume_prefetch_batch(tokens + offset, chunk,
+                                                 static_cast<float*>(sc.ple_emb.host_ptr),
+                                                 /*advance_state=*/true)) {
+                ple_.gather_batch(tokens + offset, chunk, static_cast<float*>(sc.ple_emb.host_ptr), /*advance_state=*/true);
+            }
+            const int32_t next_offset = offset + chunk;
+            if (ple_async_overlap && next_offset < n_tokens) {
+                const int32_t next_chunk = std::min<int32_t>(cfg.max_batch, n_tokens - next_offset);
+                ple_.begin_prefetch_batch(tokens + next_offset, next_chunk, ple_.save_prev_window());
+            }
         }
 
         // Record & submit prefill chunk; split large chunks across smaller CBs so no single
@@ -3179,6 +3202,7 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
         rt_.cmd_barrier_host_read(work_cb_);
         rt_.end_cmd(work_cb_);
         rt_.submit_and_wait(work_cb_);
+        ple_.wait_prefetch_batch();
 
         const int32_t chunk_start_pos = start_pos + offset;
         offset += chunk;

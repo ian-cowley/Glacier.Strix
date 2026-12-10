@@ -112,6 +112,8 @@ void print_usage(const char* prog) {
     std::printf(
         "Usage: %s -m <trunk.gguf> [options]\n"
         "  --engram <path>        PLE Engram GGUF file\n"
+        "  --engram-direct        Stream PLE Engram rows directly from SSD (bounded OS page cache)\n"
+        "  --no-engram-direct     Force mmap mode for PLE Engram shard\n"
         "  --mtp-gguf <path>      Optional standalone MTP GGUF (default: embedded blk.40)\n"
         "  --mtp-override <path>  Override embedded blk.40.* MTP weights with external GGUF patch\n"
         "  --steer <path>         Rank-1 steering binary file\n"
@@ -177,6 +179,9 @@ int main(int argc, char** argv) {
     opts.max_batch   = 512;
     opts.use_mtp     = true;
     opts.mtp_depth   = 2;
+    if (const char* e = std::getenv("STRIX_ENGRAM_DIRECT")) {
+        opts.engram_direct = (std::atoi(e) != 0) ? 1 : 0;
+    }
     if (const char* e = std::getenv("STRIX_HYBRID_ROUTER")) {
         hybrid_router_flag = (std::atoi(e) != 0) ? 1 : 0;
         if (hybrid_router_flag == 1) opts.use_mtp = true;
@@ -194,6 +199,8 @@ int main(int argc, char** argv) {
         };
         if (a == "-m" || a == "--model")           model_path = next_val();
         else if (a == "--engram" || a == "--ple")  opts.engram_gguf_path = next_val();
+        else if (a == "--engram-direct")           opts.engram_direct = 1;
+        else if (a == "--no-engram-direct")        opts.engram_direct = 0;
         else if (a == "--mtp-gguf")                opts.mtp_gguf_path = next_val();
         else if (a == "--mtp-override")            mtp_override_path = next_val();
         else if (a == "--steer")                   steer_path = next_val();
@@ -301,7 +308,7 @@ int main(int argc, char** argv) {
                 engine.runner.config().max_batch,
                 engine.runner.config().max_seq_len,
                 weight_gib + state_gib, weight_gib, state_gib,
-                engine.runner.ple().is_enabled() ? "ON" : "OFF",
+                engine.runner.ple().is_enabled() ? (engine.runner.ple().is_direct() ? "DIRECT" : "ON") : "OFF",
                 engine.runner.shortlist().valid() ? "ON" : "OFF",
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
                 opts.use_mtp ? "ON" : "OFF", opts.mtp_depth, opts.use_tree_mtp ? 1 : 0, mtp_adaptive ? 1 : 0,
