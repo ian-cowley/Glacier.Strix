@@ -1,4 +1,10 @@
+![Glacier.Strix Banner](assets/banner.jpg)
+
 # Glacier.Strix
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![Engine](https://img.shields.io/badge/Engine-C%2B%2B20%20%7C%20Vulkan%201.4-f59e0b.svg)](#why-a-dedicated-engine)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
 Bare-metal C++20, Vulkan 1.4 RADV, and Zen 5 AVX-512 inference engine built specifically for `Qwen4-35B-A3B` on AMD Strix Point APUs (Ryzen AI 9 HX 370 / Radeon 890M `gfx1150` / 64 GiB LPDDR5X unified memory).
 
