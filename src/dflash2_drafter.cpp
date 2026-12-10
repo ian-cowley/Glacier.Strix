@@ -22,11 +22,12 @@ inline float bf16_to_f32(uint16_t b) {
 
 inline uint16_t f32_to_fp16(float x) {
     // Hardware F16C instruction: exact IEEE-754 FP16 with full subnormal support & RNE!
-    return static_cast<uint16_t>(_cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    return static_cast<uint16_t>(
+        _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
 }
 
 inline float fp16_to_f32(uint16_t h) {
-    return _cvtsh_ss(h);
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 }
 
 // Quantize a [rows, cols] BF16 matrix into canonical GGML Q4_K (144 bytes per 256 elements).
@@ -154,34 +155,103 @@ void quantize_bf16_to_q8_0(const uint16_t* src, uint8_t* dst, uint32_t rows, uin
     for (auto& th : ts) th.join();
 }
 
-struct DFlashOpsPC {
-    uint64_t a_addr;
-    uint64_t b_addr;
-    uint64_t c_addr;
-    uint64_t d_addr;
-    uint64_t e_addr;
-    uint32_t mode;
-    uint32_t p0;
-    uint32_t p1;
-    uint32_t p2;
-    float    f0;
-};
+// Push-constant layouts are defined in strix/vk_runtime.h:
+//   strix::DFlashOpsPushConstants (72 B) & strix::DFlashAttnPushConstants (88 B)
 
-struct DFlashAttnPC {
-    uint64_t q_addr;
-    uint64_t k_blk_addr;
-    uint64_t v_blk_addr;
-    uint64_t k_ring_addr;
-    uint64_t v_ring_addr;
-    uint64_t out_addr;
-    uint32_t n_heads;
-    uint32_t n_kv_heads;
-    uint32_t start_pos;
-    uint32_t block_size;
-    uint32_t ring_len;
-    uint32_t causal;
-    float    scale;
-};
+inline bool is_ggml_quant_type(GgmlType t) {
+    return t == GgmlType::Q4_K || t == GgmlType::Q5_K || t == GgmlType::Q6_K ||
+           t == GgmlType::Q8_0 || t == GgmlType::Q3_K;
+}
+
+inline bool dflash_can_wmma(const VkRuntime* rt, const TensorRef& w, uint32_t batch) {
+    if (!rt || !rt->caps().has_coop_matrix_f16) return false;
+    const uint32_t K = w.in_dim();
+    const uint32_t N = w.out_dim();
+    if (w.type == GgmlType::BF16 || w.type == GgmlType::F32) {
+        return batch >= 16u && (K & 31u) == 0u;
+    }
+    if (!is_ggml_quant_type(w.type)) return false;
+    const bool k_ok = (w.type == GgmlType::Q8_0) ? ((K & 31u) == 0u) : ((K & 255u) == 0u);
+    const bool small_b = (batch >= 6u) && (N >= 1024u) && (w.type != GgmlType::Q6_K);
+    return k_ok && (batch >= 16u || small_b);
+}
+
+inline bool dflash_supports_dp4a(const TensorRef& w, uint32_t batch) {
+    if (!is_ggml_quant_type(w.type)) return false;
+    const uint32_t K = w.in_dim();
+    if ((K & 31u) != 0u) return false;
+    if (w.type == GgmlType::Q8_0) {
+        return (batch > 1u && K >= 256u) || (K == 256u);
+    }
+    return true;
+}
+
+inline float dot_f32_simd(const float* a, const float* b, uint32_t n) {
+#if defined(__AVX512F__)
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 32u <= n; i += 32u) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i),       _mm512_loadu_ps(b + i),       acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16u), _mm512_loadu_ps(b + i + 16u), acc1);
+    }
+    acc0 = _mm512_add_ps(acc0, acc1);
+    for (; i + 16u <= n; i += 16u) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+    }
+    float sum = _mm512_reduce_add_ps(acc0);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#elif defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16u <= n; i += 16u) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),      _mm256_loadu_ps(b + i),      acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8u), _mm256_loadu_ps(b + i + 8u), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; i + 8u <= n; i += 8u) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    float sum = _mm_cvtss_f32(s4);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+inline float dot_f32_bf16_simd(const float* a, const uint16_t* b, int32_t n) {
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        __m256i b32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_castsi256_ps(b32), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    float sum = _mm_cvtss_f32(s4);
+    for (; i < n; ++i) sum += a[i] * bf16_to_f32(b[i]);
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int32_t i = 0; i < n; ++i) sum += a[i] * bf16_to_f32(b[i]);
+    return sum;
+#endif
+}
 
 } // namespace
 
@@ -191,8 +261,20 @@ DFlash2Drafter::~DFlash2Drafter() {
 
 void DFlash2Drafter::destroy() {
     if (rt_) {
+        if (rt_->device() != VK_NULL_HANDLE) {
+            for (auto& s : draft_cb_cache_) {
+                if (s.cb != VK_NULL_HANDLE) {
+                    rt_->free_command_buffer(s.cb);
+                }
+                s = {};
+            }
+        } else {
+            for (auto& s : draft_cb_cache_) s = {};
+        }
         rt_->destroy_pipeline(p_ops_);
         rt_->destroy_pipeline(p_attn_);
+    } else {
+        for (auto& s : draft_cb_cache_) s = {};
     }
     arena_.destroy();
     archive_.close();
@@ -200,9 +282,14 @@ void DFlash2Drafter::destroy() {
     kv_k_.clear();
     kv_v_.clear();
     target_layers_.clear();
+    ctrl_buf_        = {};
     sel_hidden_bf16_ = nullptr;
     sel_prev_bf16_   = nullptr;
     sel_next_bf16_   = nullptr;
+    mask_emb_src_    = nullptr;
+    mask_emb_f32_.clear();
+    gate_cache_.clear();
+    cond_cache_.clear();
     loaded_ = false;
 }
 
@@ -220,13 +307,23 @@ TensorRef DFlash2Drafter::upload_weight(const std::string& name, int32_t target_
         const uint32_t cols = static_cast<uint32_t>(ti->ne[0]);
         const uint32_t rows = static_cast<uint32_t>(ti->ne[1]);
         const size_t q4_bytes = static_cast<size_t>(rows) * (cols / 256u) * 144u;
-        VkBufferRef buf = arena_.alloc(q4_bytes, 256);
+        VkBufferRef buf{};
+        if (arena_.is_device_only()) {
+            std::vector<uint8_t> tmp(q4_bytes);
+            quantize_bf16_to_q4_k(reinterpret_cast<const uint16_t*>(ti->host_ptr),
+                                  tmp.data(), rows, cols);
+            buf = arena_.alloc_copy(tmp.data(), q4_bytes, 256);
+        } else {
+            buf = arena_.alloc(q4_bytes, 256);
+            if (buf.valid()) {
+                quantize_bf16_to_q4_k(reinterpret_cast<const uint16_t*>(ti->host_ptr),
+                                      static_cast<uint8_t*>(buf.host_ptr), rows, cols);
+            }
+        }
         if (!buf.valid()) {
             if (err) *err = "DFlash2 GPU alloc failed for Q4_K tensor: " + name;
             return {};
         }
-        quantize_bf16_to_q4_k(reinterpret_cast<const uint16_t*>(ti->host_ptr),
-                              static_cast<uint8_t*>(buf.host_ptr), rows, cols);
         ref.bda      = buf.bda;
         ref.host_ptr = buf.host_ptr;
         ref.type     = GgmlType::Q4_K;
@@ -238,13 +335,23 @@ TensorRef DFlash2Drafter::upload_weight(const std::string& name, int32_t target_
         const uint32_t cols = static_cast<uint32_t>(ti->ne[0]);
         const uint32_t rows = static_cast<uint32_t>(ti->ne[1]);
         const size_t q8_bytes = static_cast<size_t>(rows) * (cols / 32u) * 34u;
-        VkBufferRef buf = arena_.alloc(q8_bytes, 256);
+        VkBufferRef buf{};
+        if (arena_.is_device_only()) {
+            std::vector<uint8_t> tmp(q8_bytes);
+            quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(ti->host_ptr),
+                                  tmp.data(), rows, cols);
+            buf = arena_.alloc_copy(tmp.data(), q8_bytes, 256);
+        } else {
+            buf = arena_.alloc(q8_bytes, 256);
+            if (buf.valid()) {
+                quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(ti->host_ptr),
+                                      static_cast<uint8_t*>(buf.host_ptr), rows, cols);
+            }
+        }
         if (!buf.valid()) {
             if (err) *err = "DFlash2 GPU alloc failed for Q8_0 tensor: " + name;
             return {};
         }
-        quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(ti->host_ptr),
-                              static_cast<uint8_t*>(buf.host_ptr), rows, cols);
         ref.bda      = buf.bda;
         ref.host_ptr = buf.host_ptr;
         ref.type     = GgmlType::Q8_0;
@@ -311,12 +418,17 @@ bool DFlash2Drafter::init(VkRuntime* rt,
     }
 
     const std::string sdir = shader_dir.empty() ? std::string(STRIX_DEFAULT_SHADER_DIR) : shader_dir;
-    p_ops_ = rt_->create_pipeline_from_file(sdir + "/dflash_ops.spv", sizeof(DFlashOpsPC), 32, {}, err);
+    p_ops_ = rt_->create_pipeline_from_file(sdir + "/dflash_ops.spv", sizeof(DFlashOpsPushConstants), 32, {}, err);
     if (!p_ops_.valid()) return false;
-    p_attn_ = rt_->create_pipeline_from_file(sdir + "/dflash_gqa_attn.spv", sizeof(DFlashAttnPC), 32, {}, err);
+    p_attn_ = rt_->create_pipeline_from_file(sdir + "/dflash_gqa_attn.spv", sizeof(DFlashAttnPushConstants), 32, {}, err);
     if (!p_attn_.valid()) return false;
 
-    arena_.init(rt_, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false);
+    arena_.init(rt_, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false, /*device_only=*/true);
+    ctrl_buf_ = arena_.alloc_host_zeroed(sizeof(DFlashControlBlock), 256);
+    if (!ctrl_buf_.valid() || !ctrl_buf_.host_ptr) {
+        if (err) *err = "DFlash2 GPU alloc failed for DFlashControlBlock";
+        return false;
+    }
 
     fc_       = upload_weight("fc.weight", 1, err);
     enc_norm_ = upload_weight("enc.output_norm.weight", 0, err);
@@ -361,6 +473,10 @@ bool DFlash2Drafter::init(VkRuntime* rt,
         sel_hidden_f32_[i] = bf16_to_f32(sel_hidden_bf16_[i]);
     }
     h_norm_cache_.resize(static_cast<size_t>(block_size_) * static_cast<size_t>(d_model_));
+    gate_cache_.resize(static_cast<size_t>(std::max<int32_t>(1, block_size_ - 1)) * static_cast<size_t>(selector_rank_));
+    cond_cache_.resize(static_cast<size_t>(selector_rank_));
+    mask_emb_f32_.resize(static_cast<size_t>(d_model_));
+    mask_emb_src_ = nullptr;
     vocab_size_      = static_cast<int32_t>(ti_sp->ne[1]);
 
     // Allocate GPU scratch & KV ring buffers
@@ -371,8 +487,8 @@ bool DFlash2Drafter::init(VkRuntime* rt,
     inj_k_     = arena_.alloc(static_cast<size_t>(max_target_batch_) * n_kv_heads_ * head_dim_ * sizeof(float));
     inj_v_     = arena_.alloc(static_cast<size_t>(max_target_batch_) * n_kv_heads_ * head_dim_ * sizeof(float));
 
-    blk_h_     = arena_.alloc(static_cast<size_t>(block_size_) * d_model_ * sizeof(float));
-    blk_norm_  = arena_.alloc(static_cast<size_t>(block_size_) * d_model_ * sizeof(float));
+    blk_h_     = arena_.alloc_host(static_cast<size_t>(block_size_) * d_model_ * sizeof(float));
+    blk_norm_  = arena_.alloc_host(static_cast<size_t>(block_size_) * d_model_ * sizeof(float));
     blk_conv_  = arena_.alloc(static_cast<size_t>(block_size_) * d_model_ * sizeof(float));
     blk_dyn_   = arena_.alloc(static_cast<size_t>(block_size_) * 512u * sizeof(float));
     blk_q_     = arena_.alloc(static_cast<size_t>(block_size_) * n_heads_ * head_dim_ * sizeof(float));
@@ -384,8 +500,8 @@ bool DFlash2Drafter::init(VkRuntime* rt,
     blk_up_    = arena_.alloc(static_cast<size_t>(block_size_) * ffn_dim_ * sizeof(float));
     blk_act_   = arena_.alloc(static_cast<size_t>(block_size_) * ffn_dim_ * sizeof(float));
     blk_logits_= arena_.alloc(static_cast<size_t>(block_size_ - 1) * 16384u * sizeof(float));
-    topk_ids_  = arena_.alloc(static_cast<size_t>(block_size_ - 1) * 32u * sizeof(uint32_t));
-    topk_vals_ = arena_.alloc(static_cast<size_t>(block_size_ - 1) * 32u * sizeof(float));
+    topk_ids_  = arena_.alloc_host(static_cast<size_t>(block_size_ - 1) * 32u * sizeof(uint32_t));
+    topk_vals_ = arena_.alloc_host(static_cast<size_t>(block_size_ - 1) * 32u * sizeof(float));
     q8_q_      = arena_.alloc(static_cast<size_t>(max_target_batch_) * enc_dim);
     q8_ds_     = arena_.alloc(static_cast<size_t>(max_target_batch_) * (enc_dim / 32u) * 2u * sizeof(float));
 
@@ -417,7 +533,7 @@ int32_t DFlash2Drafter::target_layer_slot(int32_t layer_idx) const {
 
 void DFlash2Drafter::cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int32_t tap_slot, uint32_t batch) {
     if (!loaded_ || tap_slot < 0) return;
-    DFlashOpsPC pc{};
+    DFlashOpsPushConstants pc{};
     pc.a_addr = mixed_bda;
     pc.b_addr = taps_.bda;
     pc.mode   = 5u;
@@ -431,12 +547,18 @@ void DFlash2Drafter::cmd_record_tap(VkCommandBuffer cb, uint64_t mixed_bda, int3
 
 void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, uint32_t n_tokens) {
     if (!loaded_ || n_tokens == 0) return;
-    // 1. inp_g = RMSNorm(taps @ fc^T, enc_norm) — pass 0ul q8 to avoid stale VkKernelDispatch q8_cache!
-    vk_->cmd_linear(cb, fc_, taps_.bda, 0ul, 0ul, inj_h_.bda, n_tokens, false);
+    // 1. inp_g = RMSNorm(taps @ fc^T, enc_norm)
+    if (!dflash_can_wmma(rt_, fc_, n_tokens) && dflash_supports_dp4a(fc_, n_tokens)) {
+        vk_->cmd_quantize_q8_1(cb, taps_.bda, q8_q_.bda, q8_ds_.bda, fc_.in_dim(), n_tokens);
+        rt_->cmd_barrier_compute(cb);
+        vk_->cmd_linear(cb, fc_, 0ul, q8_q_.bda, q8_ds_.bda, inj_h_.bda, n_tokens, true);
+    } else {
+        vk_->cmd_linear(cb, fc_, taps_.bda, 0ul, 0ul, inj_h_.bda, n_tokens, false);
+    }
     rt_->cmd_barrier_compute(cb);
 
     {
-        DFlashOpsPC pc{};
+        DFlashOpsPushConstants pc{};
         pc.a_addr = inj_h_.bda;
         pc.b_addr = enc_norm_.bda;
         pc.c_addr = inj_h_.bda;
@@ -447,14 +569,26 @@ void DFlash2Drafter::cmd_inject_context(VkCommandBuffer cb, uint32_t start_pos, 
         rt_->cmd_barrier_compute(cb);
     }
 
-    // 2. Project K, V for all 5 layers and write into sliding-window ring KV cache
+    // 2. Project K, V for all 5 layers and write into sliding-window ring KV cache.
+    //    inj_h_ is invariant across layers, so quantize ONCE to Q8_1 when DP4A applies!
+    bool inj_q8_ready = false;
+    if (n_layers_ > 0) {
+        const auto& w0 = layers_[0].attn_k;
+        if (!dflash_can_wmma(rt_, w0, n_tokens) && dflash_supports_dp4a(w0, n_tokens)) {
+            vk_->cmd_quantize_q8_1(cb, inj_h_.bda, q8_q_.bda, q8_ds_.bda, static_cast<uint32_t>(d_model_), n_tokens);
+            rt_->cmd_barrier_compute(cb);
+            inj_q8_ready = true;
+        }
+    }
     for (int32_t il = 0; il < n_layers_; ++il) {
         const auto& lw = layers_[il];
-        vk_->cmd_linear(cb, lw.attn_k, inj_h_.bda, 0ul, 0ul, inj_k_.bda, n_tokens, false);
-        vk_->cmd_linear(cb, lw.attn_v, inj_h_.bda, 0ul, 0ul, inj_v_.bda, n_tokens, false);
+        const bool k_dp4a = inj_q8_ready && !dflash_can_wmma(rt_, lw.attn_k, n_tokens) && dflash_supports_dp4a(lw.attn_k, n_tokens);
+        const bool v_dp4a = inj_q8_ready && !dflash_can_wmma(rt_, lw.attn_v, n_tokens) && dflash_supports_dp4a(lw.attn_v, n_tokens);
+        vk_->cmd_linear(cb, lw.attn_k, k_dp4a ? 0ul : inj_h_.bda, k_dp4a ? q8_q_.bda : 0ul, k_dp4a ? q8_ds_.bda : 0ul, inj_k_.bda, n_tokens, k_dp4a);
+        vk_->cmd_linear(cb, lw.attn_v, v_dp4a ? 0ul : inj_h_.bda, v_dp4a ? q8_q_.bda : 0ul, v_dp4a ? q8_ds_.bda : 0ul, inj_v_.bda, n_tokens, v_dp4a);
         rt_->cmd_barrier_compute(cb);
 
-        DFlashOpsPC pc{};
+        DFlashOpsPushConstants pc{};
         pc.a_addr = inj_k_.bda;
         pc.b_addr = lw.attn_k_norm.bda;
         pc.c_addr = kv_k_[il].bda;
@@ -483,248 +617,315 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
     const uint32_t B = static_cast<uint32_t>(block_size_);
     const uint32_t D = static_cast<uint32_t>(d_model_);
     const uint32_t n_draft = static_cast<uint32_t>(std::clamp<int32_t>(max_draft, 1, block_size_ - 1));
+    const int32_t  K = std::clamp<int32_t>(selector_top_k_, 1, 32);
 
-    // 1. Write [anchor_tok, MASK, MASK, ..., MASK] target embeddings into blk_h_ (UMA zero-copy!)
+    // 1. Write [anchor_tok, MASK, MASK, ..., MASK] target embeddings into blk_h_ (write-only to WC VRAM!)
+    if (mask_emb_src_ != target_w.tok_embd_host_ptr) {
+        avx512::extract_embedding_row(target_w.tok_embd_type, target_w.tok_embd_host_ptr,
+                                      mask_token_id_, d_model_, mask_emb_f32_.data());
+        mask_emb_src_ = target_w.tok_embd_host_ptr;
+    }
     float* h_host = static_cast<float*>(blk_h_.host_ptr);
     avx512::extract_embedding_row(target_w.tok_embd_type, target_w.tok_embd_host_ptr,
                                   anchor_tok, d_model_, h_host);
-    // Extract MASK embedding once and replicate across slots 1..7
-    avx512::extract_embedding_row(target_w.tok_embd_type, target_w.tok_embd_host_ptr,
-                                  mask_token_id_, d_model_, h_host + D);
-    for (uint32_t b = 2; b < B; ++b) {
-        std::memcpy(h_host + b * D, h_host + D, static_cast<size_t>(D) * sizeof(float));
+    for (uint32_t b = 1; b < B; ++b) {
+        std::memcpy(h_host + b * D, mask_emb_f32_.data(), static_cast<size_t>(D) * sizeof(float));
     }
 
     const bool use_shortlist = (!use_full_lmhead && shortlist && shortlist->valid());
+    const uint32_t lm_vocab = use_shortlist ? shortlist->active_count()
+                                            : static_cast<uint32_t>(target_w.cfg.vocab_size);
+    const uint64_t target_out_bda = use_shortlist ? shortlist->weights_bda() : target_w.output.bda;
 
-    // 2. Single command buffer for all 5 DFlash2 layers + final norm + draft LM head!
-    rt_->begin_cmd(cb, true);
-    rt_->cmd_barrier_transfer_to_compute(cb);
+    // 2. Update host-visible DFlashControlBlock for pre-recorded CB execution
+    const bool use_prerecorded = ctrl_buf_.valid() && ctrl_buf_.host_ptr != nullptr &&
+                                 (n_draft < static_cast<uint32_t>(kMaxDraftCbSlots));
+    if (use_prerecorded) {
+        auto* ctrl = static_cast<DFlashControlBlock*>(ctrl_buf_.host_ptr);
+        ctrl->start_pos = static_cast<uint32_t>(start_pos);
+        ctrl->kv_len    = static_cast<uint32_t>(start_pos);
+        ctrl->min_pos   = 0u;
+        ctrl->max_pos   = 0u;
+        ctrl->n_draft   = n_draft;
+    }
 
-    for (int32_t il = 0; il < n_layers_; ++il) {
-        const auto& lw = layers_[il];
+    auto record_draft_cb = [&](VkCommandBuffer rec_cb, bool one_time, uint64_t ctrl_bda) {
+        auto linear_q8 = [&](const TensorRef& w, uint64_t x_f32_bda, uint64_t y_f32_bda, uint32_t batch) {
+            if (!dflash_can_wmma(rt_, w, batch) && dflash_supports_dp4a(w, batch)) {
+                vk_->cmd_quantize_q8_1(rec_cb, x_f32_bda, q8_q_.bda, q8_ds_.bda, w.in_dim(), batch);
+                rt_->cmd_barrier_compute(rec_cb);
+                vk_->cmd_linear(rec_cb, w, 0ul, q8_q_.bda, q8_ds_.bda, y_f32_bda, batch, true);
+            } else {
+                vk_->cmd_linear(rec_cb, w, x_f32_bda, 0ul, 0ul, y_f32_bda, batch, false);
+            }
+        };
 
-        // 2a. Pre-attention RMSNorm: blk_h_ -> blk_norm_
+        rt_->begin_cmd(rec_cb, one_time);
+        rt_->cmd_barrier_transfer_to_compute(rec_cb);
+
+        for (int32_t il = 0; il < n_layers_; ++il) {
+            const auto& lw = layers_[il];
+
+            // 2a. Pre-attention RMSNorm: blk_h_ -> blk_norm_
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_h_.bda;
+                pc.b_addr = lw.attn_norm.bda;
+                pc.c_addr = blk_norm_.bda;
+                pc.mode   = 0u;
+                pc.p0     = D;
+                pc.f0     = rms_eps_;
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), B);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            // 2b. Dynamic conv projection + pre-attn conv (side=0): blk_norm_ -> blk_conv_
+            linear_q8(lw.attn_conv_proj, blk_norm_.bda, blk_dyn_.bda, B);
+            rt_->cmd_barrier_compute(rec_cb);
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_norm_.bda;
+                pc.b_addr = blk_dyn_.bda;
+                pc.c_addr = lw.attn_conv_base.bda;
+                pc.d_addr = blk_conv_.bda;
+                pc.mode   = 1u;
+                pc.p0     = D;
+                pc.p1     = 0u; // side 0
+                pc.p2     = static_cast<uint32_t>(conv_group_);
+                pc.f0     = static_cast<float>(B);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            // 2c. Q, K, V projections (share single Q8_1 quantization of blk_conv_ across Q/K/V!)
+            {
+                const bool q_wmma = dflash_can_wmma(rt_, lw.attn_q, B);
+                const bool q_dp4a = !q_wmma && dflash_supports_dp4a(lw.attn_q, B);
+                const bool k_dp4a = !dflash_can_wmma(rt_, lw.attn_k, B) && dflash_supports_dp4a(lw.attn_k, B);
+                const bool v_dp4a = !dflash_can_wmma(rt_, lw.attn_v, B) && dflash_supports_dp4a(lw.attn_v, B);
+                if (q_dp4a || k_dp4a || v_dp4a) {
+                    vk_->cmd_quantize_q8_1(rec_cb, blk_conv_.bda, q8_q_.bda, q8_ds_.bda, D, B);
+                    rt_->cmd_barrier_compute(rec_cb);
+                }
+                vk_->cmd_linear(rec_cb, lw.attn_q, q_dp4a ? 0ul : blk_conv_.bda, q_dp4a ? q8_q_.bda : 0ul, q_dp4a ? q8_ds_.bda : 0ul, blk_q_.bda, B, q_dp4a);
+                vk_->cmd_linear(rec_cb, lw.attn_k, k_dp4a ? 0ul : blk_conv_.bda, k_dp4a ? q8_q_.bda : 0ul, k_dp4a ? q8_ds_.bda : 0ul, blk_k_.bda, B, k_dp4a);
+                vk_->cmd_linear(rec_cb, lw.attn_v, v_dp4a ? 0ul : blk_conv_.bda, v_dp4a ? q8_q_.bda : 0ul, v_dp4a ? q8_ds_.bda : 0ul, blk_v_.bda, B, v_dp4a);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            // 2d. Q/K per-head RMSNorm + NeoX RoPE (ring_len=0 -> in-place only, reads ctrl_bda when non-zero!)
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr    = blk_q_.bda;
+                pc.b_addr    = lw.attn_q_norm.bda;
+                pc.ctrl_addr = ctrl_bda;
+                pc.mode      = 2u;
+                pc.p0        = static_cast<uint32_t>(n_heads_);
+                pc.p1        = ctrl_bda ? 0u : static_cast<uint32_t>(start_pos);
+                pc.p2        = 0u;
+                pc.f0        = rope_theta_;
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), static_cast<uint32_t>(n_heads_), B);
+
+                pc.a_addr = blk_k_.bda;
+                pc.b_addr = lw.attn_k_norm.bda;
+                pc.p0     = static_cast<uint32_t>(n_kv_heads_);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), static_cast<uint32_t>(n_kv_heads_), B);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            // 2e. Sliding-window causal GQA attention (reads ctrl_bda when non-zero!)
+            {
+                DFlashAttnPushConstants pc{};
+                pc.q_addr      = blk_q_.bda;
+                pc.k_blk_addr  = blk_k_.bda;
+                pc.v_blk_addr  = blk_v_.bda;
+                pc.k_ring_addr = kv_k_[il].bda;
+                pc.v_ring_addr = kv_v_[il].bda;
+                pc.out_addr    = blk_attn_.bda;
+                pc.ctrl_addr   = ctrl_bda;
+                pc.n_heads     = static_cast<uint32_t>(n_heads_);
+                pc.n_kv_heads  = static_cast<uint32_t>(n_kv_heads_);
+                pc.start_pos   = ctrl_bda ? 0u : static_cast<uint32_t>(start_pos);
+                pc.block_size  = B;
+                pc.ring_len    = static_cast<uint32_t>(sliding_window_);
+                pc.causal      = static_cast<uint32_t>(causal_);
+                pc.scale       = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+                rt_->cmd_dispatch(rec_cb, p_attn_, &pc, sizeof(pc), static_cast<uint32_t>(n_heads_), B);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            // 2f. O projection + post-attn conv (side=1) + residual add into blk_h_
+            linear_q8(lw.attn_output, blk_attn_.bda, blk_out_.bda, B);
+            rt_->cmd_barrier_compute(rec_cb);
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_out_.bda;
+                pc.b_addr = blk_dyn_.bda;
+                pc.c_addr = lw.attn_conv_base.bda;
+                pc.d_addr = blk_conv_.bda;
+                pc.mode   = 1u;
+                pc.p0     = D;
+                pc.p1     = 1u; // side 1
+                pc.p2     = static_cast<uint32_t>(conv_group_);
+                pc.f0     = static_cast<float>(B);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+
+                DFlashOpsPushConstants add_pc{};
+                add_pc.a_addr = blk_h_.bda;
+                add_pc.b_addr = blk_conv_.bda;
+                add_pc.mode   = 4u;
+                add_pc.p0     = B * D;
+                rt_->cmd_dispatch(rec_cb, p_ops_, &add_pc, sizeof(add_pc), (B * D + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            // 2g. Pre-FFN RMSNorm + ffn conv (side=0) + SwiGLU MLP + post-FFN conv (side=1) + residual add
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_h_.bda;
+                pc.b_addr = lw.ffn_norm.bda;
+                pc.c_addr = blk_norm_.bda;
+                pc.mode   = 0u;
+                pc.p0     = D;
+                pc.f0     = rms_eps_;
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), B);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+            linear_q8(lw.ffn_conv_proj, blk_norm_.bda, blk_dyn_.bda, B);
+            rt_->cmd_barrier_compute(rec_cb);
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_norm_.bda;
+                pc.b_addr = blk_dyn_.bda;
+                pc.c_addr = lw.ffn_conv_base.bda;
+                pc.d_addr = blk_conv_.bda;
+                pc.mode   = 1u;
+                pc.p0     = D;
+                pc.p1     = 0u;
+                pc.p2     = static_cast<uint32_t>(conv_group_);
+                pc.f0     = static_cast<float>(B);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+
+            {
+                const bool g_dp4a = !dflash_can_wmma(rt_, lw.ffn_gate, B) && dflash_supports_dp4a(lw.ffn_gate, B);
+                const bool u_dp4a = !dflash_can_wmma(rt_, lw.ffn_up,   B) && dflash_supports_dp4a(lw.ffn_up,   B);
+                if (g_dp4a || u_dp4a) {
+                    vk_->cmd_quantize_q8_1(rec_cb, blk_conv_.bda, q8_q_.bda, q8_ds_.bda, D, B);
+                    rt_->cmd_barrier_compute(rec_cb);
+                }
+                vk_->cmd_linear(rec_cb, lw.ffn_gate, g_dp4a ? 0ul : blk_conv_.bda, g_dp4a ? q8_q_.bda : 0ul, g_dp4a ? q8_ds_.bda : 0ul, blk_gate_.bda, B, g_dp4a);
+                vk_->cmd_linear(rec_cb, lw.ffn_up,   u_dp4a ? 0ul : blk_conv_.bda, u_dp4a ? q8_q_.bda : 0ul, u_dp4a ? q8_ds_.bda : 0ul, blk_up_.bda,   B, u_dp4a);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_gate_.bda;
+                pc.b_addr = blk_up_.bda;
+                pc.c_addr = blk_act_.bda;
+                pc.mode   = 3u;
+                pc.p0     = B * static_cast<uint32_t>(ffn_dim_);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), (pc.p0 + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+            linear_q8(lw.ffn_down, blk_act_.bda, blk_out_.bda, B);
+            rt_->cmd_barrier_compute(rec_cb);
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr = blk_out_.bda;
+                pc.b_addr = blk_dyn_.bda;
+                pc.c_addr = lw.ffn_conv_base.bda;
+                pc.d_addr = blk_conv_.bda;
+                pc.mode   = 1u;
+                pc.p0     = D;
+                pc.p1     = 1u;
+                pc.p2     = static_cast<uint32_t>(conv_group_);
+                pc.f0     = static_cast<float>(B);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+
+                DFlashOpsPushConstants add_pc{};
+                add_pc.a_addr = blk_h_.bda;
+                add_pc.b_addr = blk_conv_.bda;
+                add_pc.mode   = 4u;
+                add_pc.p0     = B * D;
+                rt_->cmd_dispatch(rec_cb, p_ops_, &add_pc, sizeof(add_pc), (B * D + 255u) / 256u);
+                rt_->cmd_barrier_compute(rec_cb);
+            }
+        }
+
+        // 3. Final RMSNorm: blk_h_ -> blk_norm_
         {
-            DFlashOpsPC pc{};
+            DFlashOpsPushConstants pc{};
             pc.a_addr = blk_h_.bda;
-            pc.b_addr = lw.attn_norm.bda;
+            pc.b_addr = out_norm_.bda;
             pc.c_addr = blk_norm_.bda;
             pc.mode   = 0u;
             pc.p0     = D;
             pc.f0     = rms_eps_;
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), B);
-            rt_->cmd_barrier_compute(cb);
+            rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), B);
+            rt_->cmd_barrier_compute(rec_cb);
         }
 
-        // 2b. Dynamic conv projection + pre-attn conv (side=0): blk_norm_ -> blk_conv_
-        vk_->cmd_linear(cb, lw.attn_conv_proj, blk_norm_.bda, 0ul, 0ul, blk_dyn_.bda, B, false);
-        rt_->cmd_barrier_compute(cb);
+        // 4. Draft LM head on masked positions 1..n_draft + parallel GPU Top-K
+        const uint64_t masked_h_bda = blk_norm_.bda + static_cast<uint64_t>(D) * sizeof(float);
+        uint64_t lm_logits_bda = 0;
+        if (use_shortlist) {
+            TensorRef sl_w{};
+            sl_w.bda   = target_out_bda;
+            sl_w.type  = GgmlType::Q4_K;
+            sl_w.ne[0] = D;
+            sl_w.ne[1] = lm_vocab;
+            linear_q8(sl_w, masked_h_bda, blk_logits_.bda, n_draft);
+            lm_logits_bda = blk_logits_.bda;
+        } else {
+            linear_q8(target_w.output, masked_h_bda, target_sc.logits.bda, n_draft);
+            lm_logits_bda = target_sc.logits.bda;
+        }
+        rt_->cmd_barrier_compute(rec_cb);
         {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_norm_.bda;
-            pc.b_addr = blk_dyn_.bda;
-            pc.c_addr = lw.attn_conv_base.bda;
-            pc.d_addr = blk_conv_.bda;
-            pc.mode   = 1u;
-            pc.p0     = D;
-            pc.p1     = 0u; // side 0
-            pc.p2     = static_cast<uint32_t>(conv_group_);
-            pc.f0     = static_cast<float>(B);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
+            DFlashOpsPushConstants pc{};
+            pc.a_addr    = lm_logits_bda;
+            pc.b_addr    = topk_ids_.bda;
+            pc.c_addr    = topk_vals_.bda;
+            pc.ctrl_addr = ctrl_bda;
+            pc.mode      = 6u;
+            pc.p0        = lm_vocab;
+            pc.p1        = static_cast<uint32_t>(K);
+            rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), n_draft);
         }
 
-        // 2c. Q, K, V projections
-        vk_->cmd_linear(cb, lw.attn_q, blk_conv_.bda, 0ul, 0ul, blk_q_.bda, B, false);
-        vk_->cmd_linear(cb, lw.attn_k, blk_conv_.bda, 0ul, 0ul, blk_k_.bda, B, false);
-        vk_->cmd_linear(cb, lw.attn_v, blk_conv_.bda, 0ul, 0ul, blk_v_.bda, B, false);
-        rt_->cmd_barrier_compute(cb);
+        rt_->cmd_barrier_host_read(rec_cb);
+        rt_->end_cmd(rec_cb);
+    };
 
-        // 2d. Q/K per-head RMSNorm + NeoX RoPE (ring_len=0 -> in-place only!)
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_q_.bda;
-            pc.b_addr = lw.attn_q_norm.bda;
-            pc.mode   = 2u;
-            pc.p0     = static_cast<uint32_t>(n_heads_);
-            pc.p1     = static_cast<uint32_t>(start_pos);
-            pc.p2     = 0u;
-            pc.f0     = rope_theta_;
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), static_cast<uint32_t>(n_heads_), B);
-
-            pc.a_addr = blk_k_.bda;
-            pc.b_addr = lw.attn_k_norm.bda;
-            pc.p0     = static_cast<uint32_t>(n_kv_heads_);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), static_cast<uint32_t>(n_kv_heads_), B);
-            rt_->cmd_barrier_compute(cb);
+    if (use_prerecorded) {
+        auto& slot = draft_cb_cache_[n_draft];
+        if (!slot.valid || slot.n_draft != n_draft || slot.use_shortlist != use_shortlist ||
+            slot.lm_vocab != lm_vocab || slot.target_out_bda != target_out_bda) {
+            if (slot.cb == VK_NULL_HANDLE) {
+                slot.cb = rt_->alloc_command_buffer();
+            }
+            record_draft_cb(slot.cb, /*one_time=*/false, ctrl_buf_.bda);
+            slot.valid          = true;
+            slot.n_draft        = n_draft;
+            slot.use_shortlist  = use_shortlist;
+            slot.lm_vocab       = lm_vocab;
+            slot.target_out_bda = target_out_bda;
         }
-
-        // 2e. Sliding-window causal GQA attention
-        {
-            DFlashAttnPC pc{};
-            pc.q_addr      = blk_q_.bda;
-            pc.k_blk_addr  = blk_k_.bda;
-            pc.v_blk_addr  = blk_v_.bda;
-            pc.k_ring_addr = kv_k_[il].bda;
-            pc.v_ring_addr = kv_v_[il].bda;
-            pc.out_addr    = blk_attn_.bda;
-            pc.n_heads     = static_cast<uint32_t>(n_heads_);
-            pc.n_kv_heads  = static_cast<uint32_t>(n_kv_heads_);
-            pc.start_pos   = static_cast<uint32_t>(start_pos);
-            pc.block_size  = B;
-            pc.ring_len    = static_cast<uint32_t>(sliding_window_);
-            pc.causal      = static_cast<uint32_t>(causal_);
-            pc.scale       = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-            rt_->cmd_dispatch(cb, p_attn_, &pc, sizeof(pc), static_cast<uint32_t>(n_heads_), B);
-            rt_->cmd_barrier_compute(cb);
-        }
-
-        // 2f. O projection + post-attn conv (side=1) + residual add into blk_h_
-        vk_->cmd_linear(cb, lw.attn_output, blk_attn_.bda, 0ul, 0ul, blk_out_.bda, B, false);
-        rt_->cmd_barrier_compute(cb);
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_out_.bda;
-            pc.b_addr = blk_dyn_.bda;
-            pc.c_addr = lw.attn_conv_base.bda;
-            pc.d_addr = blk_conv_.bda;
-            pc.mode   = 1u;
-            pc.p0     = D;
-            pc.p1     = 1u; // side 1
-            pc.p2     = static_cast<uint32_t>(conv_group_);
-            pc.f0     = static_cast<float>(B);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
-
-            DFlashOpsPC add_pc{};
-            add_pc.a_addr = blk_h_.bda;
-            add_pc.b_addr = blk_conv_.bda;
-            add_pc.mode   = 4u;
-            add_pc.p0     = B * D;
-            rt_->cmd_dispatch(cb, p_ops_, &add_pc, sizeof(add_pc), (B * D + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
-        }
-
-        // 2g. Pre-FFN RMSNorm + ffn conv (side=0) + SwiGLU MLP + post-FFN conv (side=1) + residual add
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_h_.bda;
-            pc.b_addr = lw.ffn_norm.bda;
-            pc.c_addr = blk_norm_.bda;
-            pc.mode   = 0u;
-            pc.p0     = D;
-            pc.f0     = rms_eps_;
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), B);
-            rt_->cmd_barrier_compute(cb);
-        }
-        vk_->cmd_linear(cb, lw.ffn_conv_proj, blk_norm_.bda, 0ul, 0ul, blk_dyn_.bda, B, false);
-        rt_->cmd_barrier_compute(cb);
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_norm_.bda;
-            pc.b_addr = blk_dyn_.bda;
-            pc.c_addr = lw.ffn_conv_base.bda;
-            pc.d_addr = blk_conv_.bda;
-            pc.mode   = 1u;
-            pc.p0     = D;
-            pc.p1     = 0u;
-            pc.p2     = static_cast<uint32_t>(conv_group_);
-            pc.f0     = static_cast<float>(B);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
-        }
-
-        vk_->cmd_linear(cb, lw.ffn_gate, blk_conv_.bda, 0ul, 0ul, blk_gate_.bda, B, false);
-        vk_->cmd_linear(cb, lw.ffn_up,   blk_conv_.bda, 0ul, 0ul, blk_up_.bda,   B, false);
-        rt_->cmd_barrier_compute(cb);
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_gate_.bda;
-            pc.b_addr = blk_up_.bda;
-            pc.c_addr = blk_act_.bda;
-            pc.mode   = 3u;
-            pc.p0     = B * static_cast<uint32_t>(ffn_dim_);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (pc.p0 + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
-        }
-        vk_->cmd_linear(cb, lw.ffn_down, blk_act_.bda, 0ul, 0ul, blk_out_.bda, B, false);
-        rt_->cmd_barrier_compute(cb);
-        {
-            DFlashOpsPC pc{};
-            pc.a_addr = blk_out_.bda;
-            pc.b_addr = blk_dyn_.bda;
-            pc.c_addr = lw.ffn_conv_base.bda;
-            pc.d_addr = blk_conv_.bda;
-            pc.mode   = 1u;
-            pc.p0     = D;
-            pc.p1     = 1u;
-            pc.p2     = static_cast<uint32_t>(conv_group_);
-            pc.f0     = static_cast<float>(B);
-            rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), (B * D + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
-
-            DFlashOpsPC add_pc{};
-            add_pc.a_addr = blk_h_.bda;
-            add_pc.b_addr = blk_conv_.bda;
-            add_pc.mode   = 4u;
-            add_pc.p0     = B * D;
-            rt_->cmd_dispatch(cb, p_ops_, &add_pc, sizeof(add_pc), (B * D + 255u) / 256u);
-            rt_->cmd_barrier_compute(cb);
-        }
-    }
-
-    // 3. Final RMSNorm: blk_h_ -> blk_norm_
-    {
-        DFlashOpsPC pc{};
-        pc.a_addr = blk_h_.bda;
-        pc.b_addr = out_norm_.bda;
-        pc.c_addr = blk_norm_.bda;
-        pc.mode   = 0u;
-        pc.p0     = D;
-        pc.f0     = rms_eps_;
-        rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), B);
-        rt_->cmd_barrier_compute(cb);
-    }
-
-    // 4. Draft LM head on masked positions 1..7 (7 rows!) + GPU Top-K (zero WC VRAM scan!)
-    const uint64_t masked_h_bda = blk_norm_.bda + static_cast<uint64_t>(D) * sizeof(float);
-    uint32_t lm_vocab = 0;
-    uint64_t lm_logits_bda = 0;
-    if (use_shortlist) {
-        lm_vocab = shortlist->active_count();
-        TensorRef sl_w{};
-        sl_w.bda   = shortlist->weights_bda();
-        sl_w.type  = GgmlType::Q4_K;
-        sl_w.ne[0] = D;
-        sl_w.ne[1] = lm_vocab;
-        vk_->cmd_linear(cb, sl_w, masked_h_bda, 0ul, 0ul, blk_logits_.bda, n_draft, false);
-        lm_logits_bda = blk_logits_.bda;
+        rt_->submit_and_wait(slot.cb);
     } else {
-        lm_vocab = static_cast<uint32_t>(target_w.cfg.vocab_size);
-        vk_->cmd_linear(cb, target_w.output, masked_h_bda, 0ul, 0ul, target_sc.logits.bda, n_draft, false);
-        lm_logits_bda = target_sc.logits.bda;
-    }
-    rt_->cmd_barrier_compute(cb);
-    {
-        DFlashOpsPC pc{};
-        pc.a_addr = lm_logits_bda;
-        pc.b_addr = topk_ids_.bda;
-        pc.c_addr = topk_vals_.bda;
-        pc.mode   = 6u;
-        pc.p0     = lm_vocab;
-        pc.p1     = static_cast<uint32_t>(selector_top_k_);
-        rt_->cmd_dispatch(cb, p_ops_, &pc, sizeof(pc), n_draft);
+        record_draft_cb(cb, /*one_time=*/true, 0ul);
+        rt_->submit_and_wait(cb);
     }
 
-    rt_->cmd_barrier_host_read(cb);
-    rt_->end_cmd(cb);
-    rt_->submit_and_wait(cb);
-
-    // 5. CPU Candidate Selector (reads ONLY 112 top-K entries + 1 memcpy of blk_norm_ out of WC VRAM!)
-    const int32_t K = selector_top_k_;
+    // 5. CPU Candidate Selector (reads ONLY n_draft*K top-K entries + masked rows 1..n_draft of blk_norm_!)
     const int32_t R = selector_rank_;
-    std::memcpy(h_norm_cache_.data(), blk_norm_.host_ptr, static_cast<size_t>(B) * D * sizeof(float));
+    std::memcpy(h_norm_cache_.data() + D,
+                static_cast<const float*>(blk_norm_.host_ptr) + D,
+                static_cast<size_t>(n_draft) * D * sizeof(float));
     uint32_t topk_ids_local[8 * 32];
     float    topk_vals_local[8 * 32];
     std::memcpy(topk_ids_local, topk_ids_.host_ptr, static_cast<size_t>(n_draft) * K * sizeof(uint32_t));
@@ -740,20 +941,26 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         }
     }
 
+    // Stream sel_hidden_f32_ [R, D] ONCE across all n_draft masked hidden rows (cuts L3/RAM reads by n_draft x!)
+    if (gate_cache_.size() < static_cast<size_t>(n_draft) * static_cast<size_t>(R)) {
+        gate_cache_.resize(static_cast<size_t>(n_draft) * static_cast<size_t>(R));
+    }
+    for (int32_t r = 0; r < R; ++r) {
+        const float* wrow = sel_hidden_f32_.data() + static_cast<size_t>(r) * D;
+        for (uint32_t i = 0; i < n_draft; ++i) {
+            const float* hi = h_norm_cache_.data() + static_cast<size_t>(i + 1u) * D;
+            gate_cache_[static_cast<size_t>(i) * R + r] = dot_f32_simd(hi, wrow, D);
+        }
+    }
+
     // Greedy walk over positions 0..n_draft-1 (corresponding to block positions 1..7)
     int32_t prev_tok = anchor_tok;
-    float gate[512];
-    float cond[512];
+    if (cond_cache_.size() < static_cast<size_t>(R)) {
+        cond_cache_.resize(static_cast<size_t>(R));
+    }
+    float* cond = cond_cache_.data();
     for (uint32_t i = 0; i < n_draft; ++i) {
-        const float* hi = h_norm_cache_.data() + static_cast<size_t>(i + 1u) * D;
-        for (int32_t r = 0; r < R; ++r) {
-            const float* wrow = sel_hidden_f32_.data() + static_cast<size_t>(r) * D;
-            float acc = 0.0f;
-            for (uint32_t d = 0; d < D; ++d) {
-                acc += hi[d] * wrow[d];
-            }
-            gate[r] = acc;
-        }
+        const float* gate = gate_cache_.data() + static_cast<size_t>(i) * R;
         const uint16_t* prev_row = sel_prev_bf16_ + static_cast<size_t>(prev_tok) * R;
         for (int32_t r = 0; r < R; ++r) {
             cond[r] = bf16_to_f32(prev_row[r]) * gate[r];
@@ -765,10 +972,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             const int32_t cid = cand_ids[i * K + k];
             if (cid < 0 || cid >= vocab_size_) continue;
             const uint16_t* next_row = sel_next_bf16_ + static_cast<size_t>(cid) * R;
-            float dot = 0.0f;
-            for (int32_t r = 0; r < R; ++r) {
-                dot += cond[r] * bf16_to_f32(next_row[r]);
-            }
+            const float dot = dot_f32_bf16_simd(cond, next_row, R);
             const float sc = cand_unary[i * K + k] + dot;
             if (sc > best_sc) {
                 best_sc  = sc;

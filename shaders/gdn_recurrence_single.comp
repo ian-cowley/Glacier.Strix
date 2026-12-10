@@ -3,6 +3,7 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 // Exact Qwen4-35B-A3B Gated DeltaNet Recurrence + Fused RMSNorm * sigmoid(z) + Q8_1 Quantize:
 //   Mode 0 (State Recurrence, B >= 1):
@@ -19,11 +20,13 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2OutBuf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 
 layout(push_constant) uniform PC {
-    uint64_t conv_out_addr; // [B, 8192] F32 (q[0..2047], k[2048..4095], v[4096..8191])
-    uint64_t ba_addr;       // [B, 64] F32 (beta[0..31], decay[32..63])
+    uint64_t conv_out_addr; // mode0: [B, 8192] F32 | mode1: optional q8_q_addr (0 = skip Q8_1)
+    uint64_t ba_addr;       // mode0: [B, 64] F32   | mode1: optional q8_ds_addr (0 = skip Q8_1)
     uint64_t state_addr;    // [32, 128, 128] F32 or BF16
     uint64_t y_addr;        // [B, 4096] F32
     uint64_t qkvz_addr;     // [B, 12288] F32 (z is at offset +8192 per token)
@@ -120,6 +123,34 @@ void main() {
         float ss = subgroupAdd(dot(yv, yv));
         float invRms = inversesqrt(ss * (1.0 / 128.0) + pc.eps);
         vec4 gate = vec4(1.0) / (vec4(1.0) + exp(-zv)); // CRITICAL: sigmoid(z), NOT SiLU!
-        Y4.d[yIdx] = (yv * invRms * wv) * gate;
+        vec4 outv = (yv * invRms * wv) * gate;
+        Y4.d[yIdx] = outv;
+
+        if (pc.conv_out_addr != 0ul && pc.ba_addr != 0ul) {
+            float m = max(max(abs(outv.x), abs(outv.y)), max(abs(outv.z), abs(outv.w)));
+            float s = (outv.x + outv.y) + (outv.z + outv.w);
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            m = max(m, subgroupShuffleXor(m, 4u));
+            s += subgroupShuffleXor(s, 1u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 4u);
+
+            float d = m * (1.0 / 127.0);
+            float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+            int q0 = clamp(int(roundEven(outv.x * invD)), -127, 127);
+            int q1 = clamp(int(roundEven(outv.y * invD)), -127, 127);
+            int q2 = clamp(int(roundEven(outv.z * invD)), -127, 127);
+            int q3 = clamp(int(roundEven(outv.w * invD)), -127, 127);
+            uint packed = (uint(q0) & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8)
+                        | ((uint(q2) & 0xFFu) << 16)
+                        | ((uint(q3) & 0xFFu) << 24);
+            uint blk = b * 128u + h * 4u + (lane >> 3);
+            U32OutBuf(pc.conv_out_addr).d[blk * 8u + (lane & 7u)] = packed;
+            if ((lane & 7u) == 0u) {
+                Vec2OutBuf(pc.ba_addr).d[blk] = vec2(d, s);
+            }
+        }
     }
 }

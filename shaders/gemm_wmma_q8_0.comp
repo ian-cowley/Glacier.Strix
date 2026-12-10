@@ -19,6 +19,7 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 
@@ -102,7 +103,8 @@ void main() {
     uint xDst1 = (xRow0 + 32u) * HPITCH + xCol4 * 4u;
 
     Vec4Buf X4 = Vec4Buf(pc.x_addr);
-    U16Buf WRow = U16Buf(pc.w_addr + uint64_t(min(row, pc.N - 1u)) * uint64_t(nb32) * 34ul);
+    uint64_t rowAddr = pc.w_addr + uint64_t(min(row, pc.N - 1u)) * uint64_t(nb32) * 34ul;
+    U16Buf WRow = U16Buf(rowAddr);
 
     uint wDst = rLoc * HPITCH + halfK * 16u;
 
@@ -135,8 +137,11 @@ void main() {
             uint bo = (kBase >> 5) * 17u;
             float wd = unpackHalf2x16(uint(WRow.d[bo])).x;
             uint qBase = bo + 1u + halfK * 8u;
+            u16vec4 qv0 = U16x4Buf(rowAddr + uint64_t(qBase + 0u) * 2ul).d[0];
+            u16vec4 qv1 = U16x4Buf(rowAddr + uint64_t(qBase + 4u) * 2ul).d[0];
+            uint16_t qa[8] = {qv0.x, qv0.y, qv0.z, qv0.w, qv1.x, qv1.y, qv1.z, qv1.w};
             [[unroll]] for (uint j = 0u; j < 8u; j++) {
-                int u = int(uint(WRow.d[qBase + j]));
+                int u = int(uint(qa[j]));
                 sW[wDst + j * 2u + 0u] = float16_t(float(bitfieldExtract(u, 0, 8)) * wd);
                 sW[wDst + j * 2u + 1u] = float16_t(float(bitfieldExtract(u, 8, 8)) * wd);
             }

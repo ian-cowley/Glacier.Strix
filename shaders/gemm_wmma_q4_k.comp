@@ -21,6 +21,7 @@ layout(constant_id = 0) const uint IS_Q3K = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer UVec4Buf { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 
@@ -130,7 +131,8 @@ void main() {
     uint wDst  = rLoc * HPITCH + halfK * 16u;
 
     Vec4Buf X4 = Vec4Buf(pc.x_addr);
-    U32Buf W4 = U32Buf(pc.w_addr + uint64_t(safeRow) * uint64_t(nb) * 144ul);
+    uint64_t q4RowAddr = pc.w_addr + uint64_t(safeRow) * uint64_t(nb) * 144ul;
+    UVec4Buf W16 = UVec4Buf(q4RowAddr);
     U16Buf W3 = U16Buf(pc.w_addr + uint64_t(safeRow) * uint64_t(nb) * 110ul);
 
     for (uint blk = 0u; blk < nb; blk++) {
@@ -140,15 +142,16 @@ void main() {
         float q3d = 0.0;
         uint q3s0 = 0u, q3s1 = 0u, q3s2 = 0u, q3s3 = 0u;
         uint q3hm[4];
-        uint wi = blk * 36u;
+        uint wi16 = blk * 9u;
         uint bo16 = blk * 55u;
 
         if (row < pc.N) {
             if (IS_Q3K == 0u) {
-                q4dm = unpackHalf2x16(W4.d[wi]);
-                q4s0 = W4.d[wi + 1u];
-                q4s1 = W4.d[wi + 2u];
-                q4s2 = W4.d[wi + 3u];
+                uvec4 hdr = W16.d[wi16];
+                q4dm = unpackHalf2x16(hdr.x);
+                q4s0 = hdr.y;
+                q4s1 = hdr.z;
+                q4s2 = hdr.w;
             } else {
                 q3d = unpackHalf2x16(uint(W3.d[bo16 + 54u])).x;
                 uint r0 = readU32FromU16(W3, bo16 + 48u);
@@ -193,9 +196,10 @@ void main() {
                     float dmm = q4dm.y * mn;
                     uint g = sub >> 1;
                     uint nibShift = (sub & 1u) * 4u;
-                    uint qOff = wi + 4u + g * 8u + halfK * 4u;
+                    uvec4 qv = W16.d[wi16 + 1u + g * 2u + halfK] >> nibShift;
+                    uint qa[4] = {qv.x, qv.y, qv.z, qv.w};
                     [[unroll]] for (uint z = 0u; z < 4u; z++) {
-                        uint q = W4.d[qOff + z] >> nibShift;
+                        uint q = qa[z];
                         sW[wDst + z * 4u + 0u] = float16_t(float(q & 0xFu) * ds - dmm);
                         sW[wDst + z * 4u + 1u] = float16_t(float((q >> 8) & 0xFu) * ds - dmm);
                         sW[wDst + z * 4u + 2u] = float16_t(float((q >> 16) & 0xFu) * ds - dmm);

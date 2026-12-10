@@ -189,14 +189,20 @@ public:
     void               set_mtp_override_path(const std::string& path) { mtp_override_path_ = path; }
     const std::string& mtp_override_path() const { return mtp_override_path_; }
 
-    // Multi-turn GPU-resident Prefix State Cache (~1 ms save/restore via GPU cmd_copy_f32, zero CPU WC reads!).
-    // Saves 30x GDN states + 30x GDN conv1d + blk.1 PLE conv_hist + PLE prev window at cur_pos_.
-    void    save_prefix_checkpoint();
-    // Finds longest valid checkpoint strictly shorter than n_prompt matching both active GPU KV and prompt_tokens,
-    // restores recurrent/PLE states on GPU, and returns restored prefix length (0 on miss).
-    int32_t try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt);
+    void    set_prefix_steer_tag(uint8_t tag) { prefix_steer_tag_ = tag; }
+    uint8_t prefix_steer_tag() const { return prefix_steer_tag_; }
+
+    // Multi-turn GPU-resident + Host-RAM Spillover Prefix State Cache (~1 ms GPU restore / ~2-5 ms RAM restore).
+    // Saves 30x GDN states + 30x GDN conv1d + blk.1 PLE conv_hist + PLE prev window + active QSA/MTP KV & Indexer.
+    void    save_prefix_checkpoint(bool is_boundary = true, bool has_end_state = false, int32_t steer_tag = -1);
+    // Finds longest valid checkpoint (L <= n_prompt if has_end_state else L < n_prompt) matching prompt_tokens
+    // and active steering tag, promoting from Host-RAM spillover to VRAM if needed, and returns restored length.
+    int32_t try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag = -1);
     void    clear_prefix_cache();
     size_t  prefix_cache_allocated_bytes() const;
+
+    // Evaluate full LM head + argmax directly from sc.final_hidden[0] (for exact L == n_prompt cache hit sampling).
+    bool    eval_lm_head_from_final_hidden(float* out_logits = nullptr);
 
     bool    hadamard_attn() const { return hadamard_attn_; }
     bool    hadamard_moe_in() const { return hadamard_moe_in_; }
@@ -208,9 +214,21 @@ public:
                       uint32_t batch,
                       bool use_ctrl_block,
                       bool is_mtp,
-                      bool is_tree_verify);
+                      bool is_tree_verify,
+                      bool ffn_last_token_only = false,
+                      bool skip_ffn = false,
+                      uint32_t ffn_tail_tokens = 0);
 
     void record_prerecorded_single_cb();
+
+    // Hidden-state probe & runtime rank-1 directional steering (0 overhead when disabled)
+    void set_probe_active(bool active) { probe_active_ = active; }
+    bool dump_probe_hidden(const std::string& out_path) const;
+    int  load_steering_file(const std::string& path);
+    void clear_steering();
+    bool steering_enabled() const { return steer_enabled_; }
+    void set_steering_paused(bool paused);
+    void set_steering_clamp(float clamp_frac);
 
 private:
     RuntimeOptions   opts_{};
@@ -239,33 +257,85 @@ private:
     bool             hadamard_moe_in_ = false;
     std::string      mtp_override_path_;
 
-    // GPU-resident Multi-Turn Prefix State Cache (up to 4 full independent slots: QSA+MTP KV & Indexer + GDN + PLE!)
-    // Lazy per-slot QSA GPU backup buffers (~1.59 GiB/slot @ 64K ctx) via vkCmdCopyBuffer (~10-15 ms @ 32K tok, zero CPU WC reads!).
-    static constexpr int32_t kMaxPrefixCheckpoints = 4;
+    // Hidden-state probe & runtime rank-1 steering buffers
+    static constexpr int32_t kMaxSteerLayers = 64;
+    static constexpr size_t  kSteerSlotFloats = 2052; // 2048 vec + alpha + beta + enabled + pad
+    static constexpr size_t  kSteerSlotBytes  = kSteerSlotFloats * sizeof(float);
+    VkBufferRef      probe_hidden_buf_{};
+    VkBufferRef      steer_buf_{};
+    bool             probe_active_    = false;
+    bool             steer_enabled_   = false;
+    bool             steer_slot_active_[kMaxSteerLayers * 2]{};
+
+    struct MtpCbSlot {
+        VkCommandBuffer cb       = VK_NULL_HANDLE;
+        bool            valid    = false;
+        int32_t         h_in     = -1;
+        int32_t         h_out    = -1;
+        int32_t         lm_mode  = -1;
+        uint32_t        sl_count = 0;
+    };
+    MtpCbSlot        mtp_cb_cache_[4]{};
+
+    // Tiered Multi-Turn Prefix State Cache: up to 8 hot VRAM slots + up to 32 logical checkpoints w/ Host-RAM spillover!
+    static constexpr int32_t kMaxVramPrefixSlots   = 8;
+    static constexpr int32_t kMaxPrefixCheckpoints = 32;
+    struct VramPrefixSlot {
+        int32_t     ckpt_idx       = -1;
+        uint64_t    gpu_base_bda   = 0;
+        VkBufferRef qsa_buf{};
+        VkBufferRef dflash2_kv_buf{};
+    };
+    struct HostSpillData {
+        bool                 valid      = false;
+        size_t               qsa_kv_len = 0;
+        std::vector<uint8_t> gdn_ple_blob;
+        std::vector<uint8_t> qsa_blob;
+        std::vector<uint8_t> dflash2_blob;
+        size_t total_bytes() const {
+            return gdn_ple_blob.size() + qsa_blob.size() + dflash2_blob.size();
+        }
+    };
     struct PrefixCheckpoint {
         bool                   valid           = false;
+        bool                   is_boundary     = false;
+        bool                   has_end_state   = false;
+        uint8_t                steer_tag       = 0;
+        int32_t                vram_slot       = -1;
         uint64_t               lru_tick        = 0;
         uint32_t               hit_count       = 0;
         std::vector<int32_t>   tokens;
         std::array<int32_t, 2> ple_prev_window = {-1, -1};
         int32_t                mtp_kv_pos      = 0;
-        uint64_t               gpu_base_bda    = 0; // GDN + PLE state slice inside prefix_state_pool_
-        VkBufferRef            qsa_buf{};           // Lazy GPU-only backup of QSA + MTP KV & Lightning Indexer caches
-        VkBufferRef            dflash2_kv_buf{};    // Lazy GPU-only backup of DFlash2 sliding-window KV ring (~20 MB)
+        int32_t                argmax_tok      = 0;
+        std::vector<float>     final_hidden_0;
+        std::vector<float>     mtp_h_in_0;
+        HostSpillData          host_spill{};
     };
+    bool spill_vram_slot_to_host(int32_t vram_slot);
+    void free_host_spill(PrefixCheckpoint& ckpt);
+
+    uint8_t              prefix_steer_tag_      = 0;
+    uint8_t              active_kv_steer_tag_   = 0;
+
     VkBufferRef          prefix_state_pool_{};
-    size_t               prefix_slot_bytes_  = 0;
-    size_t               prefix_qsa_bytes_   = 0;
-    int32_t              prefix_max_slots_   = kMaxPrefixCheckpoints;
-    int32_t              high_water_pos_     = 0;
-    uint32_t             ple_conv_floats_    = 0;
-    uint32_t             gdn_conv_floats_    = 0;
-    uint32_t             gdn_rec_floats_     = 0;
-    uint64_t             prefix_lru_tick_    = 0;
+    VkBufferRef          spill_staging_buf_{};
+    VkBufferRef          end_state_read_buf_{};
+    size_t               prefix_slot_bytes_     = 0;
+    size_t               prefix_qsa_bytes_      = 0;
+    size_t               host_ram_budget_bytes_ = 0;
+    size_t               host_ram_used_bytes_   = 0;
+    int32_t              prefix_max_slots_      = 4;
+    int32_t              high_water_pos_        = 0;
+    uint32_t             ple_conv_floats_       = 0;
+    uint32_t             gdn_conv_floats_       = 0;
+    uint32_t             gdn_rec_floats_        = 0;
+    uint64_t             prefix_lru_tick_       = 0;
     std::vector<size_t>  qsa_k_off_;
     std::vector<size_t>  qsa_v_off_;
     std::vector<size_t>  qsa_raw_off_;
     std::vector<size_t>  qsa_pool_off_;
+    std::array<VramPrefixSlot, kMaxVramPrefixSlots>     vram_slots_{};
     std::array<PrefixCheckpoint, kMaxPrefixCheckpoints> prefix_ckpts_{};
     std::vector<int32_t> active_kv_tokens_; // exact tokens[0..cur_pos_-1] currently in live QSA KV cache
 
@@ -377,19 +447,30 @@ struct MtpStats {
 
 struct HybridDrafterRouter {
     enum class State : int32_t {
-        Probation    = 0, // pos < long_ctx, probing DFlash2 up to kProbationPasses (8)
-        LockedDFlash = 1, // passed probation (>= 2.50 emitted_tokens/pass)
-        SwitchedMtp  = 2  // failed probation (< 2.50) or pos >= long_ctx
+        Probation    = 0, // pos < long_ctx, probing DFlash2 up to target_passes_ (8 initial, 4 re-probe)
+        LockedDFlash = 1, // passed probation (>= 2.50 emitted_tokens/pass); continuous EMA monitored
+        SwitchedMtp  = 2  // failed probation / EMA dropped below breakeven / pos >= long_ctx
     };
 
-    static constexpr int32_t kProbationPasses = 8;
-    static constexpr double  kLockThreshold   = 2.50;
+    static constexpr int32_t kProbationPasses   = 8;
+    static constexpr int32_t kReprobePasses     = 4;
+    static constexpr double  kLockThreshold     = 2.50;
+    static constexpr double  kContinuousMinEmit = 2.00;
+    static constexpr double  kContinuousMinAcc  = 0.25;
+    static constexpr int32_t kLowStreakTrigger  = 6;
+    static constexpr int32_t kReprobeCooldown   = 24;
 
-    bool    enabled  = false;
-    int32_t long_ctx = 8192;
-    State   state    = State::Probation;
-    int32_t passes   = 0;
-    int64_t emitted  = 0;
+    bool    enabled          = false;
+    int32_t long_ctx         = 8192;
+    State   state            = State::Probation;
+    int32_t passes           = 0;
+    int32_t target_passes    = kProbationPasses;
+    int64_t emitted          = 0;
+    double  ema_emitted      = 3.0;
+    double  ema_accept       = 0.55;
+    int32_t low_streak       = 0;
+    int32_t reprobe_cooldown = 0;
+    bool    switched_by_ctx  = false;
 
     void configure(bool on, int32_t max_pos = 8192) {
         enabled  = on;
@@ -398,9 +479,15 @@ struct HybridDrafterRouter {
     }
 
     void reset_turn() {
-        state   = State::Probation;
-        passes  = 0;
-        emitted = 0;
+        state            = State::Probation;
+        passes           = 0;
+        target_passes    = kProbationPasses;
+        emitted          = 0;
+        ema_emitted      = 3.0;
+        ema_accept       = 0.55;
+        low_streak       = 0;
+        reprobe_cooldown = 0;
+        switched_by_ctx  = false;
     }
 
     bool should_use_dflash2(int32_t pos, bool has_dflash2, bool can_mtp) {
@@ -409,6 +496,7 @@ struct HybridDrafterRouter {
         if (pos >= long_ctx) {
             if (can_mtp) {
                 state = State::SwitchedMtp;
+                switched_by_ctx = true;
                 return false;
             }
             return true;
@@ -419,17 +507,60 @@ struct HybridDrafterRouter {
         return true;
     }
 
-    void record_dflash2_pass(int32_t n_emitted, bool can_mtp) {
-        if (!enabled || state != State::Probation) return;
-        ++passes;
-        emitted += n_emitted;
-        if (passes >= kProbationPasses) {
-            const double mean_emitted = static_cast<double>(emitted) / static_cast<double>(passes);
-            if (mean_emitted < kLockThreshold && can_mtp) {
-                state = State::SwitchedMtp;
-            } else {
-                state = State::LockedDFlash;
+    void record_dflash2_pass(int32_t n_emitted, bool can_mtp, int32_t n_accepted = -1, int32_t n_drafted = -1) {
+        ema_emitted = 0.75 * ema_emitted + 0.25 * static_cast<double>(n_emitted);
+        if (n_drafted > 0 && n_accepted >= 0) {
+            const double acc = static_cast<double>(n_accepted) / static_cast<double>(n_drafted);
+            ema_accept = 0.75 * ema_accept + 0.25 * acc;
+        }
+        if (!enabled) return;
+
+        if (state == State::Probation) {
+            ++passes;
+            emitted += n_emitted;
+            if (passes >= target_passes) {
+                const double mean_emitted = static_cast<double>(emitted) / static_cast<double>(passes);
+                if (mean_emitted < kLockThreshold && can_mtp) {
+                    state            = State::SwitchedMtp;
+                    switched_by_ctx  = false;
+                    reprobe_cooldown = kReprobeCooldown;
+                    low_streak       = 0;
+                } else {
+                    state      = State::LockedDFlash;
+                    low_streak = 0;
+                }
             }
+            return;
+        }
+
+        if (state == State::LockedDFlash) {
+            const bool below_breakeven = (ema_emitted < kContinuousMinEmit)
+                                      || (n_drafted > 0 && ema_accept < kContinuousMinAcc);
+            if (below_breakeven) {
+                ++low_streak;
+                if (low_streak >= kLowStreakTrigger && can_mtp) {
+                    state            = State::SwitchedMtp;
+                    switched_by_ctx  = false;
+                    reprobe_cooldown = kReprobeCooldown;
+                    low_streak       = 0;
+                }
+            } else {
+                low_streak = 0;
+            }
+        }
+    }
+
+    void record_mtp_pass(int32_t pos, int32_t /*n_emitted*/) {
+        if (!enabled || state != State::SwitchedMtp || switched_by_ctx || pos >= long_ctx) return;
+        if (reprobe_cooldown > 0) --reprobe_cooldown;
+        if (reprobe_cooldown <= 0) {
+            state         = State::Probation;
+            passes        = 0;
+            target_passes = kReprobePasses;
+            emitted       = 0;
+            ema_emitted   = 2.5;
+            ema_accept    = 0.45;
+            low_streak    = 0;
         }
     }
 
@@ -454,6 +585,8 @@ public:
         cur_dflash_depth_   = 0;
         lookup_miss_streak_ = 0;
         lookup_hit_streak_  = 0;
+        ar_cooldown_rem_    = 0;
+        ar_low_streak_      = 0;
         hybrid_router_.reset_turn();
     }
     const MtpStats& stats() const { return stats_; }
@@ -545,9 +678,15 @@ private:
     int32_t             lookup_min_            = 3;
     int32_t             lookup_miss_streak_    = 0;
     int32_t             lookup_hit_streak_     = 0;
+    int32_t             ar_cooldown_rem_       = 0;
+    int32_t             ar_low_streak_         = 0;
     PromptLookupIndex   lookup_idx_{};
     HybridDrafterRouter hybrid_router_{};
 };
+
+// Standalone verification test for multi-turn prefix cache eviction, host-RAM spillover,
+// L <= n_prompt exact match, and stripped-<think> Turn 2 >90% hit rate.
+bool run_prefix_cache_selftest(std::string* report = nullptr);
 
 // High-level facade wrapping Qwen4Runner + MtpSpeculator (backing strix_engine_t in strix_c_api.cpp)
 struct StrixEngineImpl {

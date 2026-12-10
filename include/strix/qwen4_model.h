@@ -123,6 +123,7 @@ struct RuntimeOptions {
     int32_t     dflash2_depth        = 5;     // Max DFlash2 draft tokens verified per round (1..7, K = depth+1)
     bool        hybrid_router        = false; // Safe-Fallback Hybrid Drafter Router (DFlash2 <-> blk.40 MTP)
     int32_t     drafter_long_ctx     = 8192;  // pos >= drafter_long_ctx routes directly to blk.40 MTP
+    int32_t     prefix_cache_ram_mb  = -1;    // -1 = auto generous host-RAM spillover budget; 0 = VRAM only
 
     // Tier 2 Optional Controls (disabled by default for strictly lossless Tier 1!)
     bool        use_bf16_deltanet_state = false;
@@ -417,6 +418,7 @@ public:
     void cmd_hc_combine(VkCommandBuffer cb, uint64_t res_hc_bda, uint64_t block_out_bda,
                         uint64_t lo_inj_bda, uint32_t inj_offset_floats, uint32_t lo_inj_stride_floats,
                         uint32_t d_model, uint32_t hc, uint32_t batch);
+    void cmd_rank1_steer(VkCommandBuffer cb, uint64_t y_bda, uint64_t v_bda, uint32_t d_model, uint32_t batch);
 
     // --- PLE 3-Gram Engram Injection (blk.1) ---
     // Executes ple_key, ple_value, grouped RMSNorms, signed-sqrt sigmoid gate,

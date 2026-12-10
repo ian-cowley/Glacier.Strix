@@ -1,6 +1,7 @@
 #include "strix/vk_runtime.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -75,10 +76,13 @@ VkMegaArena::VkMegaArena(VkMegaArena&& other) noexcept
     : rt_(other.rt_),
       default_slab_bytes_(other.default_slab_bytes_),
       host_cached_(other.host_cached_),
+      device_only_(other.device_only_),
       slabs_(std::move(other.slabs_)),
+      host_slabs_(std::move(other.host_slabs_)),
       total_allocated_(other.total_allocated_),
       total_slab_bytes_(other.total_slab_bytes_) {
     other.rt_ = nullptr;
+    other.device_only_ = false;
     other.total_allocated_ = 0;
     other.total_slab_bytes_ = 0;
 }
@@ -89,21 +93,32 @@ VkMegaArena& VkMegaArena::operator=(VkMegaArena&& other) noexcept {
         rt_ = other.rt_;
         default_slab_bytes_ = other.default_slab_bytes_;
         host_cached_ = other.host_cached_;
+        device_only_ = other.device_only_;
         slabs_ = std::move(other.slabs_);
+        host_slabs_ = std::move(other.host_slabs_);
         total_allocated_ = other.total_allocated_;
         total_slab_bytes_ = other.total_slab_bytes_;
         other.rt_ = nullptr;
+        other.device_only_ = false;
         other.total_allocated_ = 0;
         other.total_slab_bytes_ = 0;
     }
     return *this;
 }
 
-void VkMegaArena::init(VkRuntime* rt, size_t default_slab_bytes, bool host_cached) {
+void VkMegaArena::init(VkRuntime* rt, size_t default_slab_bytes, bool host_cached, bool device_only) {
     destroy();
     rt_ = rt;
-    default_slab_bytes_ = align_up(std::max<size_t>(default_slab_bytes, 64ULL * 1024ULL * 1024ULL), kHugePageAlign);
+    size_t slab_sz = align_up(std::max<size_t>(default_slab_bytes, 64ULL * 1024ULL * 1024ULL), kHugePageAlign);
+    if (rt_) {
+        const uint64_t max_lim = rt_->max_buffer_alloc_bytes();
+        if (max_lim > 0 && slab_sz > max_lim) {
+            slab_sz = static_cast<size_t>(max_lim);
+        }
+    }
+    default_slab_bytes_ = slab_sz;
     host_cached_ = host_cached;
+    device_only_ = device_only && rt_ && !rt_->caps().has_large_rebar_uma;
 }
 
 void VkMegaArena::destroy() {
@@ -111,31 +126,63 @@ void VkMegaArena::destroy() {
         for (auto& s : slabs_) {
             rt_->free_buffer(s.ref);
         }
+        for (auto& s : host_slabs_) {
+            rt_->free_buffer(s.ref);
+        }
     }
     slabs_.clear();
+    host_slabs_.clear();
+    device_only_ = false;
     total_allocated_ = 0;
     total_slab_bytes_ = 0;
 }
 
 bool VkMegaArena::add_slab(size_t min_bytes) {
     if (!rt_) return false;
-    size_t slab_sz = align_up(std::max(default_slab_bytes_, min_bytes), kHugePageAlign);
-    // Respect maxStorageBufferRange (e.g. 4 GiB - 1 on RADV)
-    const uint64_t max_range = rt_->caps().max_storage_buf_range;
-    if (max_range > 0 && slab_sz > max_range) {
-        slab_sz = align_up(std::min<size_t>(min_bytes, max_range & ~(kHugePageAlign - 1)), kHugePageAlign);
+    const size_t aligned_min = align_up(min_bytes, kHugePageAlign);
+    const uint64_t max_lim = rt_->max_buffer_alloc_bytes();
+    if (max_lim > 0 && aligned_min > max_lim) {
+        return false;
     }
-    VkBufferRef ref = rt_->alloc_buffer(slab_sz, host_cached_);
+    size_t slab_sz = align_up(std::max(default_slab_bytes_, aligned_min), kHugePageAlign);
+    if (max_lim > 0 && slab_sz > max_lim) {
+        slab_sz = static_cast<size_t>(max_lim);
+    }
+    VkBufferRef ref = rt_->alloc_buffer(slab_sz, host_cached_, device_only_);
     if (!ref.valid()) return false;
     total_slab_bytes_ += ref.size;
     slabs_.push_back(Slab{ref, 0});
     return true;
 }
 
+bool VkMegaArena::add_host_slab(size_t min_bytes) {
+    if (!rt_) return false;
+    constexpr size_t kDefaultHostSlab = 32ULL * 1024ULL * 1024ULL;
+    const size_t aligned_min = align_up(min_bytes, kHugePageAlign);
+    const uint64_t max_lim = rt_->max_buffer_alloc_bytes();
+    if (max_lim > 0 && aligned_min > max_lim) {
+        return false;
+    }
+    size_t slab_sz = align_up(std::max(kDefaultHostSlab, aligned_min), kHugePageAlign);
+    if (max_lim > 0 && slab_sz > max_lim) {
+        slab_sz = static_cast<size_t>(max_lim);
+    }
+    // Host readback slabs (logits, hidden states, topk) must always be HOST_CACHED
+    // so CPU sampling (temperature > 0) does not read 248K floats from uncached WC BAR.
+    VkBufferRef ref = rt_->alloc_buffer(slab_sz, /*host_cached=*/true, /*device_only=*/false);
+    if (!ref.valid() || !ref.host_ptr) {
+        if (ref.valid()) rt_->free_buffer(ref);
+        return false;
+    }
+    total_slab_bytes_ += ref.size;
+    host_slabs_.push_back(Slab{ref, 0});
+    return true;
+}
+
 VkBufferRef VkMegaArena::alloc(size_t bytes, size_t align) {
     if (!rt_) return {};
     const size_t req_align = std::max<size_t>(align, 64);
-    const size_t req_bytes = std::max<size_t>(bytes, 16);
+    const size_t req_bytes = align_up(std::max<size_t>(bytes, 16), 4);
 
     for (auto& slab : slabs_) {
         size_t off = align_up(slab.cursor, req_align);
@@ -176,14 +223,84 @@ VkBufferRef VkMegaArena::alloc(size_t bytes, size_t align) {
 
 VkBufferRef VkMegaArena::alloc_copy(const void* src, size_t bytes, size_t align) {
     VkBufferRef ref = alloc(bytes, align);
-    if (ref.valid() && ref.host_ptr && src && bytes > 0) {
+    if (!ref.valid() || !src || bytes == 0) {
+        return ref;
+    }
+    if (ref.host_ptr) {
         std::memcpy(ref.host_ptr, src, bytes);
+    } else {
+        if (!rt_->upload_to_buffer(ref, src, bytes, 0)) {
+            return {};
+        }
     }
     return ref;
 }
 
 VkBufferRef VkMegaArena::alloc_zeroed(size_t bytes, size_t align) {
     VkBufferRef ref = alloc(bytes, align);
+    if (!ref.valid() || bytes == 0) {
+        return ref;
+    }
+    if (ref.host_ptr) {
+        std::memset(ref.host_ptr, 0, bytes);
+    } else {
+        if (!rt_->zero_buffer(ref)) {
+            return {};
+        }
+    }
+    return ref;
+}
+
+VkBufferRef VkMegaArena::alloc_host(size_t bytes, size_t align) {
+    if (!device_only_) {
+        return alloc(bytes, align);
+    }
+    if (!rt_) return {};
+    const size_t req_align = std::max<size_t>(align, 64);
+    const size_t req_bytes = align_up(std::max<size_t>(bytes, 16), 4);
+
+    for (auto& slab : host_slabs_) {
+        size_t off = align_up(slab.cursor, req_align);
+        if (off + req_bytes <= slab.ref.size) {
+            slab.cursor = off + req_bytes;
+            total_allocated_ += req_bytes;
+            VkBufferRef out{};
+            out.buffer       = slab.ref.buffer;
+            out.memory       = slab.ref.memory;
+            out.bda          = slab.ref.bda + off;
+            out.host_ptr     = static_cast<uint8_t*>(slab.ref.host_ptr) + off;
+            out.size         = req_bytes;
+            out.offset       = off;
+            out.mem_type_idx = slab.ref.mem_type_idx;
+            out.is_suballoc  = true;
+            return out;
+        }
+    }
+
+    if (!add_host_slab(req_bytes + req_align)) {
+        return {};
+    }
+    auto& slab = host_slabs_.back();
+    size_t off = align_up(slab.cursor, req_align);
+    slab.cursor = off + req_bytes;
+    total_allocated_ += req_bytes;
+    VkBufferRef out{};
+    out.buffer       = slab.ref.buffer;
+    out.memory       = slab.ref.memory;
+    out.bda          = slab.ref.bda + off;
+    out.host_ptr     = static_cast<uint8_t*>(slab.ref.host_ptr) + off;
+    out.size         = req_bytes;
+    out.offset       = off;
+    out.mem_type_idx = slab.ref.mem_type_idx;
+    out.is_suballoc  = true;
+    return out;
+}
+
+VkBufferRef VkMegaArena::alloc_host_zeroed(size_t bytes, size_t align) {
+    if (!device_only_) {
+        return alloc_zeroed(bytes, align);
+    }
+    VkBufferRef ref = alloc_host(bytes, align);
     if (ref.valid() && ref.host_ptr && bytes > 0) {
         std::memset(ref.host_ptr, 0, bytes);
     }
@@ -255,9 +372,25 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
     }
     phys_dev_ = hw_devs[device_ordinal];
 
-    // Query device properties + subgroup size control properties
+    // Query device properties + subgroup size control + maintenance3/4 properties
+    VkPhysicalDeviceProperties base_props{};
+    vkGetPhysicalDeviceProperties(phys_dev_, &base_props);
+    const bool has_vk13 = (base_props.apiVersion >= VK_API_VERSION_1_3);
+
+    VkPhysicalDeviceShaderIntegerDotProductProperties dot_props{};
+    dot_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+
+    VkPhysicalDeviceMaintenance4Properties maint4_props{};
+    maint4_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+    maint4_props.pNext = &dot_props;
+
+    VkPhysicalDeviceMaintenance3Properties maint3_props{};
+    maint3_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+    maint3_props.pNext = has_vk13 ? &maint4_props : nullptr;
+
     VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_props{};
     sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+    sg_ctrl_props.pNext = &maint3_props;
 
     VkPhysicalDeviceSubgroupProperties sg_props{};
     sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -268,19 +401,41 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
     props2.pNext = &sg_props;
     vkGetPhysicalDeviceProperties2(phys_dev_, &props2);
 
-    caps_.device_name            = props2.properties.deviceName;
-    caps_.api_version            = props2.properties.apiVersion;
-    caps_.subgroup_size          = sg_props.subgroupSize;
-    caps_.min_subgroup_size      = sg_ctrl_props.minSubgroupSize ? sg_ctrl_props.minSubgroupSize : sg_props.subgroupSize;
-    caps_.max_subgroup_size      = sg_ctrl_props.maxSubgroupSize ? sg_ctrl_props.maxSubgroupSize : sg_props.subgroupSize;
-    caps_.max_push_constant_size = props2.properties.limits.maxPushConstantsSize;
-    caps_.max_storage_buf_range  = props2.properties.limits.maxStorageBufferRange;
-    caps_.is_unified_memory      = (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    caps_.device_name               = props2.properties.deviceName;
+    caps_.api_version               = props2.properties.apiVersion;
+    caps_.subgroup_size             = sg_props.subgroupSize;
+    caps_.min_subgroup_size         = sg_ctrl_props.minSubgroupSize ? sg_ctrl_props.minSubgroupSize : sg_props.subgroupSize;
+    caps_.max_subgroup_size         = sg_ctrl_props.maxSubgroupSize ? sg_ctrl_props.maxSubgroupSize : sg_props.subgroupSize;
+    caps_.max_push_constant_size    = props2.properties.limits.maxPushConstantsSize;
+    caps_.max_storage_buf_range     = props2.properties.limits.maxStorageBufferRange;
+    caps_.max_memory_alloc_size     = maint3_props.maxMemoryAllocationSize;
+    caps_.max_buffer_size           = has_vk13 ? maint4_props.maxBufferSize : 0;
+    caps_.max_compute_shared_memory = props2.properties.limits.maxComputeSharedMemorySize;
+    caps_.is_unified_memory         = (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 
     vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mem_props_);
     for (uint32_t h = 0; h < mem_props_.memoryHeapCount; ++h) {
         if (mem_props_.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
             caps_.device_local_bytes = std::max(caps_.device_local_bytes, mem_props_.memoryHeaps[h].size);
+        }
+    }
+
+    // Detect large ReBAR / unified host-visible DEVICE_LOCAL heap (>= 4 GiB, e.g. Linux RADV .200).
+    // Windows WDDM iGPUs expose a large DEVICE_LOCAL-only heap + 256 MiB BAR, so has_large_rebar_uma == false.
+    constexpr uint64_t kLargeRebarThreshold = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    const VkMemoryPropertyFlags rebar_flags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    caps_.has_large_rebar_uma = false;
+    for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+        if ((mem_props_.memoryTypes[i].propertyFlags & rebar_flags) == rebar_flags) {
+            const uint32_t hi = mem_props_.memoryTypes[i].heapIndex;
+            if (hi < mem_props_.memoryHeapCount &&
+                mem_props_.memoryHeaps[hi].size >= kLargeRebarThreshold) {
+                caps_.has_large_rebar_uma = true;
+                break;
+            }
         }
     }
 
@@ -353,10 +508,20 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
     }
     queue_family_ = chosen_qf;
 
-    // Enable features cleanly
+    // Enable features cleanly.
+    // AMD Windows Adrenalin advertises software-emulated VK_KHR_cooperative_matrix on RDNA 2 GPUs
+    // (which have 32 KiB LDS and zero hardware WMMA cores), causing amdvlk64.dll compiler crashes and
+    // slow emulated paths. Default-enable coopmat only when LDS >= 48 KiB (e.g. RDNA 3/3.5 64 KiB RADV),
+    // with optional STRIX_COOPMAT=0|1 env override for testing.
+    bool allow_coop_mat = (caps_.max_compute_shared_memory >= 49152u);
+    if (const char* cm_env = std::getenv("STRIX_COOPMAT"); cm_env && cm_env[0] != '\0') {
+        allow_coop_mat = !(cm_env[0] == '0' || cm_env[0] == 'f' || cm_env[0] == 'F' ||
+                           cm_env[0] == 'n' || cm_env[0] == 'N');
+    }
+
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm{};
     en_cm.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-    en_cm.cooperativeMatrix = (ext_coop_mat && cm_feat.cooperativeMatrix) ? VK_TRUE : VK_FALSE;
+    en_cm.cooperativeMatrix = (allow_coop_mat && ext_coop_mat && cm_feat.cooperativeMatrix) ? VK_TRUE : VK_FALSE;
 
     VkPhysicalDeviceVulkan13Features en13{};
     en13.sType                    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -418,7 +583,8 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
     }
 
     caps_.has_bda                = true;
-    caps_.has_dp4a               = (en13.shaderIntegerDotProduct == VK_TRUE);
+    caps_.has_dp4a               = (en13.shaderIntegerDotProduct == VK_TRUE) &&
+                                   (!has_vk13 || dot_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
     caps_.has_f16                = (en12.shaderFloat16 == VK_TRUE && en11.storageBuffer16BitAccess == VK_TRUE);
     caps_.has_i8                 = (en12.shaderInt8 == VK_TRUE && en12.storageBuffer8BitAccess == VK_TRUE);
     caps_.has_subgroup_size_ctrl = (en13.subgroupSizeControl == VK_TRUE && en13.computeFullSubgroups == VK_TRUE);
@@ -486,6 +652,15 @@ bool VkRuntime::init(int device_ordinal, std::string* err) {
 void VkRuntime::destroy() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        release_staging_buffer();
+        if (transfer_fence_ != VK_NULL_HANDLE) {
+            vkDestroyFence(device_, transfer_fence_, nullptr);
+            transfer_fence_ = VK_NULL_HANDLE;
+        }
+        if (transfer_cb_ != VK_NULL_HANDLE && cmd_pool_ != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(device_, cmd_pool_, 1, &transfer_cb_);
+            transfer_cb_ = VK_NULL_HANDLE;
+        }
         if (default_fence_ != VK_NULL_HANDLE) {
             vkDestroyFence(device_, default_fence_, nullptr);
             default_fence_ = VK_NULL_HANDLE;
@@ -542,7 +717,21 @@ uint32_t VkRuntime::find_memory_type(uint32_t type_filter,
     return UINT32_MAX;
 }
 
-VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached) {
+uint64_t VkRuntime::max_buffer_alloc_bytes() const {
+    uint64_t lim = UINT64_MAX;
+    if (caps_.max_storage_buf_range > 0) lim = std::min(lim, caps_.max_storage_buf_range);
+    if (caps_.max_memory_alloc_size > 0) lim = std::min(lim, caps_.max_memory_alloc_size);
+    if (caps_.max_buffer_size > 0)       lim = std::min(lim, caps_.max_buffer_size);
+    if (lim == UINT64_MAX) return 0;
+    lim &= ~(static_cast<uint64_t>(kHugePageAlign) - 1ULL);
+    // Keep 2 MiB headroom below maxMemoryAllocationSize so driver memory requirement rounding stays valid.
+    if (caps_.max_memory_alloc_size > 0 && lim >= caps_.max_memory_alloc_size && lim > kHugePageAlign) {
+        lim -= kHugePageAlign;
+    }
+    return lim;
+}
+
+VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached, bool device_only) {
     VkBufferRef ref{};
     if (device_ == VK_NULL_HANDLE || bytes == 0) return ref;
 
@@ -565,18 +754,55 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached) {
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, ref.buffer, &req);
 
-    const VkMemoryPropertyFlags base_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    const VkMemoryPropertyFlags pref = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                                       (host_cached ? static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : 0u);
-    const VkMemoryPropertyFlags avoid = host_cached ? 0u : static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD);
+    const bool use_dev_only = device_only && !caps_.has_large_rebar_uma;
 
-    uint32_t mem_idx = find_memory_type(req.memoryTypeBits, base_req, pref, avoid);
-    if (mem_idx == UINT32_MAX) {
-        mem_idx = find_memory_type(req.memoryTypeBits, base_req, 0, 0);
-    }
-    if (mem_idx == UINT32_MAX) {
-        vkDestroyBuffer(device_, ref.buffer, nullptr);
-        return {};
+    uint32_t candidates[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    uint32_t n_cand = 0;
+    auto push_cand = [&](uint32_t idx) {
+        if (idx == UINT32_MAX) return;
+        for (uint32_t k = 0; k < n_cand; ++k) {
+            if (candidates[k] == idx) return;
+        }
+        if (n_cand < 4) candidates[n_cand++] = idx;
+    };
+
+    if (use_dev_only) {
+        // Non-ReBAR Windows UMA: prefer DEVICE_LOCAL-only heap (memoryHeaps[0], avoiding 256 MiB BAR),
+        // then gracefully spill to HOST_VISIBLE | HOST_COHERENT (memoryHeaps[1]) on 32 GiB boxes if full!
+        push_cand(find_memory_type(req.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                   0u,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+        push_cand(find_memory_type(req.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                   0u,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+        push_cand(find_memory_type(req.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                   0u,
+                                   0u));
+        push_cand(find_memory_type(req.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                   0u,
+                                   0u));
+    } else if (caps_.has_large_rebar_uma) {
+        // Large-ReBAR UMA (e.g. Linux RADV .200): exact zero-copy HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL path.
+        const VkMemoryPropertyFlags base_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const VkMemoryPropertyFlags pref = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                           (host_cached ? static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : 0u);
+        const VkMemoryPropertyFlags avoid = host_cached ? 0u : static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD);
+        push_cand(find_memory_type(req.memoryTypeBits, base_req, pref, avoid));
+        push_cand(find_memory_type(req.memoryTypeBits, base_req, 0u, 0u));
+    } else {
+        // Non-ReBAR host-visible buffer: try small uncached buffers in 256 MiB BAR first,
+        // and always fall back (or go directly for >64 MiB / host_cached) to system HOST_VISIBLE heap.
+        const VkMemoryPropertyFlags base_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const VkMemoryPropertyFlags hc_bit = host_cached ? static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : 0u;
+        if (!host_cached && alloc_sz <= (64ULL * 1024ULL * 1024ULL)) {
+            push_cand(find_memory_type(req.memoryTypeBits, base_req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u));
+        }
+        push_cand(find_memory_type(req.memoryTypeBits, base_req, hc_bit, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+        push_cand(find_memory_type(req.memoryTypeBits, base_req, hc_bit, 0u));
     }
 
     VkMemoryAllocateFlagsInfo flags_info{};
@@ -584,12 +810,19 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached) {
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 
     VkMemoryAllocateInfo mai{};
-    mai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.pNext           = &flags_info;
-    mai.allocationSize  = req.size;
-    mai.memoryTypeIndex = mem_idx;
+    mai.sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext          = &flags_info;
+    mai.allocationSize = req.size;
 
-    if (vkAllocateMemory(device_, &mai, nullptr, &ref.memory) != VK_SUCCESS) {
+    uint32_t mem_idx = UINT32_MAX;
+    for (uint32_t k = 0; k < n_cand; ++k) {
+        mai.memoryTypeIndex = candidates[k];
+        if (vkAllocateMemory(device_, &mai, nullptr, &ref.memory) == VK_SUCCESS) {
+            mem_idx = candidates[k];
+            break;
+        }
+    }
+    if (mem_idx == UINT32_MAX) {
         vkDestroyBuffer(device_, ref.buffer, nullptr);
         return {};
     }
@@ -600,10 +833,14 @@ VkBufferRef VkRuntime::alloc_buffer(size_t bytes, bool host_cached) {
         return {};
     }
 
-    if (vkMapMemory(device_, ref.memory, 0, VK_WHOLE_SIZE, 0, &ref.host_ptr) != VK_SUCCESS) {
-        vkFreeMemory(device_, ref.memory, nullptr);
-        vkDestroyBuffer(device_, ref.buffer, nullptr);
-        return {};
+    if (!use_dev_only) {
+        if (vkMapMemory(device_, ref.memory, 0, VK_WHOLE_SIZE, 0, &ref.host_ptr) != VK_SUCCESS) {
+            vkFreeMemory(device_, ref.memory, nullptr);
+            vkDestroyBuffer(device_, ref.buffer, nullptr);
+            return {};
+        }
+    } else {
+        ref.host_ptr = nullptr;
     }
 
     VkBufferDeviceAddressInfo bda_info{};
@@ -632,6 +869,108 @@ void VkRuntime::free_buffer(VkBufferRef& ref) {
         vkDestroyBuffer(device_, ref.buffer, nullptr);
     }
     ref = {};
+}
+
+bool VkRuntime::ensure_transfer_resources(size_t min_staging_bytes) {
+    if (device_ == VK_NULL_HANDLE) return false;
+    if (transfer_cb_ == VK_NULL_HANDLE) {
+        transfer_cb_ = alloc_command_buffer();
+        if (transfer_cb_ == VK_NULL_HANDLE) return false;
+    }
+    if (transfer_fence_ == VK_NULL_HANDLE) {
+        transfer_fence_ = create_fence(false);
+        if (transfer_fence_ == VK_NULL_HANDLE) return false;
+    }
+    if (min_staging_bytes > 0 && !staging_buf_.valid()) {
+        constexpr size_t kPreferredStaging = 64ULL * 1024ULL * 1024ULL;
+        constexpr size_t kFallbackStaging  = 16ULL * 1024ULL * 1024ULL;
+        staging_buf_ = alloc_buffer(kPreferredStaging, /*host_cached=*/true, /*device_only=*/false);
+        if (!staging_buf_.valid() || !staging_buf_.host_ptr) {
+            if (staging_buf_.valid()) free_buffer(staging_buf_);
+            staging_buf_ = alloc_buffer(kFallbackStaging, /*host_cached=*/true, /*device_only=*/false);
+        }
+        if (!staging_buf_.valid() || !staging_buf_.host_ptr) {
+            if (staging_buf_.valid()) free_buffer(staging_buf_);
+            return false;
+        }
+    }
+    return true;
+}
+
+void VkRuntime::release_staging_buffer() {
+    if (staging_buf_.valid()) {
+        free_buffer(staging_buf_);
+    }
+}
+
+bool VkRuntime::upload_to_buffer(const VkBufferRef& dst, const void* src, size_t bytes, size_t dst_offset) {
+    if (!dst.valid()) return false;
+    if (bytes == 0) return true;
+    if (!src || dst_offset + bytes > dst.size) return false;
+
+    if (dst.host_ptr != nullptr) {
+        std::memcpy(static_cast<uint8_t*>(dst.host_ptr) + dst_offset, src, bytes);
+        return true;
+    }
+
+    if (!ensure_transfer_resources(1)) {
+        return false;
+    }
+
+    const uint8_t* src_bytes = static_cast<const uint8_t*>(src);
+    const size_t chunk_cap = staging_buf_.size;
+    size_t copied = 0;
+    while (copied < bytes) {
+        const size_t chunk = std::min(bytes - copied, chunk_cap);
+        std::memcpy(staging_buf_.host_ptr, src_bytes + copied, chunk);
+
+        begin_cmd(transfer_cb_, true);
+        VkBufferCopy region{};
+        region.srcOffset = 0;
+        region.dstOffset = dst.offset + dst_offset + copied;
+        region.size      = chunk;
+        vkCmdCopyBuffer(transfer_cb_, staging_buf_.buffer, dst.buffer, 1, &region);
+        cmd_barrier_transfer_to_compute(transfer_cb_);
+        end_cmd(transfer_cb_);
+        submit_and_wait(transfer_cb_, transfer_fence_);
+
+        copied += chunk;
+    }
+    return true;
+}
+
+bool VkRuntime::zero_buffer(const VkBufferRef& dst) {
+    return zero_buffers(&dst, 1);
+}
+
+bool VkRuntime::zero_buffers(const VkBufferRef* refs, size_t count) {
+    if (!refs || count == 0) return true;
+
+    bool has_device_only = false;
+    for (size_t i = 0; i < count; ++i) {
+        const VkBufferRef& r = refs[i];
+        if (!r.valid() || r.size == 0) continue;
+        if (r.host_ptr != nullptr) {
+            std::memset(r.host_ptr, 0, r.size);
+        } else {
+            has_device_only = true;
+        }
+    }
+
+    if (!has_device_only) return true;
+    if (!ensure_transfer_resources(0)) return false;
+
+    begin_cmd(transfer_cb_, true);
+    for (size_t i = 0; i < count; ++i) {
+        const VkBufferRef& r = refs[i];
+        if (!r.valid() || r.host_ptr != nullptr || r.size == 0) continue;
+        const VkDeviceSize fill_sz = (static_cast<VkDeviceSize>(r.size) + 3ULL) & ~3ULL;
+        vkCmdFillBuffer(transfer_cb_, r.buffer, r.offset, fill_sz, 0u);
+    }
+    cmd_barrier_transfer_to_compute(transfer_cb_);
+    end_cmd(transfer_cb_);
+    submit_and_wait(transfer_cb_, transfer_fence_);
+    return true;
 }
 
 VkComputePipeline VkRuntime::create_pipeline_from_file(const std::string& spv_path,
@@ -828,11 +1167,11 @@ void VkRuntime::cmd_barrier_compute(VkCommandBuffer cb) {
     VkMemoryBarrier mb{};
     mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(
         cb,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 

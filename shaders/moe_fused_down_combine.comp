@@ -4,8 +4,10 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#ifndef STRIX_NO_COOPMAT
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
+#endif
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -16,13 +18,14 @@
 //   MODE == 1: Small-batch (B=2..31) token-grouped routed down via vkCmdDispatchIndirect.
 //   MODE == 2: Combine weighted routed down outputs + shared_gate * sh_down -> proj_out [B, N] (for B > 1).
 //   MODE == 3: Prefill (B>=32) Superblock-Outer BM=32x64x32 FP16 WMMA Batched Routed Down!
+//   MODE == 4: RDNA2 Prefill (B>=32, !coopmat) Tiled DP4A (BM=32, BN=64, BK=32, 4.5 KiB LDS) Batched Routed Down!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint QTYPE     = 1u; // 0=Q4_K, 1=Q5_K, 2=Q6_K, 3=Q8_0, 4=Q3_K
-layout(constant_id = 1) const uint MODE      = 0u; // 0..3
+layout(constant_id = 1) const uint MODE      = 0u; // 0..4
 layout(constant_id = 2) const uint MAX_CHUNK = 1u; // 1, 3, 5, or 8
 layout(constant_id = 3) const uint QTYPE_SH  = 3u; // shared expert down qtype (for MODE==0)
-layout(constant_id = 4) const uint USE_DP4A  = 0u; // 0=FP32 act, 1=Q8_1 DP4A (for MODE 0/1)
+layout(constant_id = 4) const uint USE_DP4A  = 0u; // 0=FP32 act, 1=Q8_1 DP4A (for MODE 0/1/4)
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
@@ -50,11 +53,50 @@ layout(push_constant) uniform PC {
     uint pad;
 } pc;
 
+#ifndef STRIX_NO_COOPMAT
 #define W_HPITCH 40u
-shared float16_t sMX[32 * W_HPITCH];
-shared float16_t sMW[64 * W_HPITCH];
-shared float     sOutD[4][256];
-shared uint      sPairs[32];
+shared float16_t sMX[(MODE == 3u) ? (32u * W_HPITCH) : 1u];
+shared float16_t sMW[(MODE == 3u) ? (64u * W_HPITCH) : 1u];
+shared float     sOutD[(MODE == 3u) ? 4u : 1u][(MODE == 3u) ? 256u : 1u];
+shared uint      sPairs[(MODE == 3u) ? 32u : 1u];
+#endif
+
+// RDNA2 Tiled DP4A Prefill LDS (MODE 4: BM=32, BN=64, BK=32 -> 4,608 B = 4.5 KiB <= 32 KiB limit!)
+#define IS_DP4A_PREFILL (MODE == 4u)
+#define P_STRIDE 9u
+shared uint  sPXQ[IS_DP4A_PREFILL ? (32u * P_STRIDE) : 1u];
+shared vec2  sPXDS[IS_DP4A_PREFILL ? 32u : 1u];
+shared uint  sPWQ[IS_DP4A_PREFILL ? (64u * P_STRIDE) : 1u];
+shared float sPWSc0[IS_DP4A_PREFILL ? 64u : 1u];
+shared float sPWSc1[IS_DP4A_PREFILL ? 64u : 1u];
+shared float sPWMn[IS_DP4A_PREFILL ? 64u : 1u];
+shared uint  sPPairs[IS_DP4A_PREFILL ? 32u : 1u];
+
+// Bank-conflict-free Q8_1 LDS staging for MODE 1 (USE_DP4A=1, MAX_CHUNK>1): <= 5 KiB for B<=8!
+#define HAS_Q8_STAGE ((MODE == 1u) && (USE_DP4A != 0u) && (MAX_CHUNK > 1u))
+shared uint sXQ[HAS_Q8_STAGE ? (MAX_CHUNK * 128u) : 1u];
+shared vec2 sXDS[HAS_Q8_STAGE ? (MAX_CHUNK * 16u) : 1u];
+
+uint swzDown(uint w) {
+    return w ^ ((w >> 5) & 3u);
+}
+
+void stageQ8DownLds(uint t, uint nChunk, uint pairs[MAX_CHUNK], uint K, U32Buf XQ, Vec2Buf XDS) {
+    uint k4 = K >> 2;
+    uint nb32 = K >> 5;
+    uint totQ = nChunk * k4;
+    for (uint idx = t; idx < totQ; idx += 128u) {
+        uint ti = idx / k4;
+        uint w  = idx - ti * k4;
+        sXQ[ti * 128u + swzDown(w)] = XQ.d[pairs[ti] * k4 + w];
+    }
+    uint totDS = nChunk * nb32;
+    for (uint idx = t; idx < totDS; idx += 128u) {
+        uint ti = idx / nb32;
+        uint b  = idx - ti * nb32;
+        sXDS[ti * 16u + b] = XDS.d[pairs[ti] * nb32 + b];
+    }
+}
 
 uint sbk(uint j, uint s0, uint s1, uint s2) {
     uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
@@ -139,6 +181,197 @@ void loadSbHdr(uint qt, uint64_t w_base, uint row, uint rowN, uint nb, uint blk,
         [[unroll]] for (uint z = 0u; z < 4u; z++) h.hm[z] = readU32FromU16(W, bo16 + halfK * 8u + z * 2u);
     }
 }
+
+void loadDp4aDownSub(uint qt, uint64_t w_base, uint row, uint rowN, uint nb, uint nb32,
+                     uint blk, uint sub, uint rLoc, uint halfS, SbHdr h) {
+    uint wDst = rLoc * P_STRIDE + halfS * 4u;
+    if (row >= rowN) {
+        if (halfS == 0u) { sPWSc0[rLoc] = 0.0; sPWMn[rLoc] = 0.0; }
+        else { sPWSc1[rLoc] = 0.0; }
+        sPWQ[wDst + 0u] = 0u; sPWQ[wDst + 1u] = 0u;
+        sPWQ[wDst + 2u] = 0u; sPWQ[wDst + 3u] = 0u;
+        return;
+    }
+    if (qt == 0u) {
+        U32Buf W = U32Buf(w_base + uint64_t(row) * uint64_t(nb) * 144ul);
+        if (halfS == 0u) {
+            float sc, mn;
+            scaleMin(sub, h.s0, h.s1, h.s2, sc, mn);
+            sPWSc0[rLoc] = h.dm.x * sc;
+            sPWMn[rLoc]  = h.dm.y * mn;
+        }
+        uint g = sub >> 1;
+        uint nibShift = (sub & 1u) * 4u;
+        uint qOff = blk * 36u + 4u + g * 8u + halfS * 4u;
+        [[unroll]] for (uint z = 0u; z < 4u; z++) {
+            sPWQ[wDst + z] = (W.d[qOff + z] >> nibShift) & 0x0F0F0F0Fu;
+        }
+    } else if (qt == 1u) {
+        U32Buf W = U32Buf(w_base + uint64_t(row) * uint64_t(nb) * 176ul);
+        if (halfS == 0u) {
+            float sc, mn;
+            scaleMin(sub, h.s0, h.s1, h.s2, sc, mn);
+            sPWSc0[rLoc] = h.dm.x * sc;
+            sPWMn[rLoc]  = h.dm.y * mn;
+        }
+        uint g = sub >> 1;
+        uint nibShift = (sub & 1u) * 4u;
+        uint qOff = blk * 44u + 12u + g * 8u + halfS * 4u;
+        [[unroll]] for (uint z = 0u; z < 4u; z++) {
+            sPWQ[wDst + z] = ((W.d[qOff + z] >> nibShift) & 0x0F0F0F0Fu)
+                           | (((h.hm[z] >> sub) & 0x01010101u) << 4);
+        }
+    } else if (qt == 2u) {
+        U16Buf W = U16Buf(w_base + uint64_t(row) * uint64_t(nb) * 210ul);
+        uint bo16 = blk * 105u;
+        uint n = sub >> 2;
+        uint qtr = sub & 3u;
+        uint nibShift = (qtr >> 1) * 4u;
+        uint qlHalf = (qtr & 1u) * 16u;
+        uint qhShift = qtr * 2u;
+        uint scIdx = n * 8u + qtr * 2u + halfS;
+        uint scWord = (scIdx < 4u) ? h.s0 : ((scIdx < 8u) ? h.s1 : ((scIdx < 12u) ? h.s2 : h.s3));
+        float sc = h.dm.x * float(bitfieldExtract(int(scWord), int((scIdx & 3u) * 8u), 8));
+        if (halfS == 0u) sPWSc0[rLoc] = sc; else sPWSc1[rLoc] = sc;
+        uint qlBase = bo16 + n * 32u + qlHalf + halfS * 8u;
+        uint qhBase = bo16 + 64u + n * 16u + halfS * 8u;
+        [[unroll]] for (uint z = 0u; z < 4u; z++) {
+            uint ql = readU32FromU16(W, qlBase + z * 2u);
+            uint qh = readU32FromU16(W, qhBase + z * 2u);
+            uint v = ((ql >> nibShift) & 0x0F0F0F0Fu) | (((qh >> qhShift) & 0x03030303u) << 4);
+            sPWQ[wDst + z] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        }
+    } else if (qt == 4u) {
+        U16Buf W = U16Buf(w_base + uint64_t(row) * uint64_t(nb) * 110ul);
+        uint bo16 = blk * 55u;
+        uint n = sub >> 2;
+        uint j = sub & 3u;
+        uint scIdx = sub * 2u + halfS;
+        uint sw = (scIdx < 4u) ? h.s0 : ((scIdx < 8u) ? h.s1 : ((scIdx < 12u) ? h.s2 : h.s3));
+        float sc = h.dm.x * float(int((sw >> ((scIdx & 3u) * 8u)) & 0xFFu) - 32);
+        if (halfS == 0u) sPWSc0[rLoc] = sc; else sPWSc1[rLoc] = sc;
+        uint qShift = j * 2u;
+        uint hmBit = n * 4u + j;
+        uint qBase = bo16 + 16u + n * 16u + halfS * 8u;
+        [[unroll]] for (uint z = 0u; z < 4u; z++) {
+            uint qw = readU32FromU16(W, qBase + z * 2u);
+            sPWQ[wDst + z] = uint(packQ3s8(qw, h.hm[z], qShift, hmBit));
+        }
+    } else {
+        uint64_t rowAddr = w_base + uint64_t(row) * uint64_t(nb32) * 34ul;
+        U16Buf W = U16Buf(rowAddr);
+        uint bo = (blk * 8u + sub) * 17u;
+        if (halfS == 0u) sPWSc0[rLoc] = unpackHalf2x16(uint(W.d[bo])).x;
+        uint w0, w1, w2, w3;
+        loadU32x2(rowAddr, bo + 1u + halfS * 8u + 0u, w0, w1);
+        loadU32x2(rowAddr, bo + 1u + halfS * 8u + 4u, w2, w3);
+        sPWQ[wDst + 0u] = w0; sPWQ[wDst + 1u] = w1;
+        sPWQ[wDst + 2u] = w2; sPWQ[wDst + 3u] = w3;
+    }
+}
+
+void accumDp4aDownTile(uint sgM, uint sgN, uint lm, uint ln, inout float acc[4][4]) {
+    uint xOff = (sgM * 16u + lm * 4u) * P_STRIDE;
+    uint wOff = (sgN * 32u + ln * 4u) * P_STRIDE;
+    if (QTYPE == 2u || QTYPE == 4u) {
+        int isum0[4][4], isum1[4][4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) { isum0[i][j] = 0; isum1[i][j] = 0; }
+        }
+        [[unroll]] for (uint k4 = 0u; k4 < 4u; k4++) {
+            int a0 = int(sPXQ[xOff + 0u * P_STRIDE + k4]);
+            int a1 = int(sPXQ[xOff + 1u * P_STRIDE + k4]);
+            int a2 = int(sPXQ[xOff + 2u * P_STRIDE + k4]);
+            int a3 = int(sPXQ[xOff + 3u * P_STRIDE + k4]);
+            int b0 = int(sPWQ[wOff + 0u * P_STRIDE + k4]);
+            int b1 = int(sPWQ[wOff + 1u * P_STRIDE + k4]);
+            int b2 = int(sPWQ[wOff + 2u * P_STRIDE + k4]);
+            int b3 = int(sPWQ[wOff + 3u * P_STRIDE + k4]);
+            isum0[0][0] += dotPacked4x8EXT(b0, a0); isum0[0][1] += dotPacked4x8EXT(b1, a0);
+            isum0[0][2] += dotPacked4x8EXT(b2, a0); isum0[0][3] += dotPacked4x8EXT(b3, a0);
+            isum0[1][0] += dotPacked4x8EXT(b0, a1); isum0[1][1] += dotPacked4x8EXT(b1, a1);
+            isum0[1][2] += dotPacked4x8EXT(b2, a1); isum0[1][3] += dotPacked4x8EXT(b3, a1);
+            isum0[2][0] += dotPacked4x8EXT(b0, a2); isum0[2][1] += dotPacked4x8EXT(b1, a2);
+            isum0[2][2] += dotPacked4x8EXT(b2, a2); isum0[2][3] += dotPacked4x8EXT(b3, a2);
+            isum0[3][0] += dotPacked4x8EXT(b0, a3); isum0[3][1] += dotPacked4x8EXT(b1, a3);
+            isum0[3][2] += dotPacked4x8EXT(b2, a3); isum0[3][3] += dotPacked4x8EXT(b3, a3);
+        }
+        [[unroll]] for (uint k4 = 4u; k4 < 8u; k4++) {
+            int a0 = int(sPXQ[xOff + 0u * P_STRIDE + k4]);
+            int a1 = int(sPXQ[xOff + 1u * P_STRIDE + k4]);
+            int a2 = int(sPXQ[xOff + 2u * P_STRIDE + k4]);
+            int a3 = int(sPXQ[xOff + 3u * P_STRIDE + k4]);
+            int b0 = int(sPWQ[wOff + 0u * P_STRIDE + k4]);
+            int b1 = int(sPWQ[wOff + 1u * P_STRIDE + k4]);
+            int b2 = int(sPWQ[wOff + 2u * P_STRIDE + k4]);
+            int b3 = int(sPWQ[wOff + 3u * P_STRIDE + k4]);
+            isum1[0][0] += dotPacked4x8EXT(b0, a0); isum1[0][1] += dotPacked4x8EXT(b1, a0);
+            isum1[0][2] += dotPacked4x8EXT(b2, a0); isum1[0][3] += dotPacked4x8EXT(b3, a0);
+            isum1[1][0] += dotPacked4x8EXT(b0, a1); isum1[1][1] += dotPacked4x8EXT(b1, a1);
+            isum1[1][2] += dotPacked4x8EXT(b2, a1); isum1[1][3] += dotPacked4x8EXT(b3, a1);
+            isum1[2][0] += dotPacked4x8EXT(b0, a2); isum1[2][1] += dotPacked4x8EXT(b1, a2);
+            isum1[2][2] += dotPacked4x8EXT(b2, a2); isum1[2][3] += dotPacked4x8EXT(b3, a2);
+            isum1[3][0] += dotPacked4x8EXT(b0, a3); isum1[3][1] += dotPacked4x8EXT(b1, a3);
+            isum1[3][2] += dotPacked4x8EXT(b2, a3); isum1[3][3] += dotPacked4x8EXT(b3, a3);
+        }
+        uint rBase = sgN * 32u + ln * 4u;
+        uint mBase = sgM * 16u + lm * 4u;
+        float sc0[4], sc1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) { sc0[j] = sPWSc0[rBase + j]; sc1[j] = sPWSc1[rBase + j]; }
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            float xd = sPXDS[mBase + i].x;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                acc[i][j] = fma(xd, sc0[j] * float(isum0[i][j]) + sc1[j] * float(isum1[i][j]), acc[i][j]);
+            }
+        }
+        return;
+    }
+    int isum[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) isum[i][j] = 0;
+    }
+    [[unroll]] for (uint k4 = 0u; k4 < 8u; k4++) {
+        int a0 = int(sPXQ[xOff + 0u * P_STRIDE + k4]);
+        int a1 = int(sPXQ[xOff + 1u * P_STRIDE + k4]);
+        int a2 = int(sPXQ[xOff + 2u * P_STRIDE + k4]);
+        int a3 = int(sPXQ[xOff + 3u * P_STRIDE + k4]);
+        int b0 = int(sPWQ[wOff + 0u * P_STRIDE + k4]);
+        int b1 = int(sPWQ[wOff + 1u * P_STRIDE + k4]);
+        int b2 = int(sPWQ[wOff + 2u * P_STRIDE + k4]);
+        int b3 = int(sPWQ[wOff + 3u * P_STRIDE + k4]);
+        isum[0][0] += dotPacked4x8EXT(b0, a0); isum[0][1] += dotPacked4x8EXT(b1, a0);
+        isum[0][2] += dotPacked4x8EXT(b2, a0); isum[0][3] += dotPacked4x8EXT(b3, a0);
+        isum[1][0] += dotPacked4x8EXT(b0, a1); isum[1][1] += dotPacked4x8EXT(b1, a1);
+        isum[1][2] += dotPacked4x8EXT(b2, a1); isum[1][3] += dotPacked4x8EXT(b3, a1);
+        isum[2][0] += dotPacked4x8EXT(b0, a2); isum[2][1] += dotPacked4x8EXT(b1, a2);
+        isum[2][2] += dotPacked4x8EXT(b2, a2); isum[2][3] += dotPacked4x8EXT(b3, a2);
+        isum[3][0] += dotPacked4x8EXT(b0, a3); isum[3][1] += dotPacked4x8EXT(b1, a3);
+        isum[3][2] += dotPacked4x8EXT(b2, a3); isum[3][3] += dotPacked4x8EXT(b3, a3);
+    }
+    uint rBase = sgN * 32u + ln * 4u;
+    uint mBase = sgM * 16u + lm * 4u;
+    float wsc[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) wsc[j] = sPWSc0[rBase + j];
+    if (QTYPE < 2u) {
+        float wmn[4];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) wmn[j] = sPWMn[rBase + j];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            vec2 ds = sPXDS[mBase + i];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                acc[i][j] += wsc[j] * ds.x * float(isum[i][j]) - wmn[j] * ds.y;
+            }
+        }
+    } else {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            float xd = sPXDS[mBase + i].x;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                acc[i][j] = fma(wsc[j] * xd, float(isum[i][j]), acc[i][j]);
+            }
+        }
+    }
+}
+
+#ifndef STRIX_NO_COOPMAT
 
 void dequantSub(uint qt, uint64_t w_base, uint row, uint rowN, uint nb, uint nb32,
                 uint blk, uint sub, uint rLoc, uint halfK, SbHdr h) {
@@ -233,6 +466,7 @@ void dequantSub(uint qt, uint64_t w_base, uint row, uint rowN, uint nb, uint nb3
         }
     }
 }
+#endif
 
 float dotRow1Dp4a(uint qt, uint64_t w_base, uint row, uint K, uint lane, uint pairIdx, U32Buf XQ, Vec2Buf XDS) {
     float acc = 0.0;
@@ -373,7 +607,7 @@ float dotRow1Dp4a(uint qt, uint64_t w_base, uint row, uint K, uint lane, uint pa
 }
 
 void dotRowMultiDp4a(uint64_t w_base, uint row, uint K, uint lane,
-                     uint nTok, uint pairs[MAX_CHUNK], U32Buf XQ, Vec2Buf XDS, out float acc[MAX_CHUNK]) {
+                     uint nTok, uint pairs[MAX_CHUNK], U32Buf XQ, Vec2Buf XDS, bool useLds, out float acc[MAX_CHUNK]) {
     [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) acc[ti] = 0.0;
     uint nb = K >> 8;
     uint nb32 = K >> 5;
@@ -401,11 +635,14 @@ void dotRowMultiDp4a(uint64_t w_base, uint row, uint K, uint lane,
             [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
                 if (ti < nTok) {
                     uint xb = pairs[ti] * k4 + xqOff;
-                    int isum = dotPacked4x8EXT(v0, int(XQ.d[xb + 0u]))
-                             + dotPacked4x8EXT(v1, int(XQ.d[xb + 1u]))
-                             + dotPacked4x8EXT(v2, int(XQ.d[xb + 2u]))
-                             + dotPacked4x8EXT(v3, int(XQ.d[xb + 3u]));
-                    vec2 ds = XDS.d[pairs[ti] * nb32 + xblkOff];
+                    uint lq = ti * 128u;
+                    int x0 = int(useLds ? sXQ[lq + swzDown(xqOff + 0u)] : XQ.d[xb + 0u]);
+                    int x1 = int(useLds ? sXQ[lq + swzDown(xqOff + 1u)] : XQ.d[xb + 1u]);
+                    int x2 = int(useLds ? sXQ[lq + swzDown(xqOff + 2u)] : XQ.d[xb + 2u]);
+                    int x3 = int(useLds ? sXQ[lq + swzDown(xqOff + 3u)] : XQ.d[xb + 3u]);
+                    int isum = dotPacked4x8EXT(v0, x0) + dotPacked4x8EXT(v1, x1)
+                             + dotPacked4x8EXT(v2, x2) + dotPacked4x8EXT(v3, x3);
+                    vec2 ds = useLds ? sXDS[ti * 16u + xblkOff] : XDS.d[pairs[ti] * nb32 + xblkOff];
                     acc[ti] += dsc * ds.x * float(isum) - dmn * ds.y;
                 }
             }
@@ -433,11 +670,14 @@ void dotRowMultiDp4a(uint64_t w_base, uint row, uint K, uint lane,
             [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
                 if (ti < nTok) {
                     uint xb = pairs[ti] * k4 + xqOff;
-                    int isum = dotPacked4x8EXT(v0, int(XQ.d[xb + 0u]))
-                             + dotPacked4x8EXT(v1, int(XQ.d[xb + 1u]))
-                             + dotPacked4x8EXT(v2, int(XQ.d[xb + 2u]))
-                             + dotPacked4x8EXT(v3, int(XQ.d[xb + 3u]));
-                    vec2 ds = XDS.d[pairs[ti] * nb32 + xblkOff];
+                    uint lq = ti * 128u;
+                    int x0 = int(useLds ? sXQ[lq + swzDown(xqOff + 0u)] : XQ.d[xb + 0u]);
+                    int x1 = int(useLds ? sXQ[lq + swzDown(xqOff + 1u)] : XQ.d[xb + 1u]);
+                    int x2 = int(useLds ? sXQ[lq + swzDown(xqOff + 2u)] : XQ.d[xb + 2u]);
+                    int x3 = int(useLds ? sXQ[lq + swzDown(xqOff + 3u)] : XQ.d[xb + 3u]);
+                    int isum = dotPacked4x8EXT(v0, x0) + dotPacked4x8EXT(v1, x1)
+                             + dotPacked4x8EXT(v2, x2) + dotPacked4x8EXT(v3, x3);
+                    vec2 ds = useLds ? sXDS[ti * 16u + xblkOff] : XDS.d[pairs[ti] * nb32 + xblkOff];
                     acc[ti] += dsc * ds.x * float(isum) - dmn * ds.y;
                 }
             }
@@ -471,10 +711,20 @@ void dotRowMultiDp4a(uint64_t w_base, uint row, uint K, uint lane,
                 if (ti < nTok) {
                     uint xblk = pairs[ti] * nb32 + xblkOff;
                     uint xb = pairs[ti] * k4 + xqOff;
-                    acc[ti] += sc0 * XDS.d[xblk + 0u].x * float(dotPacked4x8EXT(s0, int(XQ.d[xb + 0u])))
-                             + sc2 * XDS.d[xblk + 1u].x * float(dotPacked4x8EXT(s1, int(XQ.d[xb + 8u])))
-                             + sc4 * XDS.d[xblk + 2u].x * float(dotPacked4x8EXT(s2, int(XQ.d[xb + 16u])))
-                             + sc6 * XDS.d[xblk + 3u].x * float(dotPacked4x8EXT(s3, int(XQ.d[xb + 24u])));
+                    uint lq = ti * 128u;
+                    uint ld = ti * 16u + xblkOff;
+                    int x0 = int(useLds ? sXQ[lq + swzDown(xqOff + 0u)]  : XQ.d[xb + 0u]);
+                    int x1 = int(useLds ? sXQ[lq + swzDown(xqOff + 8u)]  : XQ.d[xb + 8u]);
+                    int x2 = int(useLds ? sXQ[lq + swzDown(xqOff + 16u)] : XQ.d[xb + 16u]);
+                    int x3 = int(useLds ? sXQ[lq + swzDown(xqOff + 24u)] : XQ.d[xb + 24u]);
+                    float d0 = useLds ? sXDS[ld + 0u].x : XDS.d[xblk + 0u].x;
+                    float d1 = useLds ? sXDS[ld + 1u].x : XDS.d[xblk + 1u].x;
+                    float d2 = useLds ? sXDS[ld + 2u].x : XDS.d[xblk + 2u].x;
+                    float d3 = useLds ? sXDS[ld + 3u].x : XDS.d[xblk + 3u].x;
+                    acc[ti] += sc0 * d0 * float(dotPacked4x8EXT(s0, x0))
+                             + sc2 * d1 * float(dotPacked4x8EXT(s1, x1))
+                             + sc4 * d2 * float(dotPacked4x8EXT(s2, x2))
+                             + sc6 * d3 * float(dotPacked4x8EXT(s3, x3));
                 }
             }
         }
@@ -511,11 +761,15 @@ void dotRowMultiDp4a(uint64_t w_base, uint row, uint K, uint lane,
             [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
                 if (ti < nTok) {
                     uint xb = pairs[ti] * k4 + xqOff;
-                    int isum = dotPacked4x8EXT(v0, int(XQ.d[xb + 0u]))
-                             + dotPacked4x8EXT(v1, int(XQ.d[xb + 1u]))
-                             + dotPacked4x8EXT(v2, int(XQ.d[xb + 2u]))
-                             + dotPacked4x8EXT(v3, int(XQ.d[xb + 3u]));
-                    acc[ti] = fma(sc * XDS.d[pairs[ti] * nb32 + xblkOff].x, float(isum), acc[ti]);
+                    uint lq = ti * 128u;
+                    int x0 = int(useLds ? sXQ[lq + swzDown(xqOff + 0u)] : XQ.d[xb + 0u]);
+                    int x1 = int(useLds ? sXQ[lq + swzDown(xqOff + 1u)] : XQ.d[xb + 1u]);
+                    int x2 = int(useLds ? sXQ[lq + swzDown(xqOff + 2u)] : XQ.d[xb + 2u]);
+                    int x3 = int(useLds ? sXQ[lq + swzDown(xqOff + 3u)] : XQ.d[xb + 3u]);
+                    int isum = dotPacked4x8EXT(v0, x0) + dotPacked4x8EXT(v1, x1)
+                             + dotPacked4x8EXT(v2, x2) + dotPacked4x8EXT(v3, x3);
+                    float xd = useLds ? sXDS[ti * 16u + xblkOff].x : XDS.d[pairs[ti] * nb32 + xblkOff].x;
+                    acc[ti] = fma(sc * xd, float(isum), acc[ti]);
                 }
             }
         }
@@ -537,11 +791,15 @@ void dotRowMultiDp4a(uint64_t w_base, uint row, uint K, uint lane,
             [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
                 if (ti < nTok) {
                     uint xb = pairs[ti] * k4 + xqOff;
-                    int isum = dotPacked4x8EXT(w0, int(XQ.d[xb + 0u]))
-                             + dotPacked4x8EXT(w1, int(XQ.d[xb + 1u]))
-                             + dotPacked4x8EXT(w2, int(XQ.d[xb + 2u]))
-                             + dotPacked4x8EXT(w3, int(XQ.d[xb + 3u]));
-                    acc[ti] = fma(wd * XDS.d[pairs[ti] * nb32 + blk].x, float(isum), acc[ti]);
+                    uint lq = ti * 128u;
+                    int x0 = int(useLds ? sXQ[lq + swzDown(xqOff + 0u)] : XQ.d[xb + 0u]);
+                    int x1 = int(useLds ? sXQ[lq + swzDown(xqOff + 1u)] : XQ.d[xb + 1u]);
+                    int x2 = int(useLds ? sXQ[lq + swzDown(xqOff + 2u)] : XQ.d[xb + 2u]);
+                    int x3 = int(useLds ? sXQ[lq + swzDown(xqOff + 3u)] : XQ.d[xb + 3u]);
+                    int isum = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+                             + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3);
+                    float xd = useLds ? sXDS[ti * 16u + blk].x : XDS.d[pairs[ti] * nb32 + blk].x;
+                    acc[ti] = fma(wd * xd, float(isum), acc[ti]);
                 }
             }
         }
@@ -811,6 +1069,7 @@ void dotRowMulti(uint64_t w_base, uint row, uint K, uint lane,
     }
 }
 
+#ifndef STRIX_NO_COOPMAT
 void writeDown16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cD,
                  uint sg, uint lane, uint mOff, uint nChunk, uint sgRowBase, F32Buf OUT) {
     coopMatStore(cD, sOutD[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -825,6 +1084,7 @@ void writeDown16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulato
     }
     subgroupMemoryBarrierShared();
 }
+#endif
 
 void main() {
     if (MODE == 2u) {
@@ -853,6 +1113,7 @@ void main() {
 
     F32Buf OUT = F32Buf(pc.out_addr);
 
+#ifndef STRIX_NO_COOPMAT
     if (MODE == 3u) {
         Vec4Buf X4 = Vec4Buf(pc.x_addr);
         uint t = gl_LocalInvocationID.x;
@@ -948,17 +1209,121 @@ void main() {
         }
         return;
     }
+#endif
+
+    if (MODE == 4u) {
+        // RDNA 2 Tiled DP4A Batched Routed Down (BM=32, BN=64, BK=32, 4.5 KiB LDS)
+        U32Buf  XQ  = U32Buf(pc.x_addr);
+        Vec2Buf XDS = Vec2Buf(pc.moe_xds_addr);
+        uint t = gl_LocalInvocationID.x;
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint rowBase = gl_WorkGroupID.x * 64u;
+        if (rowBase >= pc.N) return;
+
+        uint gIdx = gl_WorkGroupID.y;
+        uint cnt = U32Buf(pc.idx_c_addr).d[gIdx];
+        if (cnt == 0u) return;
+        uint expId = U32Buf(pc.idx_a_addr).d[gIdx];
+        uint start = U32Buf(pc.idx_b_addr).d[gIdx];
+        uint64_t wdBase = pc.wd_addr + uint64_t(expId) * pc.d_exp_stride;
+
+        uint sgM = sg >> 1;
+        uint sgN = sg & 1u;
+        uint lm  = lane >> 3;
+        uint ln  = lane & 7u;
+        uint rLoc = t >> 1;
+        uint halfS = t & 1u;
+        uint row = rowBase + rLoc;
+        uint xt = t >> 2;
+        uint xw = t & 3u;
+        uint nb   = pc.K >> 8;
+        uint nb32 = pc.K >> 5;
+        uint k4   = pc.K >> 2;
+
+        for (uint c0 = 0u; c0 < cnt; c0 += 32u) {
+            uint nChunk = min(32u, cnt - c0);
+            if (t < 32u) {
+                sPPairs[t] = (t < nChunk) ? U32Buf(pc.idx_d_addr).d[start + c0 + t] : 0u;
+            }
+            barrier();
+
+            float acc[4][4];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+            }
+
+            if (QTYPE == 3u) {
+                for (uint xblk = 0u; xblk < nb32; xblk++) {
+                    uint xDst = xt * P_STRIDE + xw;
+                    if (xt < nChunk) {
+                        uint pair = sPPairs[xt];
+                        uint xBase = pair * k4 + xblk * 8u;
+                        sPXQ[xDst]      = XQ.d[xBase + xw];
+                        sPXQ[xDst + 4u] = XQ.d[xBase + xw + 4u];
+                        if (xw == 0u) sPXDS[xt] = XDS.d[pair * nb32 + xblk];
+                    } else {
+                        sPXQ[xDst]      = 0u;
+                        sPXQ[xDst + 4u] = 0u;
+                        if (xw == 0u) sPXDS[xt] = vec2(0.0);
+                    }
+                    SbHdr dummyH;
+                    loadDp4aDownSub(3u, wdBase, row, pc.N, nb, nb32, xblk >> 3, xblk & 7u, rLoc, halfS, dummyH);
+                    barrier();
+                    accumDp4aDownTile(sgM, sgN, lm, ln, acc);
+                    barrier();
+                }
+            } else {
+                for (uint blk = 0u; blk < nb; blk++) {
+                    SbHdr hD;
+                    loadSbHdr(QTYPE, wdBase, row, pc.N, nb, blk, halfS, hD);
+                    for (uint sub = 0u; sub < 8u; sub++) {
+                        uint xblk = blk * 8u + sub;
+                        uint xDst = xt * P_STRIDE + xw;
+                        if (xt < nChunk) {
+                            uint pair = sPPairs[xt];
+                            uint xBase = pair * k4 + xblk * 8u;
+                            sPXQ[xDst]      = XQ.d[xBase + xw];
+                            sPXQ[xDst + 4u] = XQ.d[xBase + xw + 4u];
+                            if (xw == 0u) sPXDS[xt] = XDS.d[pair * nb32 + xblk];
+                        } else {
+                            sPXQ[xDst]      = 0u;
+                            sPXQ[xDst + 4u] = 0u;
+                            if (xw == 0u) sPXDS[xt] = vec2(0.0);
+                        }
+                        loadDp4aDownSub(QTYPE, wdBase, row, pc.N, nb, nb32, blk, sub, rLoc, halfS, hD);
+                        barrier();
+                        accumDp4aDownTile(sgM, sgN, lm, ln, acc);
+                        barrier();
+                    }
+                }
+            }
+
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                uint m = sgM * 16u + lm * 4u + i;
+                if (m < nChunk) {
+                    uint pair = sPPairs[m];
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uint rOut = rowBase + sgN * 32u + ln * 4u + j;
+                        if (rOut < pc.N) OUT.d[pair * pc.N + rOut] = acc[i][j];
+                    }
+                }
+            }
+            if (c0 + 32u < cnt) barrier();
+        }
+        return;
+    }
 
     uint warp = gl_LocalInvocationID.x >> 5;
     uint lane = gl_LocalInvocationID.x & 31u;
     uint row = gl_WorkGroupID.x * 4u + warp;
-    if (row >= pc.N) return;
 
     Vec4Buf X4  = Vec4Buf(pc.x_addr);
     U32Buf  XQ  = U32Buf(pc.x_addr);
     Vec2Buf XDS = Vec2Buf(pc.moe_xds_addr);
 
     if (MODE == 0u) {
+        if (row >= pc.N) return;
         U32Buf TIDS = U32Buf(pc.idx_a_addr);
         F32Buf TWTS = F32Buf(pc.aux_addr);
         uint actK = U32Buf(pc.idx_b_addr).d[0];
@@ -997,6 +1362,7 @@ void main() {
         uint64_t wdBase = pc.wd_addr + uint64_t(expId) * pc.d_exp_stride;
 
         if (cnt == 1u) {
+            if (row >= pc.N) return;
             uint pair0 = SPAIR.d[start];
             float s;
             if (USE_DP4A != 0u) {
@@ -1014,18 +1380,26 @@ void main() {
             [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
                 pairs[ti] = (ti < nChunk) ? SPAIR.d[start + c0 + ti] : 0u;
             }
-            float acc[MAX_CHUNK];
-            if (USE_DP4A != 0u) {
-                dotRowMultiDp4a(wdBase, row, pc.K, lane, nChunk, pairs, XQ, XDS, acc);
-            } else {
-                dotRowMulti(wdBase, row, pc.K, lane, nChunk, pairs, X4, acc);
+            bool useLds = HAS_Q8_STAGE && (nChunk > 1u) && (pc.K <= 512u);
+            if (useLds) {
+                stageQ8DownLds(gl_LocalInvocationID.x, nChunk, pairs, pc.K, XQ, XDS);
+                barrier();
             }
-            [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
-                if (ti < nChunk) {
-                    float s = subgroupAdd(acc[ti]);
-                    if (lane == 0u) OUT.d[pairs[ti] * pc.N + row] = s;
+            if (row < pc.N) {
+                float acc[MAX_CHUNK];
+                if (USE_DP4A != 0u) {
+                    dotRowMultiDp4a(wdBase, row, pc.K, lane, nChunk, pairs, XQ, XDS, useLds, acc);
+                } else {
+                    dotRowMulti(wdBase, row, pc.K, lane, nChunk, pairs, X4, acc);
+                }
+                [[unroll]] for (uint ti = 0u; ti < MAX_CHUNK; ti++) {
+                    if (ti < nChunk) {
+                        float s = subgroupAdd(acc[ti]);
+                        if (lane == 0u) OUT.d[pairs[ti] * pc.N + row] = s;
+                    }
                 }
             }
+            if (useLds && (c0 + MAX_CHUNK < cnt)) barrier();
         }
     }
 }

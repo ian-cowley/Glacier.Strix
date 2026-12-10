@@ -212,10 +212,29 @@ int32_t MtpSpeculator::step(int32_t cur_token,
         }
     }
 
-    // 2. DFlash2 parallel block-diffusion drafter (B=8 -> up to 7 parallel draft tokens in ONE pass!)
+    // 2. Neural drafter AR cooldown bypass when rolling acceptance drops below breakeven (< 25%)
+    const bool has_neural_drafter = runner_->dflash2().valid() || (opts.use_mtp && runner_->weights().has_mtp_layer);
+    if (ar_cooldown_rem_ > 0 && has_neural_drafter && max_out > 1) {
+        --ar_cooldown_rem_;
+        if (ar_cooldown_rem_ == 0) {
+            // Re-probe after cooldown
+            ema_accept_    = 0.35f;
+            ar_low_streak_ = 0;
+        }
+        const bool full_lm = !(opts.use_csv_svd && runner_->csv_svd().valid() && gen.temperature <= 0.0f);
+        int32_t next_tok = runner_->forward_single(cur_token, pos, out_first_logits, full_lm);
+        if (gen.temperature > 0.0f && full_lm) {
+            next_tok = sample_from_logits(static_cast<const float*>(runner_->scratch().logits.host_ptr),
+                                          runner_->config().vocab_size, gen, rng_state);
+        }
+        out_tokens[0] = next_tok;
+        return 1;
+    }
+
+    // 3. DFlash2 parallel block-diffusion drafter (B=8 -> up to 7 parallel draft tokens in ONE pass!)
     //    When --hybrid-router is enabled:
     //      - pos >= drafter_long_ctx routes directly to blk.40 MTP
-    //      - pos <  drafter_long_ctx runs an 8-pass probation and switches to blk.40 MTP if emitted/pass < 2.50
+    //      - pos <  drafter_long_ctx monitors rolling EMA acceptance and switches DFlash2 <-> blk.40 MTP dynamically
     const bool can_mtp = (opts.use_mtp && runner_->weights().has_mtp_layer);
     const bool try_dflash2 = hybrid_router_.should_use_dflash2(pos, runner_->dflash2().valid(), can_mtp);
     if (try_dflash2 && max_out > 1) {
@@ -401,24 +420,49 @@ int32_t MtpSpeculator::verify_chain(int32_t cur_token,
         stats_.mtp_drafted  += depth;
         stats_.mtp_accepted += n_draft_accepted;
 
+        const float round_acc = static_cast<float>(n_draft_accepted) / static_cast<float>(depth);
+        ema_accept_ = 0.75f * ema_accept_ + 0.25f * round_acc;
+
         if (is_dflash2) {
             stats_.dflash_rounds   += 1;
             stats_.dflash_drafted  += depth;
             stats_.dflash_accepted += n_draft_accepted;
             stats_.dflash_emitted  += n_emitted;
             const bool can_mtp = (runner_->options().use_mtp && runner_->weights().has_mtp_layer);
-            hybrid_router_.record_dflash2_pass(n_emitted, can_mtp);
+            const auto prev_state = hybrid_router_.state;
+            hybrid_router_.record_dflash2_pass(n_emitted, can_mtp, n_draft_accepted, depth);
+            if (hybrid_router_.state != prev_state &&
+                hybrid_router_.state == HybridDrafterRouter::State::SwitchedMtp) {
+                ema_accept_    = 0.45f;
+                ar_low_streak_ = 0;
+            } else if (!can_mtp || !hybrid_router_.enabled) {
+                if (ema_accept_ < 0.25f) {
+                    if (++ar_low_streak_ >= 8) {
+                        ar_cooldown_rem_ = 16;
+                        ar_low_streak_   = 0;
+                    }
+                } else {
+                    ar_low_streak_ = 0;
+                }
+            }
         } else {
             stats_.blk40_rounds   += 1;
             stats_.blk40_drafted  += depth;
             stats_.blk40_accepted += n_draft_accepted;
             stats_.blk40_emitted  += n_emitted;
+            hybrid_router_.record_mtp_pass(pos, n_emitted);
+            if (ema_accept_ < 0.25f) {
+                if (++ar_low_streak_ >= 8) {
+                    ar_cooldown_rem_ = 16;
+                    ar_low_streak_   = 0;
+                }
+            } else {
+                ar_low_streak_ = 0;
+            }
         }
 
         // Adaptive depth controller (DFlash2 2..dflash2_depth OR blk.40 MTP 1..max_depth_)
         if (adaptive_depth_) {
-            const float round_acc = static_cast<float>(n_draft_accepted) / static_cast<float>(depth);
-            ema_accept_ = 0.70f * ema_accept_ + 0.30f * round_acc;
             if (is_dflash2) {
                 const int32_t cap = std::clamp<int32_t>(runner_->options().dflash2_depth, 2, 7);
                 if (n_draft_accepted == depth && ema_accept_ >= 0.72f) {
@@ -609,6 +653,18 @@ int32_t MtpSpeculator::step_tree5(int32_t cur_token,
     stats_.verify_ms       += (t2 - t1);
     stats_.commit_ms       += (t3 - t2);
 
+    const float tree_acc = static_cast<float>(n_commit - 1) / 2.0f;
+    ema_accept_ = 0.75f * ema_accept_ + 0.25f * tree_acc;
+    hybrid_router_.record_mtp_pass(pos, n_emitted);
+    if (ema_accept_ < 0.25f) {
+        if (++ar_low_streak_ >= 8) {
+            ar_cooldown_rem_ = 16;
+            ar_low_streak_   = 0;
+        }
+    } else {
+        ar_low_streak_ = 0;
+    }
+
     return n_emitted;
 }
 
@@ -627,9 +683,10 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     rng_state = gen.seed != 0 ? gen.seed : 0x9E3779B97F4A7C15ULL;
 
     const double t_p0 = now_ms();
+    const uint8_t active_steer_tag = runner.prefix_steer_tag();
     int32_t cached_n = 0;
     if (enable_prefix_cache) {
-        cached_n = runner.try_restore_prefix(prompt_tokens, n_prompt);
+        cached_n = runner.try_restore_prefix(prompt_tokens, n_prompt, static_cast<int32_t>(active_steer_tag));
     }
     if (cached_n == 0) {
         runner.reset();
@@ -637,50 +694,72 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     last_cache_n = cached_n;
 
     const int32_t eval_n = n_prompt - cached_n;
-    // Near-tail / previous-message-boundary prefix checkpointing:
-    // Save a checkpoint right before the last user/tool turn (2nd-to-last <|im_start|> or n_prompt - 512 fallback)
-    // so editing/retrying the last turn in an agent session avoids full re-prefill!
-    int32_t prev_boundary = 0;
-    if (enable_prefix_cache && n_prompt >= 256) {
-        const int32_t im_start = runner.tokenizer().im_start_id();
-        if (im_start >= 0) {
-            int32_t gen_start = n_prompt;
-            for (int32_t i = n_prompt - 1; i >= std::max<int32_t>(0, n_prompt - 16); --i) {
-                if (prompt_tokens[i] == im_start) {
-                    gen_start = i;
-                    break;
-                }
+    if (eval_n == 0) {
+        // Exact-length match (L == n_prompt): end-state already restored; only recompute logits if stochastic sampling
+        if (gen.temperature > 0.0f) {
+            if (!runner.eval_lm_head_from_final_hidden(nullptr)) {
+                return -1;
             }
-            for (int32_t i = gen_start - 1; i >= 256; --i) {
-                if (prompt_tokens[i] == im_start) {
-                    prev_boundary = i;
-                    break;
-                }
-            }
-        }
-        if (prev_boundary == 0 && n_prompt >= 4096) {
-            prev_boundary = n_prompt - 512;
-        }
-    }
-
-    if (prev_boundary > cached_n && (n_prompt - prev_boundary) >= 16) {
-        if (!runner.prefill(prompt_tokens + cached_n, prev_boundary - cached_n, cached_n, nullptr, /*compute_logits=*/false)) {
-            return -1;
-        }
-        runner.save_prefix_checkpoint();
-        if (!runner.prefill(prompt_tokens + prev_boundary, n_prompt - prev_boundary, prev_boundary, nullptr, /*compute_logits=*/true)) {
-            return -1;
         }
     } else {
-        if (!runner.prefill(prompt_tokens + cached_n, eval_n, cached_n, nullptr, /*compute_logits=*/true)) {
+        // Near-tail / previous-message-boundary prefix checkpointing + PROMPT_CACHE_TAIL:
+        // Save a boundary checkpoint right before the last user/tool turn (2nd-to-last <|im_start|>)
+        // and an evictable tail checkpoint near prompt end (n_prompt - 128) on long prompts.
+        int32_t prev_boundary = 0;
+        if (enable_prefix_cache && n_prompt >= 256) {
+            const int32_t im_start = runner.tokenizer().im_start_id();
+            if (im_start >= 0) {
+                int32_t gen_start = n_prompt;
+                for (int32_t i = n_prompt - 1; i >= std::max<int32_t>(0, n_prompt - 16); --i) {
+                    if (prompt_tokens[i] == im_start) {
+                        gen_start = i;
+                        break;
+                    }
+                }
+                for (int32_t i = gen_start - 1; i >= 256; --i) {
+                    if (prompt_tokens[i] == im_start) {
+                        prev_boundary = i;
+                        break;
+                    }
+                }
+            }
+            if (prev_boundary == 0 && n_prompt >= 4096) {
+                prev_boundary = n_prompt - 512;
+            }
+        }
+
+        int32_t tail_boundary = 0;
+        if (enable_prefix_cache && (n_prompt - std::max(cached_n, prev_boundary)) >= 512) {
+            const int32_t cand_tail = n_prompt - 128;
+            if (cand_tail > std::max(cached_n, prev_boundary) + 64) {
+                tail_boundary = cand_tail;
+            }
+        }
+
+        int32_t cursor = cached_n;
+        if (prev_boundary > cursor && (n_prompt - prev_boundary) >= 16) {
+            if (!runner.prefill(prompt_tokens + cursor, prev_boundary - cursor, cursor, nullptr, /*compute_logits=*/false)) {
+                return -1;
+            }
+            runner.save_prefix_checkpoint(/*is_boundary=*/true, /*has_end_state=*/false, static_cast<int32_t>(active_steer_tag));
+            cursor = prev_boundary;
+        }
+        if (tail_boundary > cursor && (n_prompt - tail_boundary) >= 64) {
+            if (!runner.prefill(prompt_tokens + cursor, tail_boundary - cursor, cursor, nullptr, /*compute_logits=*/false)) {
+                return -1;
+            }
+            runner.save_prefix_checkpoint(/*is_boundary=*/false, /*has_end_state=*/false, static_cast<int32_t>(active_steer_tag));
+            cursor = tail_boundary;
+        }
+        if (!runner.prefill(prompt_tokens + cursor, n_prompt - cursor, cursor, nullptr, /*compute_logits=*/true)) {
             return -1;
         }
     }
     const double t_p1 = now_ms();
 
-    // Save pre-assistant checkpoint (L_prompt) so multi-turn chats that strip/trim assistant turns still hit 96-99%!
-    if (enable_prefix_cache && n_prompt >= 64) {
-        runner.save_prefix_checkpoint();
+    // Save pre-assistant checkpoint (L_prompt) as boundary + end-state so Turn 2 w/ stripped <think> OR exact replay hits!
+    if (enable_prefix_cache && n_prompt >= 32) {
+        runner.save_prefix_checkpoint(/*is_boundary=*/true, /*has_end_state=*/true, static_cast<int32_t>(active_steer_tag));
     }
 
     // Populate O(1) Prompt-Lookup suffix index from the full prompt (0 GPU cost, < 0.1 ms on Zen 5!)
@@ -737,9 +816,10 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     }
     const double t_d1 = now_ms();
 
-    // Save post-generation checkpoint (L_turn_end) so verbatim multi-turn continuations cache the entire Turn-1 output too!
-    if (enable_prefix_cache && runner.current_pos() > n_prompt && runner.current_pos() >= 64) {
-        runner.save_prefix_checkpoint();
+    // Save post-generation checkpoint (L_turn_end, non-boundary) so verbatim continuations cache Turn-1 output
+    // without ever evicting the session's pre-thinking L_prompt boundary checkpoint!
+    if (enable_prefix_cache && runner.current_pos() > n_prompt && runner.current_pos() >= 32) {
+        runner.save_prefix_checkpoint(/*is_boundary=*/false, /*has_end_state=*/false, static_cast<int32_t>(active_steer_tag));
     }
 
     if (out_metrics) {

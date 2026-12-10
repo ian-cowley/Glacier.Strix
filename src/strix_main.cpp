@@ -114,6 +114,7 @@ void print_usage(const char* prog) {
         "  --engram <path>        PLE Engram GGUF file\n"
         "  --mtp-gguf <path>      Optional standalone MTP GGUF (default: embedded blk.40)\n"
         "  --mtp-override <path>  Override embedded blk.40.* MTP weights with external GGUF patch\n"
+        "  --steer <path>         Rank-1 steering binary file\n"
         "  --dflash2 <path>       Enable DFlash2 block-diffusion drafter GGUF (B=8 parallel draft)\n"
         "  --dflash2-bf16         Keep DFlash2 weights in BF16 (disable on-the-fly Q8_0 quant)\n"
         "  --dflash2-full-lmhead  Use full 248K Q6_K lm_head for DFlash2 instead of 16K shortlist\n"
@@ -157,6 +158,7 @@ void print_usage(const char* prog) {
 int main(int argc, char** argv) {
     std::string model_path;
     std::string mtp_override_path;
+    std::string steer_path;
     std::string golden_dir;
     std::string prompt_text;
     std::string prompt_file;
@@ -194,6 +196,7 @@ int main(int argc, char** argv) {
         else if (a == "--engram" || a == "--ple")  opts.engram_gguf_path = next_val();
         else if (a == "--mtp-gguf")                opts.mtp_gguf_path = next_val();
         else if (a == "--mtp-override")            mtp_override_path = next_val();
+        else if (a == "--steer")                   steer_path = next_val();
         else if (a == "--dflash2")                 opts.dflash2_gguf_path = next_val();
         else if (a == "--dflash2-bf16")            opts.dflash2_quant_mode = 0;
         else if (a == "--dflash2-q8")              opts.dflash2_quant_mode = 1;
@@ -278,6 +281,12 @@ int main(int argc, char** argv) {
     if (!engine.runner.init(opts, model_path, &err)) {
         std::fprintf(stderr, "[strix-bench] INIT FAILED: %s\n", err.c_str());
         return 1;
+    }
+    if (!steer_path.empty()) {
+        int n_steer = engine.runner.load_steering_file(steer_path);
+        if (n_steer <= 0) {
+            std::fprintf(stderr, "[strix] WARNING: failed to load --steer %s\n", steer_path.c_str());
+        }
     }
     const bool both_drafters = engine.runner.dflash2().valid() && opts.use_mtp && engine.runner.weights().has_mtp_layer;
     opts.hybrid_router = (hybrid_router_flag >= 0) ? (hybrid_router_flag != 0) : both_drafters;

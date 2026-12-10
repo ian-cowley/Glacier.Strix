@@ -134,6 +134,7 @@ private:
     const uint16_t* sel_next_bf16_   = nullptr; // [248320, 256] BF16
 
     // GPU scratch & sliding-window KV ring buffers
+    VkBufferRef ctrl_buf_{}; // 32-byte DFlashControlBlock (host-visible for pre-recorded draft CB!)
     VkBufferRef taps_{};       // [max_target_batch, n_taps * 2048] F32
     VkBufferRef inj_h_{};      // [max_target_batch, 2048] F32
     VkBufferRef inj_k_{};      // [max_target_batch, 256] F32
@@ -159,9 +160,24 @@ private:
 
     std::vector<float> sel_hidden_f32_; // [rank, D] F32 cached in system RAM
     std::vector<float> h_norm_cache_;   // [B, D] F32 cached copy per draft_block
+    std::vector<float> gate_cache_;     // [B - 1, rank] F32 cached selector gates per draft_block
+    std::vector<float> cond_cache_;     // [rank] F32 scratch for greedy selector walk
+    std::vector<float> mask_emb_f32_;   // [D] F32 cached MASK token embedding (zero WC reads)
+    const uint8_t*     mask_emb_src_ = nullptr;
 
     std::vector<VkBufferRef> kv_k_; // [n_layers] each [2048, 2, 128] F32 (2 MB/layer)
     std::vector<VkBufferRef> kv_v_; // [n_layers] each [2048, 2, 128] F32 (2 MB/layer)
+
+    struct DraftCbSlot {
+        VkCommandBuffer cb             = VK_NULL_HANDLE;
+        bool            valid          = false;
+        uint32_t        n_draft        = 0;
+        bool            use_shortlist  = false;
+        uint32_t        lm_vocab       = 0;
+        uint64_t        target_out_bda = 0;
+    };
+    static constexpr int32_t kMaxDraftCbSlots = 8; // n_draft in 1..7 direct-mapped
+    std::array<DraftCbSlot, kMaxDraftCbSlots> draft_cb_cache_{};
 };
 
 } // namespace strix

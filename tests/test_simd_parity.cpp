@@ -1,0 +1,1691 @@
+#include "strix/avx512_kernels.h"
+#include "strix/vk_runtime.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond, msg)                                                              \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));          \
+            ++g_failures;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+#define EXPECT_NEAR(a, b, tol, label)                                                       \
+    do {                                                                                    \
+        const float _va = (a);                                                              \
+        const float _vb = (b);                                                              \
+        const float _diff = std::fabs(_va - _vb);                                           \
+        if (!(_diff <= (tol)) || std::isnan(_va) != std::isnan(_vb)) {                      \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s got=%.7g ref=%.7g diff=%.7g tol=%.7g\n", \
+                         __FILE__, __LINE__, (label), _va, _vb, _diff, (tol));              \
+            ++g_failures;                                                                   \
+            return;                                                                         \
+        }                                                                                   \
+    } while (0)
+
+// Deterministic PRNG for reproducible tests
+struct TestRng {
+    uint64_t state = 0x517CC1B727220A95ULL;
+    uint32_t next_u32() {
+        uint64_t x = state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        return static_cast<uint32_t>((x * 0x2545F4914F6CDD1DULL) >> 32);
+    }
+    uint8_t next_u8() { return static_cast<uint8_t>(next_u32() & 0xFFu); }
+    int8_t  next_i8() { return static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127); }
+    float   next_f32(float lo = -1.0f, float hi = 1.0f) {
+        const float u = static_cast<float>(next_u32() >> 8) * (1.0f / 16777216.0f);
+        return lo + u * (hi - lo);
+    }
+};
+
+// Portable IEEE-754 FP32 <-> FP16 helpers for reference generation
+uint16_t f32_to_f16_ref(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+uint16_t f32_to_f16_rne_ref(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    if ((x & 0x7FFFFFFFu) >= 0x7F800000u) {
+        const uint32_t nan_bits = (x & 0x007FFFFFu) ? (0x0200u | ((x >> 13) & 0x01FFu)) : 0u;
+        return static_cast<uint16_t>(sign | 0x7C00u | nan_bits);
+    }
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        uint32_t half_mant = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half_mant & 1u) != 0u)) {
+            ++half_mant;
+        }
+        return static_cast<uint16_t>(sign | half_mant);
+    }
+    const uint32_t rounded = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+    uint32_t out_mant = rounded >> 13;
+    if (out_mant >= 0x0400u) {
+        out_mant = 0u;
+        ++exp;
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | out_mant);
+}
+
+float f16_to_f32_ref(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = static_cast<uint32_t>((h >> 10) & 0x1Fu);
+    const uint32_t mant = static_cast<uint32_t>(h & 0x03FFu);
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            const float f = static_cast<float>(mant) * (1.0f / 16777216.0f);
+            return sign ? -f : f;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+uint16_t f32_to_bf16_ref(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float bf16_to_f32_ref(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+float fp8_e4m3fn_to_f32_ref(uint8_t b) {
+    const uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    const uint32_t u    = static_cast<uint32_t>(b & 0x7Fu);
+    if (u == 0x7Fu) return 0.0f;
+    if (u < 8u) {
+        const float mag = static_cast<float>(u) * (1.0f / 512.0f);
+        return sign ? -mag : mag;
+    }
+    const uint32_t bits = sign | ((u << 20) + (120u << 23));
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// Packed block mirror structs for test data construction
+#ifdef _MSC_VER
+#pragma pack(push, 1)
+#define TEST_PACKED
+#else
+#define TEST_PACKED __attribute__((packed))
+#endif
+
+struct TEST_PACKED RefQ8_0   { uint16_t d; int8_t qs[32]; };
+struct TEST_PACKED RefQ4_0   { uint16_t d; uint8_t qs[16]; };
+struct TEST_PACKED RefIQ4_NL { uint16_t d; uint8_t qs[16]; };
+struct TEST_PACKED RefQ3_K   { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; uint16_t d; };
+struct TEST_PACKED RefQ4_K   { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; };
+struct TEST_PACKED RefQ5_K   { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
+struct TEST_PACKED RefQ6_K   { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
+
+#ifdef _MSC_VER
+#pragma pack(pop)
+#endif
+
+static constexpr int8_t REF_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+void ref_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4)   | ((q[j] >> 6) << 4));
+    }
+}
+
+// ============================================================================
+// 1. PLE Q8_0 Prefetch & Gather-Dequant
+// ============================================================================
+void test_ple_q8_0() {
+    std::printf("[test] 1. ple_prefetch_q8_0 & ple_gather_dequant_q8_0 (serial + 4T parallel)...\n");
+    TestRng rng{101};
+    constexpr int32_t n_rows = 32;
+    constexpr int32_t head_dim = 128;
+    constexpr int32_t nb = head_dim / 32;
+    constexpr int32_t n_heads = 16;
+
+    std::vector<RefQ8_0> table(static_cast<size_t>(n_rows) * nb);
+    for (auto& blk : table) {
+        blk.d = f32_to_f16_ref(rng.next_f32(-0.5f, 0.5f));
+        for (int i = 0; i < 32; ++i) blk.qs[i] = rng.next_i8();
+    }
+
+    int64_t row_ids[n_heads];
+    for (int h = 0; h < n_heads; ++h) row_ids[h] = (h == 5) ? -1 : ((h * 7 + 3) % n_rows);
+
+    const auto* base = reinterpret_cast<const uint8_t*>(table.data());
+    strix::avx512::ple_prefetch_q8_0(base, row_ids, n_heads, head_dim);
+
+    const float scale = 0.375f;
+    std::vector<float> ref(static_cast<size_t>(n_heads) * head_dim, 0.0f);
+    for (int h = 0; h < n_heads; ++h) {
+        if (row_ids[h] < 0) continue;
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = table[static_cast<size_t>(row_ids[h]) * nb + b];
+            const float s = f16_to_f32_ref(blk.d) * scale;
+            for (int l = 0; l < 32; ++l) {
+                ref[static_cast<size_t>(h) * head_dim + b * 32 + l] = static_cast<float>(blk.qs[l]) * s;
+            }
+        }
+    }
+
+    for (bool parallel : {false, true}) {
+        std::vector<float> got(static_cast<size_t>(n_heads) * head_dim, -999.0f);
+        strix::avx512::ple_gather_dequant_q8_0(base, row_ids, n_heads, head_dim, got.data(), scale, parallel);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(got[i], ref[i], 1e-6f, parallel ? "ple_q8_0_parallel" : "ple_q8_0_serial");
+        }
+    }
+}
+
+// ============================================================================
+// 2. PLE FP8 E4M3FN Prefetch & Gather-Dequant (exhaustive all 256 codes)
+// ============================================================================
+void test_ple_fp8_e4m3() {
+    std::printf("[test] 2. ple_prefetch_fp8_e4m3 & ple_gather_dequant_fp8_e4m3 (all 256 codes + tail + 4T)...\n");
+    constexpr int32_t head_dim = 128;
+    constexpr int32_t n_heads = 16;
+    std::vector<uint8_t> table(static_cast<size_t>(n_heads) * head_dim);
+    for (size_t i = 0; i < table.size(); ++i) {
+        table[i] = static_cast<uint8_t>(i & 0xFFu); // covers all 256 byte patterns repeatedly
+    }
+
+    int64_t row_ids[n_heads];
+    for (int h = 0; h < n_heads; ++h) row_ids[h] = (h == 11) ? -1 : h;
+
+    strix::avx512::ple_prefetch_fp8_e4m3(table.data(), row_ids, n_heads, head_dim);
+
+    const float scale = 8.72802734375e-3f;
+    std::vector<float> ref(static_cast<size_t>(n_heads) * head_dim, 0.0f);
+    for (int h = 0; h < n_heads; ++h) {
+        if (row_ids[h] < 0) continue;
+        for (int i = 0; i < head_dim; ++i) {
+            ref[static_cast<size_t>(h) * head_dim + i] =
+                fp8_e4m3fn_to_f32_ref(table[static_cast<size_t>(row_ids[h]) * head_dim + i]) * scale;
+        }
+    }
+
+    for (bool parallel : {false, true}) {
+        std::vector<float> got(static_cast<size_t>(n_heads) * head_dim, -999.0f);
+        strix::avx512::ple_gather_dequant_fp8_e4m3(table.data(), row_ids, n_heads, head_dim, got.data(), scale, parallel);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(got[i], ref[i], 1e-6f, parallel ? "ple_fp8_parallel" : "ple_fp8_serial");
+        }
+    }
+
+    // Also verify non-multiple-of-16 tail (head_dim = 259 covers all 256 bytes + 3 tail bytes)
+    std::vector<uint8_t> tail_tbl(259);
+    for (int i = 0; i < 259; ++i) tail_tbl[static_cast<size_t>(i)] = static_cast<uint8_t>(i & 0xFFu);
+    int64_t r0 = 0;
+    std::vector<float> got_tail(259, -1.0f);
+    strix::avx512::ple_gather_dequant_fp8_e4m3(tail_tbl.data(), &r0, 1, 259, got_tail.data(), 1.0f, false);
+    for (int i = 0; i < 259; ++i) {
+        const float expected = fp8_e4m3fn_to_f32_ref(tail_tbl[static_cast<size_t>(i)]);
+        EXPECT_NEAR(got_tail[static_cast<size_t>(i)], expected, 1e-6f, "ple_fp8_exhaustive_tail");
+    }
+    EXPECT_TRUE(got_tail[0x7F] == 0.0f && got_tail[0xFF] == 0.0f, "FP8 NaN encodings 0x7F/0xFF decode to 0.0f");
+}
+
+// ============================================================================
+// 3. extract_embedding_row (ALL supported GgmlTypes + unsupported fallback)
+// ============================================================================
+void test_extract_embedding_row() {
+    std::printf("[test] 3. extract_embedding_row (F32, F16, BF16, Q8_0, Q4_0, IQ4_NL, Q3_K, Q4_K, Q5_K, Q6_K)...\n");
+    TestRng rng{303};
+    constexpr int32_t n_tokens = 4;
+    constexpr int32_t tok = 2;
+
+    // F32
+    {
+        constexpr int32_t dim = 131;
+        std::vector<float> emb(static_cast<size_t>(n_tokens) * dim);
+        for (float& v : emb) v = rng.next_f32(-5.0f, 5.0f);
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::F32, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int i = 0; i < dim; ++i) EXPECT_NEAR(got[i], emb[static_cast<size_t>(tok) * dim + i], 0.0f, "emb_F32");
+    }
+
+    // F16 (including subnormals & tail)
+    {
+        constexpr int32_t dim = 133;
+        std::vector<uint16_t> emb(static_cast<size_t>(n_tokens) * dim);
+        for (uint16_t& h : emb) h = f32_to_f16_ref(rng.next_f32(-10.0f, 10.0f));
+        emb[static_cast<size_t>(tok) * dim + 0] = 0x0001u; // smallest +subnormal
+        emb[static_cast<size_t>(tok) * dim + 1] = 0x8007u; // -subnormal
+        emb[static_cast<size_t>(tok) * dim + 2] = 0x0000u; // +0
+        emb[static_cast<size_t>(tok) * dim + 3] = 0x8000u; // -0
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::F16, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int i = 0; i < dim; ++i) EXPECT_NEAR(got[i], f16_to_f32_ref(emb[static_cast<size_t>(tok) * dim + i]), 1e-6f, "emb_F16");
+    }
+
+    // BF16 (with tail)
+    {
+        constexpr int32_t dim = 133;
+        std::vector<uint16_t> emb(static_cast<size_t>(n_tokens) * dim);
+        for (uint16_t& b : emb) b = f32_to_bf16_ref(rng.next_f32(-10.0f, 10.0f));
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::BF16, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int i = 0; i < dim; ++i) EXPECT_NEAR(got[i], bf16_to_f32_ref(emb[static_cast<size_t>(tok) * dim + i]), 0.0f, "emb_BF16");
+    }
+
+    // Q8_0
+    {
+        constexpr int32_t dim = 256;
+        constexpr int32_t nb = dim / 32;
+        std::vector<RefQ8_0> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            blk.d = f32_to_f16_ref(rng.next_f32(-0.5f, 0.5f));
+            for (int l = 0; l < 32; ++l) blk.qs[l] = rng.next_i8();
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::Q8_0, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d = f16_to_f32_ref(blk.d);
+            for (int l = 0; l < 32; ++l) EXPECT_NEAR(got[b * 32 + l], static_cast<float>(blk.qs[l]) * d, 1e-6f, "emb_Q8_0");
+        }
+    }
+
+    // Q4_0
+    {
+        constexpr int32_t dim = 256;
+        constexpr int32_t nb = dim / 32;
+        std::vector<RefQ4_0> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            blk.d = f32_to_f16_ref(rng.next_f32(-0.5f, 0.5f));
+            for (int l = 0; l < 16; ++l) blk.qs[l] = rng.next_u8();
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::Q4_0, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d = f16_to_f32_ref(blk.d);
+            for (int l = 0; l < 16; ++l) {
+                EXPECT_NEAR(got[b * 32 + l +  0], static_cast<float>(static_cast<int>(blk.qs[l] & 0x0F) - 8) * d, 1e-6f, "emb_Q4_0_lo");
+                EXPECT_NEAR(got[b * 32 + l + 16], static_cast<float>(static_cast<int>(blk.qs[l] >> 4)   - 8) * d, 1e-6f, "emb_Q4_0_hi");
+            }
+        }
+    }
+
+    // IQ4_NL
+    {
+        constexpr int32_t dim = 256;
+        constexpr int32_t nb = dim / 32;
+        std::vector<RefIQ4_NL> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            blk.d = f32_to_f16_ref(rng.next_f32(-0.5f, 0.5f));
+            for (int l = 0; l < 16; ++l) blk.qs[l] = rng.next_u8();
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::IQ4_NL, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d = f16_to_f32_ref(blk.d);
+            for (int l = 0; l < 16; ++l) {
+                EXPECT_NEAR(got[b * 32 + l +  0], static_cast<float>(REF_IQ4NL[blk.qs[l] & 0x0F]) * d, 1e-6f, "emb_IQ4_NL_lo");
+                EXPECT_NEAR(got[b * 32 + l + 16], static_cast<float>(REF_IQ4NL[blk.qs[l] >> 4])   * d, 1e-6f, "emb_IQ4_NL_hi");
+            }
+        }
+    }
+
+    // Q3_K
+    {
+        constexpr int32_t dim = 512;
+        constexpr int32_t nb = dim / 256;
+        std::vector<RefQ3_K> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            for (auto& v : blk.hmask) v = rng.next_u8();
+            for (auto& v : blk.qs) v = rng.next_u8();
+            for (auto& v : blk.scales) v = rng.next_u8();
+            blk.d = f32_to_f16_ref(rng.next_f32(-0.25f, 0.25f));
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::Q3_K, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        std::vector<float> ref(dim, 0.0f);
+        float* y = ref.data();
+        constexpr uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d_all = f16_to_f32_ref(blk.d);
+            const uint8_t* q = blk.qs;
+            const uint8_t* hm = blk.hmask;
+            uint8_t m = 1;
+            uint32_t aux[4];
+            std::memcpy(aux, blk.scales, 12);
+            const uint32_t tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            aux[0] = (aux[0] & kmask2)        | (((tmp >> 0) & kmask1) << 4);
+            aux[1] = (aux[1] & kmask2)        | (((tmp >> 2) & kmask1) << 4);
+            const auto* scales = reinterpret_cast<const int8_t*>(aux);
+            int is = 0;
+            for (int n = 0; n < 256; n += 128) {
+                int shift = 0;
+                for (int j = 0; j < 4; ++j) {
+                    float dl = d_all * static_cast<float>(scales[is++] - 32);
+                    for (int l = 0; l < 16; ++l)
+                        *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                    dl = d_all * static_cast<float>(scales[is++] - 32);
+                    for (int l = 0; l < 16; ++l)
+                        *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                    shift += 2;
+                    m <<= 1;
+                }
+                q += 32;
+            }
+        }
+        for (int i = 0; i < dim; ++i) EXPECT_NEAR(got[i], ref[i], 1e-6f, "emb_Q3_K");
+    }
+
+    // Q4_K
+    {
+        constexpr int32_t dim = 512;
+        constexpr int32_t nb = dim / 256;
+        std::vector<RefQ4_K> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            blk.d    = f32_to_f16_ref(rng.next_f32(0.01f, 0.2f));
+            blk.dmin = f32_to_f16_ref(rng.next_f32(0.01f, 0.2f));
+            for (auto& v : blk.scales) v = rng.next_u8();
+            for (auto& v : blk.qs) v = rng.next_u8();
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::Q4_K, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d = f16_to_f32_ref(blk.d), dmin = f16_to_f32_ref(blk.dmin);
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc0, m0, sc1, m1;
+                ref_get_scale_min_k4(2 * j, blk.scales, sc0, m0);
+                ref_get_scale_min_k4(2 * j + 1, blk.scales, sc1, m1);
+                for (int l = 0; l < 32; ++l) {
+                    const float r0 = d * sc0 * static_cast<float>(blk.qs[j * 32 + l] & 0x0F) - dmin * m0;
+                    const float r1 = d * sc1 * static_cast<float>(blk.qs[j * 32 + l] >> 4)   - dmin * m1;
+                    EXPECT_NEAR(got[b * 256 + j * 64 + l],      r0, 1e-5f, "emb_Q4_K_lo");
+                    EXPECT_NEAR(got[b * 256 + j * 64 + l + 32], r1, 1e-5f, "emb_Q4_K_hi");
+                }
+            }
+        }
+    }
+
+    // Q5_K
+    {
+        constexpr int32_t dim = 512;
+        constexpr int32_t nb = dim / 256;
+        std::vector<RefQ5_K> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            blk.d    = f32_to_f16_ref(rng.next_f32(0.01f, 0.2f));
+            blk.dmin = f32_to_f16_ref(rng.next_f32(0.01f, 0.2f));
+            for (auto& v : blk.scales) v = rng.next_u8();
+            for (auto& v : blk.qh) v = rng.next_u8();
+            for (auto& v : blk.qs) v = rng.next_u8();
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::Q5_K, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d = f16_to_f32_ref(blk.d), dmin = f16_to_f32_ref(blk.dmin);
+            uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc0, m0, sc1, m1;
+                ref_get_scale_min_k4(2 * j, blk.scales, sc0, m0);
+                ref_get_scale_min_k4(2 * j + 1, blk.scales, sc1, m1);
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t lo = static_cast<uint8_t>((blk.qs[j * 32 + l] & 0x0F) + ((blk.qh[l] & u1) ? 16 : 0));
+                    const uint8_t hi = static_cast<uint8_t>((blk.qs[j * 32 + l] >> 4)   + ((blk.qh[l] & u2) ? 16 : 0));
+                    EXPECT_NEAR(got[b * 256 + j * 64 + l],      d * sc0 * lo - dmin * m0, 1e-5f, "emb_Q5_K_lo");
+                    EXPECT_NEAR(got[b * 256 + j * 64 + l + 32], d * sc1 * hi - dmin * m1, 1e-5f, "emb_Q5_K_hi");
+                }
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+    }
+
+    // Q6_K
+    {
+        constexpr int32_t dim = 512;
+        constexpr int32_t nb = dim / 256;
+        std::vector<RefQ6_K> emb(static_cast<size_t>(n_tokens) * nb);
+        for (auto& blk : emb) {
+            for (auto& v : blk.ql) v = rng.next_u8();
+            for (auto& v : blk.qh) v = rng.next_u8();
+            for (auto& v : blk.scales) v = rng.next_i8();
+            blk.d = f32_to_f16_ref(rng.next_f32(-0.1f, 0.1f));
+        }
+        std::vector<float> got(dim, 0.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::Q6_K, reinterpret_cast<const uint8_t*>(emb.data()), tok, dim, got.data());
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = emb[static_cast<size_t>(tok) * nb + b];
+            const float d = f16_to_f32_ref(blk.d);
+            for (int half = 0; half < 2; ++half) {
+                const uint8_t* ql = blk.ql + half * 64;
+                const uint8_t* qh = blk.qh + half * 32;
+                const int8_t*  sc = blk.scales + half * 8;
+                const int base = b * 256 + half * 128;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int8_t q1 = static_cast<int8_t>(((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
+                    const int8_t q2 = static_cast<int8_t>(((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
+                    const int8_t q3 = static_cast<int8_t>(((ql[l +  0] >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+                    const int8_t q4 = static_cast<int8_t>(((ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+                    EXPECT_NEAR(got[base + l +  0], d * sc[is + 0] * q1, 1e-5f, "emb_Q6_K_q1");
+                    EXPECT_NEAR(got[base + l + 32], d * sc[is + 2] * q2, 1e-5f, "emb_Q6_K_q2");
+                    EXPECT_NEAR(got[base + l + 64], d * sc[is + 4] * q3, 1e-5f, "emb_Q6_K_q3");
+                    EXPECT_NEAR(got[base + l + 96], d * sc[is + 6] * q4, 1e-5f, "emb_Q6_K_q4");
+                }
+            }
+        }
+    }
+
+    // Unsupported type fallback -> zero-fill
+    {
+        std::vector<uint8_t> dummy(64, 0xAB);
+        std::vector<float> got(32, 42.0f);
+        strix::avx512::extract_embedding_row(strix::GgmlType::I8, dummy.data(), 0, 32, got.data());
+        for (float v : got) EXPECT_TRUE(v == 0.0f, "unsupported GgmlType zero-fills dst_out");
+    }
+}
+
+// ============================================================================
+// 4. shortlist_q4_k_packed_bytes, shortlist_q4_k_pack, shortlist_lmhead_q4_k
+// ============================================================================
+void test_shortlist_q4_k() {
+    std::printf("[test] 4. shortlist_q4_k_pack & shortlist_lmhead_q4_k (12T 4-row + remainder + argmax)...\n");
+    TestRng rng{404};
+    constexpr int32_t n_rows = 259; // non-multiple of 4 -> tests 64 quads (256 rows) + 3 remainder rows!
+    constexpr int32_t dim = 512;
+    constexpr int32_t nb = dim / 256;
+
+    const size_t expected_bytes = static_cast<size_t>(n_rows) * nb * sizeof(RefQ4_K);
+    EXPECT_TRUE(strix::avx512::shortlist_q4_k_packed_bytes(n_rows, dim) == expected_bytes,
+                "shortlist_q4_k_packed_bytes matches exact byte size");
+
+    std::vector<RefQ4_K> W(static_cast<size_t>(n_rows) * nb);
+    for (auto& blk : W) {
+        blk.d    = f32_to_f16_ref(rng.next_f32(0.005f, 0.05f));
+        blk.dmin = f32_to_f16_ref(rng.next_f32(0.005f, 0.05f));
+        for (auto& s : blk.scales) s = rng.next_u8();
+        for (auto& q : blk.qs) q = rng.next_u8();
+    }
+
+    std::vector<uint8_t> packed(expected_bytes, 0);
+    strix::avx512::shortlist_q4_k_pack(reinterpret_cast<const uint8_t*>(W.data()), packed.data(), n_rows, dim);
+    EXPECT_TRUE(std::memcmp(W.data(), packed.data(), expected_bytes) == 0, "shortlist_q4_k_pack preserves bytes");
+
+    std::vector<float> h_in(dim);
+    for (float& v : h_in) v = rng.next_f32(-1.5f, 1.5f);
+
+    // Scalar Q8_K activation quantization + Q4_K dot reference
+    struct RefQ8K { int8_t qs[256]; float d; int16_t bsums[16]; };
+    std::vector<RefQ8K> xq(nb);
+    for (int b = 0; b < nb; ++b) {
+        float amax = 0.0f;
+        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(h_in[b * 256 + i]));
+        const float d = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        xq[b].d = d;
+        for (int g = 0; g < 16; ++g) {
+            int32_t s = 0;
+            for (int l = 0; l < 16; ++l) {
+                int32_t q = static_cast<int32_t>(std::nearbyintf(h_in[b * 256 + g * 16 + l] * id));
+                q = std::max(-127, std::min(127, q));
+                xq[b].qs[g * 16 + l] = static_cast<int8_t>(q);
+                s += q;
+            }
+            xq[b].bsums[g] = static_cast<int16_t>(s);
+        }
+    }
+
+    std::vector<float> ref_logits(n_rows, 0.0f);
+    int32_t ref_argmax_idx = 0;
+    float ref_argmax_val = -std::numeric_limits<float>::infinity();
+    for (int32_t r = 0; r < n_rows; ++r) {
+        double acc = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const auto& blk = W[static_cast<size_t>(r) * nb + b];
+            uint8_t sc[8], mn[8];
+            for (int j = 0; j < 8; ++j) ref_get_scale_min_k4(j, blk.scales, sc[j], mn[j]);
+            int32_t m_dot = 0;
+            for (int s = 0; s < 8; ++s) {
+                m_dot += static_cast<int32_t>(mn[s]) *
+                         (static_cast<int32_t>(xq[b].bsums[2 * s]) + static_cast<int32_t>(xq[b].bsums[2 * s + 1]));
+            }
+            int32_t sumi = 0;
+            for (int j = 0; j < 4; ++j) {
+                int32_t d_lo = 0, d_hi = 0;
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t q = blk.qs[j * 32 + l];
+                    d_lo += static_cast<int32_t>(q & 0x0F) * static_cast<int32_t>(xq[b].qs[j * 64 + l]);
+                    d_hi += static_cast<int32_t>(q >> 4)   * static_cast<int32_t>(xq[b].qs[j * 64 + 32 + l]);
+                }
+                sumi += d_lo * static_cast<int32_t>(sc[2 * j]) + d_hi * static_cast<int32_t>(sc[2 * j + 1]);
+            }
+            const float dd = f16_to_f32_ref(blk.d) * xq[b].d;
+            const float dm = f16_to_f32_ref(blk.dmin) * xq[b].d;
+            acc += static_cast<double>(dd) * static_cast<double>(sumi)
+                 - static_cast<double>(dm) * static_cast<double>(m_dot);
+        }
+        ref_logits[r] = static_cast<float>(acc);
+        if (ref_logits[r] > ref_argmax_val) {
+            ref_argmax_val = ref_logits[r];
+            ref_argmax_idx = r;
+        }
+    }
+
+    std::vector<float> got_logits(n_rows, -999.0f);
+    int32_t got_argmax_idx = -1;
+    float got_argmax_val = 0.0f;
+    strix::avx512::shortlist_lmhead_q4_k(packed.data(), n_rows, dim, h_in.data(),
+                                         got_logits.data(), &got_argmax_idx, &got_argmax_val);
+
+    for (int32_t r = 0; r < n_rows; ++r) {
+        const float tol = 1e-4f * std::max(1.0f, std::fabs(ref_logits[r]));
+        EXPECT_NEAR(got_logits[r], ref_logits[r], tol, "shortlist_lmhead_q4_k");
+    }
+    EXPECT_TRUE(got_argmax_idx == ref_argmax_idx, "shortlist_lmhead_q4_k exact argmax_idx parity");
+    EXPECT_NEAR(got_argmax_val, ref_argmax_val, 1e-4f * std::max(1.0f, std::fabs(ref_argmax_val)), "shortlist_lmhead_q4_k argmax_val");
+
+    // Zero-activation edge case
+    std::vector<float> h_zero(dim, 0.0f);
+    std::vector<float> got_zero(n_rows, 1.0f);
+    strix::avx512::shortlist_lmhead_q4_k(packed.data(), n_rows, dim, h_zero.data(), got_zero.data(), nullptr, nullptr);
+    for (float v : got_zero) EXPECT_NEAR(v, 0.0f, 1e-6f, "shortlist_lmhead_q4_k_zero_h");
+}
+
+// ============================================================================
+// 5. csv_svd_select_candidates (rank=64 specialized + general rank=37)
+// ============================================================================
+void test_csv_svd_rank(int32_t R, int32_t D) {
+    TestRng rng{static_cast<uint64_t>(500 + R * 13 + D)};
+    constexpr int32_t V = 512;
+    constexpr int32_t C = 19;
+    constexpr int32_t top_m = 24;
+
+    std::vector<float> v_r(static_cast<size_t>(R) * D);
+    for (float& v : v_r) v = rng.next_f32(-0.15f, 0.15f);
+    std::vector<int8_t> w_tilde_q8(static_cast<size_t>(V) * R);
+    for (int8_t& w : w_tilde_q8) w = rng.next_i8();
+    std::vector<float> w_tilde_sc(V);
+    for (float& s : w_tilde_sc) s = rng.next_f32(0.002f, 0.02f);
+    std::vector<uint16_t> centroids_f16(static_cast<size_t>(C) * D);
+    for (uint16_t& h : centroids_f16) h = f32_to_f16_ref(rng.next_f32(-0.5f, 0.5f));
+    std::vector<uint16_t> cluster_id(V);
+    for (int32_t i = 0; i < V; ++i) cluster_id[i] = static_cast<uint16_t>(rng.next_u32() % C);
+    std::vector<uint16_t> rho_f16(V);
+    for (uint16_t& h : rho_f16) h = f32_to_f16_ref(rng.next_f32(0.01f, 0.3f));
+
+    std::vector<float> h_in(D);
+    for (float& v : h_in) v = rng.next_f32(-1.0f, 1.0f);
+
+    // Scalar reference upper bounds
+    std::vector<float> h_par(R, 0.0f);
+    std::vector<float> h_perp = h_in;
+    for (int32_t j = 0; j < R; ++j) {
+        double pj = 0.0;
+        for (int32_t d = 0; d < D; ++d) pj += static_cast<double>(v_r[static_cast<size_t>(j) * D + d]) * h_in[d];
+        h_par[j] = static_cast<float>(pj);
+        for (int32_t d = 0; d < D; ++d) h_perp[d] -= h_par[j] * v_r[static_cast<size_t>(j) * D + d];
+    }
+    double norm2 = 0.0;
+    for (float v : h_perp) norm2 += static_cast<double>(v) * v;
+    const float norm_h_perp = std::sqrt(static_cast<float>(std::max(0.0, norm2)));
+
+    std::vector<float> cluster_dots(C, 0.0f);
+    for (int32_t c = 0; c < C; ++c) {
+        double s = 0.0;
+        for (int32_t d = 0; d < D; ++d) s += static_cast<double>(f16_to_f32_ref(centroids_f16[static_cast<size_t>(c) * D + d])) * h_perp[d];
+        cluster_dots[c] = static_cast<float>(s);
+    }
+    std::vector<float> ref_ubs(V, 0.0f);
+    for (int32_t i = 0; i < V; ++i) {
+        double par = 0.0;
+        for (int32_t j = 0; j < R; ++j) par += static_cast<double>(w_tilde_q8[static_cast<size_t>(i) * R + j]) * h_par[j];
+        ref_ubs[i] = static_cast<float>(par) * w_tilde_sc[i]
+                   + cluster_dots[cluster_id[i]]
+                   + f16_to_f32_ref(rho_f16[i]) * norm_h_perp;
+    }
+
+    strix::avx512::CsvSvdSidecarView view{};
+    view.vocab_size = V;
+    view.dim = D;
+    view.rank = R;
+    view.n_clusters = C;
+    view.v_r = v_r.data();
+    view.w_tilde_q8 = w_tilde_q8.data();
+    view.w_tilde_sc = w_tilde_sc.data();
+    view.centroids_f16 = centroids_f16.data();
+    view.cluster_id = cluster_id.data();
+    view.rho_f16 = rho_f16.data();
+
+    const int32_t pinned[3] = {0, V - 1, 999999}; // last is out of range and must be ignored
+    std::vector<int32_t> out_ids(top_m + 4, -1);
+    std::vector<float> out_ubs(top_m + 4, 0.0f);
+    std::vector<float> scratch_ubs(V, 0.0f);
+
+    const float temp = 0.8f;
+    const float log_shift = 2.0f;
+    const auto sel = strix::avx512::csv_svd_select_candidates(
+        view, h_in.data(), top_m, pinned, 3, out_ids.data(), out_ubs.data(), scratch_ubs.data(), temp, log_shift);
+
+    for (int32_t i = 0; i < V; ++i) {
+        const float tol = 1e-4f * std::max(1.0f, std::fabs(ref_ubs[i]));
+        EXPECT_NEAR(scratch_ubs[i], ref_ubs[i], tol, "csv_svd_all_ubs");
+    }
+
+    EXPECT_TRUE(sel.n_selected >= top_m && sel.n_selected <= top_m + 2, "csv_svd n_selected in expected bounds");
+    // Verify top_m are sorted descending
+    for (int32_t k = 1; k < top_m; ++k) {
+        EXPECT_TRUE(out_ubs[k - 1] >= out_ubs[k], "csv_svd top_m sorted descending");
+    }
+    // Verify pinned valid IDs are present
+    std::vector<uint8_t> is_sel(V, 0);
+    for (int32_t k = 0; k < sel.n_selected; ++k) {
+        EXPECT_TRUE(out_ids[k] >= 0 && out_ids[k] < V, "csv_svd selected ID in range");
+        EXPECT_TRUE(is_sel[out_ids[k]] == 0, "csv_svd no duplicate selected IDs");
+        is_sel[out_ids[k]] = 1;
+    }
+    EXPECT_TRUE(is_sel[0] == 1 && is_sel[V - 1] == 1, "csv_svd pinned IDs force-included");
+
+    // Verify exact max_unselected_ub and z_rem_max against unselected tokens
+    float ref_max_unsel = -std::numeric_limits<float>::infinity();
+    double ref_z_rem = 0.0;
+    for (int32_t i = 0; i < V; ++i) {
+        if (!is_sel[i]) {
+            ref_max_unsel = std::max(ref_max_unsel, scratch_ubs[i]);
+            ref_z_rem += std::exp((static_cast<double>(scratch_ubs[i]) - log_shift) / temp);
+        }
+    }
+    EXPECT_NEAR(sel.max_unselected_ub, ref_max_unsel, 1e-6f, "csv_svd max_unselected_ub");
+    EXPECT_TRUE(std::fabs(sel.z_rem_max - ref_z_rem) <= 1e-5 * std::max(1.0, ref_z_rem), "csv_svd z_rem_max");
+    EXPECT_TRUE(out_ubs[top_m - 1] >= sel.max_unselected_ub - 1e-6f, "csv_svd top_m >= all unselected UBs");
+}
+
+void test_csv_svd() {
+    std::printf("[test] 5. csv_svd_select_candidates (R=64/D=256 fast path + R=37/D=131 general path)...\n");
+    test_csv_svd_rank(64, 256);
+    test_csv_svd_rank(37, 131);
+}
+
+// ============================================================================
+// 6. sample_greedy & sample_top_k_top_p
+// ============================================================================
+void test_samplers() {
+    std::printf("[test] 6. sample_greedy (ties, NaN, tails) & sample_top_k_top_p...\n");
+    TestRng rng{606};
+
+    for (int32_t V : {1, 5, 8, 15, 16, 17, 1027}) {
+        std::vector<float> logits(V);
+        for (float& l : logits) l = rng.next_f32(-20.0f, 20.0f);
+        int32_t ref_idx = 0;
+        float ref_val = -std::numeric_limits<float>::infinity();
+        for (int32_t i = 0; i < V; ++i) {
+            if (logits[i] > ref_val) { ref_val = logits[i]; ref_idx = i; }
+        }
+        float got_val = 0.0f;
+        const int32_t got_idx = strix::avx512::sample_greedy(logits.data(), V, &got_val);
+        EXPECT_TRUE(got_idx == ref_idx, "sample_greedy exact argmax index");
+        EXPECT_NEAR(got_val, ref_val, 0.0f, "sample_greedy exact max value");
+    }
+
+    // Lowest-index tie-breaking (same lane, cross-lane, and scalar tail) + NaN immunity
+    {
+        std::vector<float> logits(35, -10.0f);
+        logits[0]  = std::numeric_limits<float>::quiet_NaN();
+        logits[3]  = 7.5f; // earliest max -> MUST win!
+        logits[5]  = 7.5f; // tie in same 8-wide vector
+        logits[11] = 7.5f; // tie in same lane (3 + 8)
+        logits[19] = 7.5f; // tie in same 16-wide lane (3 + 16)
+        logits[33] = 7.5f; // tie in scalar tail
+        logits[20] = std::numeric_limits<float>::quiet_NaN();
+        float mv = 0.0f;
+        const int32_t idx = strix::avx512::sample_greedy(logits.data(), 35, &mv);
+        EXPECT_TRUE(idx == 3 && mv == 7.5f, "sample_greedy preserves lowest index on ties & ignores NaNs");
+    }
+
+    // sample_top_k_top_p
+    {
+        std::vector<float> logits(256);
+        for (int i = 0; i < 256; ++i) logits[i] = -5.0f + 0.01f * static_cast<float>(i);
+        logits[77] = 12.0f;
+        logits[199] = 11.5f;
+        logits[42] = 11.2f;
+
+        uint64_t s1 = 42, s2 = 42;
+        EXPECT_TRUE(strix::avx512::sample_top_k_top_p(logits.data(), 256, 0.0f, 10, 0.9f, &s1) == 77,
+                    "sample_top_k_top_p T=0 matches greedy");
+        EXPECT_TRUE(strix::avx512::sample_top_k_top_p(logits.data(), 256, 1.0f, 1, 0.9f, &s1) == 77,
+                    "sample_top_k_top_p top_k=1 matches greedy");
+
+        s1 = 0xDEADBEEF12345678ULL;
+        s2 = s1;
+        for (int iter = 0; iter < 32; ++iter) {
+            const int32_t t1 = strix::avx512::sample_top_k_top_p(logits.data(), 256, 0.8f, 3, 0.95f, &s1);
+            const int32_t t2 = strix::avx512::sample_top_k_top_p(logits.data(), 256, 0.8f, 3, 0.95f, &s2);
+            EXPECT_TRUE(t1 == t2, "sample_top_k_top_p deterministic with same RNG state");
+            EXPECT_TRUE(t1 == 77 || t1 == 199 || t1 == 42, "sample_top_k_top_p respects top_k=3");
+        }
+    }
+}
+
+// ============================================================================
+// 7. tmac_vbmi_gemv_2bit
+// ============================================================================
+void test_tmac_2bit() {
+    std::printf("[test] 7. tmac_vbmi_gemv_2bit (128x288, 2 tiles x 3 groups, 8T)...\n");
+    TestRng rng{707};
+    constexpr int32_t n_rows = 128;
+    constexpr int32_t n_cols = 288;
+    constexpr int32_t n_tiles = n_rows / 64;
+    constexpr int32_t n_groups = n_cols / 96;
+
+    std::vector<uint8_t> packed(static_cast<size_t>(n_tiles) * n_groups * 8 * 192);
+    for (uint8_t& b : packed) b = rng.next_u8();
+    std::vector<float> scales(static_cast<size_t>(n_tiles) * n_groups * 64);
+    for (float& s : scales) s = rng.next_f32(-0.25f, 0.25f);
+    std::vector<float> x_in(n_cols);
+    for (float& x : x_in) x = rng.next_f32(-2.0f, 2.0f);
+
+    // Scalar reference matching exact 2-bit T-MAC LUT quantization
+    static constexpr int8_t LEVELS[4] = {-3, -1, 1, 3};
+    std::vector<float> ref(n_rows, 0.0f);
+    for (int32_t tile = 0; tile < n_tiles; ++tile) {
+        const uint8_t* w_tile = packed.data() + static_cast<size_t>(tile) * n_groups * (8 * 192);
+        const float*   s_tile = scales.data() + static_cast<size_t>(tile) * n_groups * 64;
+        for (int32_t g = 0; g < n_groups; ++g) {
+            const float* xg = x_in.data() + static_cast<size_t>(g) * 96;
+            const uint8_t* wg = w_tile + static_cast<size_t>(g) * (8 * 192);
+            const float*   sg = s_tile + static_cast<size_t>(g) * 64;
+            for (int q = 0; q < 8; ++q) {
+                const float* xq = xg + q * 12;
+                float max_tri = 0.0f;
+                for (int t = 0; t < 4; ++t) {
+                    const float s = 3.0f * (std::fabs(xq[t * 3 + 0]) + std::fabs(xq[t * 3 + 1]) + std::fabs(xq[t * 3 + 2]));
+                    if (s > max_tri) max_tri = s;
+                }
+                const float sc = max_tri / 31.0f;
+                const float isc = sc > 0.0f ? 1.0f / sc : 0.0f;
+                int8_t luts[4][64];
+                for (int t = 0; t < 4; ++t) {
+                    const float s0 = xq[t * 3 + 0] * isc;
+                    const float s1 = xq[t * 3 + 1] * isc;
+                    const float s2 = xq[t * 3 + 2] * isc;
+                    for (int q2 = 0; q2 < 4; ++q2) {
+                        for (int q1 = 0; q1 < 4; ++q1) {
+                            for (int q0 = 0; q0 < 4; ++q0) {
+                                const float val = LEVELS[q0] * s0 + LEVELS[q1] * s1 + LEVELS[q2] * s2;
+                                int32_t iv = static_cast<int32_t>(std::nearbyintf(val));
+                                iv = std::max(-31, std::min(31, iv));
+                                luts[t][q2 * 16 + q1 * 4 + q0] = static_cast<int8_t>(iv);
+                            }
+                        }
+                    }
+                }
+                const uint8_t* p = wg + q * 192;
+                for (int r = 0; r < 64; ++r) {
+                    const uint8_t b0 = p[r + 0], b1 = p[r + 64], b2 = p[r + 128];
+                    const uint8_t i0 = b0 & 0x3Fu;
+                    const uint8_t i1 = b1 & 0x3Fu;
+                    const uint8_t i2 = b2 & 0x3Fu;
+                    const uint8_t i3 = static_cast<uint8_t>(((b0 >> 6) & 0x03u) |
+                                                            (((b1 >> 6) & 0x03u) << 2) |
+                                                            (((b2 >> 6) & 0x03u) << 4));
+                    const int8_t s8 = static_cast<int8_t>(luts[0][i0] + luts[1][i1] + luts[2][i2] + luts[3][i3]);
+                    ref[tile * 64 + r] += static_cast<float>(s8) * (sg[r] * sc);
+                }
+            }
+        }
+    }
+
+    std::vector<float> got(n_rows, -999.0f);
+    strix::avx512::tmac_vbmi_gemv_2bit(packed.data(), scales.data(), x_in.data(), got.data(), n_rows, n_cols);
+    for (int32_t r = 0; r < n_rows; ++r) {
+        const float tol = 1e-4f * std::max(1.0f, std::fabs(ref[r]));
+        EXPECT_NEAR(got[r], ref[r], tol, "tmac_vbmi_gemv_2bit");
+    }
+}
+
+// ============================================================================
+// 8. StrixSpinPool concurrency, sleep-wake, & multi-caller contention test
+// ============================================================================
+void test_spin_pool_concurrency() {
+    std::printf("[test] 8. StrixSpinPool concurrency (4T/8T/12T bursts + WaitOnAddress/futex sleep-wake + 2-caller contention)...\n");
+    TestRng rng{808};
+
+    constexpr int32_t n_heads = 16, head_dim = 128;
+    std::vector<uint8_t> fp8_table(static_cast<size_t>(n_heads) * head_dim);
+    for (auto& b : fp8_table) b = rng.next_u8();
+    int64_t row_ids[n_heads];
+    for (int h = 0; h < n_heads; ++h) row_ids[h] = h;
+
+    std::vector<float> ref_fp8(static_cast<size_t>(n_heads) * head_dim, 0.0f);
+    strix::avx512::ple_gather_dequant_fp8_e4m3(fp8_table.data(), row_ids, n_heads, head_dim, ref_fp8.data(), 1.0f, false);
+
+    constexpr int32_t q4_rows = 64, q4_dim = 256;
+    std::vector<RefQ4_K> W(q4_rows);
+    for (auto& blk : W) {
+        blk.d = f32_to_f16_ref(0.05f);
+        blk.dmin = f32_to_f16_ref(0.02f);
+        for (auto& s : blk.scales) s = rng.next_u8();
+        for (auto& q : blk.qs) q = rng.next_u8();
+    }
+    std::vector<float> h_in(q4_dim);
+    for (float& v : h_in) v = rng.next_f32(-1.0f, 1.0f);
+    std::vector<float> ref_q4(q4_rows, 0.0f);
+    strix::avx512::shortlist_lmhead_q4_k(reinterpret_cast<const uint8_t*>(W.data()), q4_rows, q4_dim,
+                                         h_in.data(), ref_q4.data(), nullptr, nullptr);
+
+    // Burst 1: rapid alternating 4T and 12T calls
+    for (int iter = 0; iter < 50; ++iter) {
+        std::vector<float> got_fp8(ref_fp8.size(), 0.0f);
+        std::vector<float> got_q4(q4_rows, 0.0f);
+        strix::avx512::ple_gather_dequant_fp8_e4m3(fp8_table.data(), row_ids, n_heads, head_dim, got_fp8.data(), 1.0f, true);
+        strix::avx512::shortlist_lmhead_q4_k(reinterpret_cast<const uint8_t*>(W.data()), q4_rows, q4_dim,
+                                             h_in.data(), got_q4.data(), nullptr, nullptr);
+        EXPECT_TRUE(std::memcmp(got_fp8.data(), ref_fp8.data(), ref_fp8.size() * sizeof(float)) == 0,
+                    "spin pool burst1 fp8 exact parity");
+        EXPECT_TRUE(std::memcmp(got_q4.data(), ref_q4.data(), ref_q4.size() * sizeof(float)) == 0,
+                    "spin pool burst1 q4 exact parity");
+    }
+
+    // Sleep 50 ms so all workers exhaust spin loop and park on WaitOnAddress / futex
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Burst 2: wake from sleep under 2-thread external caller contention
+    int t1_ok = 1, t2_ok = 1;
+    std::thread th1([&]() {
+        std::vector<float> got_fp8(ref_fp8.size(), 0.0f);
+        for (int i = 0; i < 40; ++i) {
+            strix::avx512::ple_gather_dequant_fp8_e4m3(fp8_table.data(), row_ids, n_heads, head_dim, got_fp8.data(), 1.0f, true);
+            if (std::memcmp(got_fp8.data(), ref_fp8.data(), ref_fp8.size() * sizeof(float)) != 0) {
+                t1_ok = 0;
+                break;
+            }
+        }
+    });
+    std::thread th2([&]() {
+        std::vector<float> got_q4(q4_rows, 0.0f);
+        for (int i = 0; i < 40; ++i) {
+            strix::avx512::shortlist_lmhead_q4_k(reinterpret_cast<const uint8_t*>(W.data()), q4_rows, q4_dim,
+                                                 h_in.data(), got_q4.data(), nullptr, nullptr);
+            if (std::memcmp(got_q4.data(), ref_q4.data(), ref_q4.size() * sizeof(float)) != 0) {
+                t2_ok = 0;
+                break;
+            }
+        }
+    });
+    th1.join();
+    th2.join();
+    EXPECT_TRUE(t1_ok == 1 && t2_ok == 1, "spin pool sleep-wake + multi-caller contention exact parity");
+}
+
+// ============================================================================
+// 9. Vulkan Round-2 Shaders Parity & Throughput Verification
+// ============================================================================
+#ifndef STRIX_DEFAULT_SHADER_DIR
+#define STRIX_DEFAULT_SHADER_DIR "build-win/shaders"
+#endif
+
+struct TestPcQuantQ8 { uint64_t x, xq, xds; uint32_t K, B; };
+struct TestPcHcMix   { uint64_t a, b, c, d, e; uint32_t mode, p0, p1, p2; float eps; uint32_t _pad; };
+struct TestPcGdnConv {
+    uint64_t qkvz, conv_w, conv_st, conv_out, ba, ssm_a, ssm_dt, conv_snap, tree_parents;
+    uint32_t mode, batch, flags; float eps;
+};
+struct TestPcGdnRec  { uint64_t conv_out, ba, state, y, qkvz, ssm_norm; uint32_t mode, batch, flags; float eps; };
+struct TestPcGemmQ   { uint64_t w, xq, xds, y; uint32_t K, N, B, flags; };
+struct TestPcMoeGU   {
+    uint64_t wg, wu, xq, xds, out, idx_a, idx_b, idx_c, idx_d, idx_e, g_str, u_str;
+    uint32_t K, N, B, pad; uint64_t out_ds, pad2;
+};
+struct TestPcMoeDn   {
+    uint64_t wd, xq, xds, out, idx_a, idx_b, idx_c, idx_d, sh_gate, d_str, moe_xds, sh_xds;
+    uint32_t K, N, B, pad;
+};
+
+void fill_q4_k_mat(TestRng& rng, std::vector<RefQ4_K>& out, uint32_t N, uint32_t K) {
+    const uint32_t nb = K >> 8;
+    out.resize(size_t(N) * nb);
+    for (auto& b : out) {
+        b.d    = f32_to_f16_ref(rng.next_f32(0.001f, 0.005f));
+        b.dmin = f32_to_f16_ref(rng.next_f32(0.0005f, 0.003f));
+        for (auto& s : b.scales) s = rng.next_u8();
+        for (auto& q : b.qs)     q = rng.next_u8();
+    }
+}
+
+void fill_q5_k_mat(TestRng& rng, std::vector<RefQ5_K>& out, uint32_t N, uint32_t K) {
+    const uint32_t nb = K >> 8;
+    out.resize(size_t(N) * nb);
+    for (auto& b : out) {
+        b.d    = f32_to_f16_ref(rng.next_f32(0.001f, 0.005f));
+        b.dmin = f32_to_f16_ref(rng.next_f32(0.0005f, 0.003f));
+        for (auto& s : b.scales) s = rng.next_u8();
+        for (auto& h : b.qh)     h = rng.next_u8();
+        for (auto& q : b.qs)     q = rng.next_u8();
+    }
+}
+
+void fill_q6_k_mat(TestRng& rng, std::vector<RefQ6_K>& out, uint32_t N, uint32_t K) {
+    const uint32_t nb = K >> 8;
+    out.resize(size_t(N) * nb);
+    for (auto& b : out) {
+        b.d = f32_to_f16_ref(rng.next_f32(0.001f, 0.005f));
+        for (auto& s : b.scales) s = static_cast<int8_t>((int(rng.next_u8()) % 63) - 31);
+        for (auto& q : b.ql)     q = rng.next_u8();
+        for (auto& h : b.qh)     h = rng.next_u8();
+    }
+}
+
+void fill_q8_0_mat(TestRng& rng, std::vector<RefQ8_0>& out, uint32_t N, uint32_t K) {
+    const uint32_t nb = K >> 5;
+    out.resize(size_t(N) * nb);
+    for (auto& b : out) {
+        b.d = f32_to_f16_ref(rng.next_f32(0.001f, 0.005f));
+        for (auto& q : b.qs) q = rng.next_i8();
+    }
+}
+
+void fill_q3_k_mat(TestRng& rng, std::vector<RefQ3_K>& out, uint32_t N, uint32_t K) {
+    const uint32_t nb = K >> 8;
+    out.resize(size_t(N) * nb);
+    for (auto& b : out) {
+        b.d = f32_to_f16_ref(rng.next_f32(0.001f, 0.005f));
+        for (auto& s : b.scales) s = rng.next_u8();
+        for (auto& h : b.hmask)  h = rng.next_u8();
+        for (auto& q : b.qs)     q = rng.next_u8();
+    }
+}
+
+void dequant_row_ref(uint32_t qt, const uint8_t* w_base, uint32_t row, uint32_t K, std::vector<float>& out) {
+    out.assign(K, 0.0f);
+    const uint32_t nb = K >> 8;
+    if (qt == 0u) {
+        const auto* blks = reinterpret_cast<const RefQ4_K*>(w_base) + size_t(row) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float d = f16_to_f32_ref(blks[b].d), dm = f16_to_f32_ref(blks[b].dmin);
+            for (int g = 0; g < 4; ++g) {
+                uint8_t s0, m0, s1, m1;
+                ref_get_scale_min_k4(2 * g, blks[b].scales, s0, m0);
+                ref_get_scale_min_k4(2 * g + 1, blks[b].scales, s1, m1);
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t q = blks[b].qs[g * 32 + l];
+                    out[b * 256 + g * 64 + l]      = d * s0 * float(q & 0xF) - dm * m0;
+                    out[b * 256 + g * 64 + 32 + l] = d * s1 * float(q >> 4)  - dm * m1;
+                }
+            }
+        }
+    } else if (qt == 1u) {
+        const auto* blks = reinterpret_cast<const RefQ5_K*>(w_base) + size_t(row) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float d = f16_to_f32_ref(blks[b].d), dm = f16_to_f32_ref(blks[b].dmin);
+            for (int g = 0; g < 4; ++g) {
+                uint8_t s0, m0, s1, m1;
+                ref_get_scale_min_k4(2 * g, blks[b].scales, s0, m0);
+                ref_get_scale_min_k4(2 * g + 1, blks[b].scales, s1, m1);
+                const uint8_t u0 = uint8_t(1u << (2 * g)), u1 = uint8_t(1u << (2 * g + 1));
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t q = blks[b].qs[g * 32 + l], h = blks[b].qh[l];
+                    const int v0 = int(q & 0xF) + ((h & u0) ? 16 : 0);
+                    const int v1 = int(q >> 4)  + ((h & u1) ? 16 : 0);
+                    out[b * 256 + g * 64 + l]      = d * s0 * float(v0) - dm * m0;
+                    out[b * 256 + g * 64 + 32 + l] = d * s1 * float(v1) - dm * m1;
+                }
+            }
+        }
+    } else if (qt == 2u) {
+        const auto* blks = reinterpret_cast<const RefQ6_K*>(w_base) + size_t(row) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float d = f16_to_f32_ref(blks[b].d);
+            for (int n = 0; n < 2; ++n) {
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const uint8_t ql0 = blks[b].ql[n * 64 + l], ql1 = blks[b].ql[n * 64 + 32 + l], qh = blks[b].qh[n * 32 + l];
+                    const int q1 = int((ql0 & 0xF) | (((qh >> 0) & 3) << 4)) - 32;
+                    const int q2 = int((ql1 & 0xF) | (((qh >> 2) & 3) << 4)) - 32;
+                    const int q3 = int((ql0 >> 4)  | (((qh >> 4) & 3) << 4)) - 32;
+                    const int q4 = int((ql1 >> 4)  | (((qh >> 6) & 3) << 4)) - 32;
+                    out[b * 256 + n * 128 + 0  + l] = d * float(blks[b].scales[n * 8 + is + 0]) * float(q1);
+                    out[b * 256 + n * 128 + 32 + l] = d * float(blks[b].scales[n * 8 + is + 2]) * float(q2);
+                    out[b * 256 + n * 128 + 64 + l] = d * float(blks[b].scales[n * 8 + is + 4]) * float(q3);
+                    out[b * 256 + n * 128 + 96 + l] = d * float(blks[b].scales[n * 8 + is + 6]) * float(q4);
+                }
+            }
+        }
+    } else if (qt == 3u) {
+        const auto* blks = reinterpret_cast<const RefQ8_0*>(w_base) + size_t(row) * (K >> 5);
+        for (uint32_t b = 0; b < (K >> 5); ++b) {
+            const float d = f16_to_f32_ref(blks[b].d);
+            for (int l = 0; l < 32; ++l) out[b * 32 + l] = d * float(blks[b].qs[l]);
+        }
+    } else {
+        const auto* blks = reinterpret_cast<const RefQ3_K*>(w_base) + size_t(row) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float d = f16_to_f32_ref(blks[b].d);
+            uint32_t aux[4] = {};
+            std::memcpy(aux, blks[b].scales, 12);
+            const uint32_t km0 = 0x0F0F0F0Fu, km1 = 0x03030303u;
+            const uint32_t tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & km0) | (((tmp >> 4) & km1) << 4);
+            aux[3] = ((aux[1] >> 4) & km0) | (((tmp >> 6) & km1) << 4);
+            aux[0] = (aux[0] & km0)        | (((tmp >> 0) & km1) << 4);
+            aux[1] = (aux[1] & km0)        | (((tmp >> 2) & km1) << 4);
+            int8_t sc[16];
+            std::memcpy(sc, aux, 16);
+            uint8_t m = 1;
+            int is = 0;
+            for (int n = 0; n < 2; ++n) {
+                int shift = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const float dl0 = d * float(sc[is++] - 32);
+                    for (int l = 0; l < 16; ++l) {
+                        const int qv = int((blks[b].qs[n * 32 + l] >> shift) & 3) - ((blks[b].hmask[l] & m) ? 0 : 4);
+                        out[b * 256 + n * 128 + j * 32 + l] = dl0 * float(qv);
+                    }
+                    const float dl1 = d * float(sc[is++] - 32);
+                    for (int l = 0; l < 16; ++l) {
+                        const int qv = int((blks[b].qs[n * 32 + 16 + l] >> shift) & 3) - ((blks[b].hmask[16 + l] & m) ? 0 : 4);
+                        out[b * 256 + n * 128 + j * 32 + 16 + l] = dl1 * float(qv);
+                    }
+                    shift += 2;
+                    m <<= 1;
+                }
+            }
+        }
+    }
+}
+
+void test_vk_round2_parity() {
+    std::printf("[test] 9. Vulkan Round-2 GPU shader parity & throughput verification...\n");
+    strix::VkRuntime rt;
+    std::string err;
+    int chosen_ord = 0;
+    if (const char* env = std::getenv("STRIX_TEST_VK_ORDINAL")) chosen_ord = std::atoi(env);
+    if (!rt.init(chosen_ord, &err)) {
+        std::printf("[SKIP] Vulkan init unavailable (%s)\n", err.c_str());
+        return;
+    }
+    const auto& caps = rt.caps();
+    const std::string sdir = STRIX_DEFAULT_SHADER_DIR;
+    std::printf("       GPU[%d]: %s (LDS=%u B, dp4a=%d, coop_f16=%d, sg=%u..%u)\n",
+                chosen_ord, caps.device_name.c_str(), caps.max_compute_shared_memory,
+                caps.has_dp4a ? 1 : 0, caps.has_coop_matrix_f16 ? 1 : 0,
+                caps.min_subgroup_size, caps.max_subgroup_size);
+
+    const uint32_t sg = caps.has_subgroup_size_ctrl ? 32u : 0u;
+    VkCommandBuffer cb = rt.alloc_command_buffer();
+    strix::VkMegaArena arena;
+    arena.init(&rt, 64ULL * 1024ULL * 1024ULL, /*host_cached=*/true, /*device_only=*/false);
+    TestRng rng{909};
+
+    auto p_q8   = rt.create_pipeline_from_file(sdir + "/quantize_q8_1.spv", sizeof(TestPcQuantQ8), sg, {}, &err);
+    auto p_hc   = rt.create_pipeline_from_file(sdir + "/hc_mix.spv", sizeof(TestPcHcMix), sg, {}, &err);
+    auto p_gconv= rt.create_pipeline_from_file(sdir + "/gdn_conv_silu_l2.spv", sizeof(TestPcGdnConv), sg, {}, &err);
+    auto p_grec = rt.create_pipeline_from_file(sdir + "/gdn_recurrence_single.spv", sizeof(TestPcGdnRec), sg, {}, &err);
+    auto p_dfop = rt.create_pipeline_from_file(sdir + "/dflash_ops.spv", sizeof(strix::DFlashOpsPushConstants), sg, {}, &err);
+    auto p_dfat = rt.create_pipeline_from_file(sdir + "/dflash_gqa_attn.spv", sizeof(strix::DFlashAttnPushConstants), sg, {}, &err);
+    if (!p_q8.valid() || !p_hc.valid() || !p_gconv.valid() || !p_grec.valid() || !p_dfop.valid() || !p_dfat.valid()) {
+        std::printf("[SKIP] Shaders not found in %s (%s)\n", sdir.c_str(), err.c_str());
+        arena.destroy();
+        rt.free_command_buffer(cb);
+        return;
+    }
+
+    // 9a. hc_mix Mode 0 + Q8_1 and Mode 2 + Q8_1 exact bit parity vs quantize_q8_1
+    {
+        const uint32_t B = 4, HC = 4, D = 2048;
+        auto b_R   = arena.alloc(size_t(B) * HC * D * 4);
+        auto b_W   = arena.alloc(size_t(HC) * D * 4);
+        auto b_UP  = arena.alloc(size_t(B) * HC * D * 4);
+        auto b_XN  = arena.alloc(size_t(B) * HC * D * 4);
+        auto b_MX  = arena.alloc(size_t(B) * D * 4);
+        auto b_Q1  = arena.alloc(size_t(B) * HC * D);
+        auto b_DS1 = arena.alloc(size_t(B) * HC * (D >> 5) * 8);
+        auto b_Q2  = arena.alloc(size_t(B) * HC * D);
+        auto b_DS2 = arena.alloc(size_t(B) * HC * (D >> 5) * 8);
+        for (size_t i = 0; i < B * HC * D; ++i) {
+            static_cast<float*>(b_R.host_ptr)[i]  = rng.next_f32(-3.0f, 3.0f);
+            static_cast<float*>(b_UP.host_ptr)[i] = rng.next_f32(-2.0f, 2.0f);
+        }
+        for (size_t i = 0; i < HC * D; ++i) static_cast<float*>(b_W.host_ptr)[i] = rng.next_f32(0.5f, 1.5f);
+
+        rt.begin_cmd(cb, true);
+        TestPcHcMix pc0{b_R.bda, b_W.bda, b_XN.bda, b_Q1.bda, b_DS1.bda, 0u, D, HC, B, 1e-6f, 0u};
+        rt.cmd_dispatch(cb, p_hc, &pc0, sizeof(pc0), B * HC);
+        rt.cmd_barrier_compute(cb);
+        TestPcQuantQ8 pq0{b_XN.bda, b_Q2.bda, b_DS2.bda, D, B * HC};
+        rt.cmd_dispatch(cb, p_q8, &pq0, sizeof(pq0), ((B * HC * (D >> 5)) + 31u) >> 5);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+        EXPECT_TRUE(std::memcmp(b_Q1.host_ptr, b_Q2.host_ptr, size_t(B) * HC * D) == 0, "hc_mix Mode 0 fused Q8_1 q bit-exact");
+        for (uint32_t i = 0; i < B * HC * (D >> 5) * 2u; ++i) {
+            const float v1 = static_cast<const float*>(b_DS1.host_ptr)[i];
+            const float v2 = static_cast<const float*>(b_DS2.host_ptr)[i];
+            EXPECT_NEAR(v1, v2, 1e-5f * std::max(1.0f, std::fabs(v2)), "hc_mix Mode 0 fused Q8_1 ds parity");
+        }
+
+        rt.begin_cmd(cb, true);
+        TestPcHcMix pc2{b_XN.bda, b_UP.bda, b_MX.bda, b_Q1.bda, b_DS1.bda, 2u, D, HC, B, 0.0f, 0u};
+        rt.cmd_dispatch(cb, p_hc, &pc2, sizeof(pc2), (B * D + 255u) >> 8);
+        rt.cmd_barrier_compute(cb);
+        TestPcQuantQ8 pq2{b_MX.bda, b_Q2.bda, b_DS2.bda, D, B};
+        rt.cmd_dispatch(cb, p_q8, &pq2, sizeof(pq2), ((B * (D >> 5)) + 31u) >> 5);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+        EXPECT_TRUE(std::memcmp(b_Q1.host_ptr, b_Q2.host_ptr, size_t(B) * D) == 0, "hc_mix Mode 2 fused Q8_1 q bit-exact");
+        for (uint32_t i = 0; i < B * (D >> 5) * 2u; ++i) {
+            const float v1 = static_cast<const float*>(b_DS1.host_ptr)[i];
+            const float v2 = static_cast<const float*>(b_DS2.host_ptr)[i];
+            EXPECT_NEAR(v1, v2, 1e-5f * std::max(1.0f, std::fabs(v2)), "hc_mix Mode 2 fused Q8_1 ds parity");
+        }
+    }
+
+    // 9b. gdn_conv_silu_l2 Mode 2 (B=1 fused) vs Mode 0 + Mode 1, and gdn_recurrence_single Mode 1 fused Q8_1
+    {
+        auto b_qkvz = arena.alloc(12288 * 4);
+        auto b_cw   = arena.alloc(8192 * 4 * 4);
+        auto b_st0  = arena.alloc(3 * 8192 * 4);
+        auto b_st1  = arena.alloc(3 * 8192 * 4);
+        auto b_co0  = arena.alloc(8192 * 4);
+        auto b_co1  = arena.alloc(8192 * 4);
+        auto b_ba0  = arena.alloc(64 * 4);
+        auto b_ba1  = arena.alloc(64 * 4);
+        auto b_sa   = arena.alloc(32 * 4);
+        auto b_dt   = arena.alloc(32 * 4);
+        for (size_t i = 0; i < 12288; ++i) static_cast<float*>(b_qkvz.host_ptr)[i] = rng.next_f32(-1.5f, 1.5f);
+        for (size_t i = 0; i < 8192 * 4; ++i) static_cast<float*>(b_cw.host_ptr)[i] = rng.next_f32(-0.5f, 0.5f);
+        for (size_t i = 0; i < 3 * 8192; ++i) {
+            const float v = rng.next_f32(-1.0f, 1.0f);
+            static_cast<float*>(b_st0.host_ptr)[i] = v;
+            static_cast<float*>(b_st1.host_ptr)[i] = v;
+        }
+        for (size_t i = 0; i < 64; ++i) {
+            const float v = rng.next_f32(-1.0f, 1.0f);
+            static_cast<float*>(b_ba0.host_ptr)[i] = v;
+            static_cast<float*>(b_ba1.host_ptr)[i] = v;
+        }
+        for (size_t i = 0; i < 32; ++i) {
+            static_cast<float*>(b_sa.host_ptr)[i] = rng.next_f32(-2.0f, -0.1f);
+            static_cast<float*>(b_dt.host_ptr)[i] = rng.next_f32(-1.0f, 1.0f);
+        }
+
+        rt.begin_cmd(cb, true);
+        TestPcGdnConv pc0{b_qkvz.bda, b_cw.bda, b_st0.bda, b_co0.bda, b_ba0.bda, b_sa.bda, b_dt.bda, 0ul, 0ul, 0u, 1u, 1u, 1e-6f};
+        rt.cmd_dispatch(cb, p_gconv, &pc0, sizeof(pc0), (8192u + 255u) >> 8);
+        rt.cmd_barrier_compute(cb);
+        pc0.mode = 1u;
+        rt.cmd_dispatch(cb, p_gconv, &pc0, sizeof(pc0), (33u + 7u) >> 3);
+
+        TestPcGdnConv pc2{b_qkvz.bda, b_cw.bda, b_st1.bda, b_co1.bda, b_ba1.bda, b_sa.bda, b_dt.bda, 0ul, 0ul, 2u, 1u, 1u, 1e-6f};
+        rt.cmd_dispatch(cb, p_gconv, &pc2, sizeof(pc2), 9u);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        for (uint32_t i = 0; i < 8192; ++i) {
+            EXPECT_NEAR(static_cast<float*>(b_co1.host_ptr)[i], static_cast<float*>(b_co0.host_ptr)[i], 1e-6f, "gdn_conv Mode2 conv_out");
+        }
+        for (uint32_t i = 0; i < 64; ++i) {
+            EXPECT_NEAR(static_cast<float*>(b_ba1.host_ptr)[i], static_cast<float*>(b_ba0.host_ptr)[i], 1e-6f, "gdn_conv Mode2 ba");
+        }
+        EXPECT_TRUE(std::memcmp(b_st0.host_ptr, b_st1.host_ptr, 3 * 8192 * 4) == 0, "gdn_conv Mode2 conv_state exact");
+
+        // gdn_recurrence_single Mode 1 + Q8_1
+        auto b_y    = arena.alloc(4096 * 4);
+        auto b_sn   = arena.alloc(128 * 4);
+        auto b_gq1  = arena.alloc(4096);
+        auto b_gds1 = arena.alloc(128 * 8);
+        auto b_gq2  = arena.alloc(4096);
+        auto b_gds2 = arena.alloc(128 * 8);
+        for (size_t i = 0; i < 4096; ++i) static_cast<float*>(b_y.host_ptr)[i] = rng.next_f32(-2.0f, 2.0f);
+        for (size_t i = 0; i < 128; ++i)  static_cast<float*>(b_sn.host_ptr)[i] = rng.next_f32(0.5f, 1.5f);
+
+        rt.begin_cmd(cb, true);
+        TestPcGdnRec pr{b_gq1.bda, b_gds1.bda, 0ul, b_y.bda, b_qkvz.bda, b_sn.bda, 1u, 1u, 0u, 1e-6f};
+        rt.cmd_dispatch(cb, p_grec, &pr, sizeof(pr), 32u >> 2);
+        rt.cmd_barrier_compute(cb);
+        TestPcQuantQ8 pqy{b_y.bda, b_gq2.bda, b_gds2.bda, 4096u, 1u};
+        rt.cmd_dispatch(cb, p_q8, &pqy, sizeof(pqy), 128u >> 5);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+        EXPECT_TRUE(std::memcmp(b_gq1.host_ptr, b_gq2.host_ptr, 4096) == 0, "gdn_rec Mode 1 fused Q8_1 q bit-exact");
+        for (uint32_t i = 0; i < 128u * 2u; ++i) {
+            const float v1 = static_cast<const float*>(b_gds1.host_ptr)[i];
+            const float v2 = static_cast<const float*>(b_gds2.host_ptr)[i];
+            EXPECT_NEAR(v1, v2, 1e-5f * std::max(1.0f, std::fabs(v2)), "gdn_rec Mode 1 fused Q8_1 ds parity");
+        }
+    }
+
+    // 9c. RDNA2 DP4A MoE Prefill (_nocoop.spv) parity across Q4_K, Q5_K, Q6_K, Q8_0, Q3_K
+    if (caps.has_dp4a) {
+        const uint32_t B = 40, K_gu = 512, N_gu = 128, K_dn = 256, N_dn = 128;
+        auto b_x    = arena.alloc(B * K_gu * 4);
+        auto b_xq   = arena.alloc(B * K_gu);
+        auto b_xds  = arena.alloc(B * (K_gu >> 5) * 8);
+        auto b_ge   = arena.alloc(64);
+        auto b_gs   = arena.alloc(64);
+        auto b_gc   = arena.alloc(64);
+        auto b_sp   = arena.alloc(B * 4);
+        auto b_st   = arena.alloc(B * 4);
+        for (size_t i = 0; i < B * K_gu; ++i) static_cast<float*>(b_x.host_ptr)[i] = rng.next_f32(-1.0f, 1.0f);
+        static_cast<uint32_t*>(b_ge.host_ptr)[0] = 0u;
+        static_cast<uint32_t*>(b_gs.host_ptr)[0] = 0u;
+        static_cast<uint32_t*>(b_gc.host_ptr)[0] = B;
+        for (uint32_t i = 0; i < B; ++i) {
+            static_cast<uint32_t*>(b_sp.host_ptr)[i] = i;
+            static_cast<uint32_t*>(b_st.host_ptr)[i] = i;
+        }
+        rt.begin_cmd(cb, true);
+        TestPcQuantQ8 pq{b_x.bda, b_xq.bda, b_xds.bda, K_gu, B};
+        rt.cmd_dispatch(cb, p_q8, &pq, sizeof(pq), ((B * (K_gu >> 5)) + 31u) >> 5);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        for (uint32_t qt = 0u; qt < 5u; ++qt) {
+            auto p_gu_m1 = rt.create_pipeline_from_file(sdir + "/moe_fused_gate_up_swiglu_nocoop.spv", sizeof(TestPcMoeGU), sg,
+                                                        {{0, qt}, {1, qt}, {2, 1u}, {3, 8u}, {4, 1u}}, &err);
+            auto p_gu_m6 = rt.create_pipeline_from_file(sdir + "/moe_fused_gate_up_swiglu_nocoop.spv", sizeof(TestPcMoeGU), sg,
+                                                        {{0, qt}, {1, qt}, {2, 6u}, {3, 8u}, {4, 1u}}, &err);
+            auto p_gu_m8 = rt.create_pipeline_from_file(sdir + "/moe_fused_gate_up_swiglu_nocoop.spv", sizeof(TestPcMoeGU), sg,
+                                                        {{0, qt}, {1, qt}, {2, 8u}, {3, 1u}, {4, 1u}}, &err);
+            auto p_gu_m9 = rt.create_pipeline_from_file(sdir + "/moe_fused_gate_up_swiglu_nocoop.spv", sizeof(TestPcMoeGU), sg,
+                                                        {{0, qt}, {1, qt}, {2, 9u}, {3, 1u}, {4, 1u}}, &err);
+            auto p_dn_m1 = rt.create_pipeline_from_file(sdir + "/moe_fused_down_combine_nocoop.spv", sizeof(TestPcMoeDn), sg,
+                                                        {{0, qt}, {1, 1u}, {2, 8u}, {3, 3u}, {4, 1u}}, &err);
+            auto p_dn_m4 = rt.create_pipeline_from_file(sdir + "/moe_fused_down_combine_nocoop.spv", sizeof(TestPcMoeDn), sg,
+                                                        {{0, qt}, {1, 4u}, {2, 1u}, {3, 3u}, {4, 1u}}, &err);
+            EXPECT_TRUE(p_gu_m1.valid() && p_gu_m6.valid() && p_gu_m8.valid() && p_gu_m9.valid() && p_dn_m1.valid() && p_dn_m4.valid(),
+                        "nocoop DP4A MoE prefill pipelines load");
+
+            const size_t row_b_gu = (qt == 0u) ? (K_gu >> 8) * 144u : (qt == 1u) ? (K_gu >> 8) * 176u :
+                                    (qt == 2u) ? (K_gu >> 8) * 210u : (qt == 3u) ? (K_gu >> 5) * 34u : (K_gu >> 8) * 110u;
+            const size_t row_b_dn = (qt == 0u) ? (K_dn >> 8) * 144u : (qt == 1u) ? (K_dn >> 8) * 176u :
+                                    (qt == 2u) ? (K_dn >> 8) * 210u : (qt == 3u) ? (K_dn >> 5) * 34u : (K_dn >> 8) * 110u;
+            auto b_wg = arena.alloc(N_gu * row_b_gu);
+            auto b_wu = arena.alloc(N_gu * row_b_gu);
+            auto b_wd = arena.alloc(N_dn * row_b_dn);
+            auto fill_w = [&](void* ptr, uint32_t Nr, uint32_t Kr) {
+                if (qt == 0u) { std::vector<RefQ4_K> t; fill_q4_k_mat(rng, t, Nr, Kr); std::memcpy(ptr, t.data(), t.size() * sizeof(RefQ4_K)); }
+                else if (qt == 1u) { std::vector<RefQ5_K> t; fill_q5_k_mat(rng, t, Nr, Kr); std::memcpy(ptr, t.data(), t.size() * sizeof(RefQ5_K)); }
+                else if (qt == 2u) { std::vector<RefQ6_K> t; fill_q6_k_mat(rng, t, Nr, Kr); std::memcpy(ptr, t.data(), t.size() * sizeof(RefQ6_K)); }
+                else if (qt == 3u) { std::vector<RefQ8_0> t; fill_q8_0_mat(rng, t, Nr, Kr); std::memcpy(ptr, t.data(), t.size() * sizeof(RefQ8_0)); }
+                else { std::vector<RefQ3_K> t; fill_q3_k_mat(rng, t, Nr, Kr); std::memcpy(ptr, t.data(), t.size() * sizeof(RefQ3_K)); }
+            };
+            fill_w(b_wg.host_ptr, N_gu, K_gu);
+            fill_w(b_wu.host_ptr, N_gu, K_gu);
+            fill_w(b_wd.host_ptr, N_dn, K_dn);
+
+            auto b_ref_f32= arena.alloc(B * N_gu * 4);
+            auto b_ref_q  = arena.alloc(B * N_gu);
+            auto b_ref_ds = arena.alloc(B * (N_gu >> 5) * 8);
+            auto b_m8_q   = arena.alloc(B * N_gu);
+            auto b_m8_ds  = arena.alloc(B * (N_gu >> 5) * 8);
+            auto b_m9_f32 = arena.alloc(B * N_gu * 4);
+            auto b_m9_q   = arena.alloc(B * N_gu);
+            auto b_m9_ds  = arena.alloc(B * (N_gu >> 5) * 8);
+            auto b_dn_ref = arena.alloc(B * N_dn * 4);
+            auto b_dn_m4  = arena.alloc(B * N_dn * 4);
+
+            rt.begin_cmd(cb, true);
+            TestPcMoeGU pgu{b_wg.bda, b_wu.bda, b_xq.bda, b_xds.bda, b_ref_f32.bda,
+                            b_ge.bda, b_gs.bda, b_gc.bda, b_sp.bda, b_st.bda, 0ul, 0ul,
+                            K_gu, N_gu, B, 0u, 0ul, 0ul};
+            rt.cmd_dispatch(cb, p_gu_m1, &pgu, sizeof(pgu), (N_gu + 3u) >> 2, 1u, 1u);
+            pgu.out = b_ref_q.bda; pgu.out_ds = b_ref_ds.bda;
+            rt.cmd_dispatch(cb, p_gu_m6, &pgu, sizeof(pgu), N_gu >> 5, 1u, 1u);
+            pgu.out = b_m8_q.bda; pgu.out_ds = b_m8_ds.bda;
+            rt.cmd_dispatch(cb, p_gu_m8, &pgu, sizeof(pgu), (N_gu + 63u) >> 6, 1u, 1u);
+            pgu.out = b_m9_q.bda; pgu.out_ds = b_m9_ds.bda;
+            rt.cmd_dispatch(cb, p_gu_m9, &pgu, sizeof(pgu), (N_gu + 63u) >> 6, (B + 31u) >> 5, 1u);
+            pgu.out = b_m9_f32.bda; pgu.out_ds = 0ul;
+            rt.cmd_dispatch(cb, p_gu_m9, &pgu, sizeof(pgu), (N_gu + 63u) >> 6, (B + 31u) >> 5, 1u);
+            rt.cmd_barrier_compute(cb);
+
+            TestPcMoeDn pdn{b_wd.bda, b_xq.bda, 0ul, b_dn_ref.bda,
+                            b_ge.bda, b_gs.bda, b_gc.bda, b_sp.bda, 0ul, 0ul, b_xds.bda, 0ul,
+                            K_dn, N_dn, B, 0u};
+            rt.cmd_dispatch(cb, p_dn_m1, &pdn, sizeof(pdn), (N_dn + 3u) >> 2, 1u, 1u);
+            pdn.out = b_dn_m4.bda;
+            rt.cmd_dispatch(cb, p_dn_m4, &pdn, sizeof(pdn), (N_dn + 63u) >> 6, 1u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const float* f32_ref = static_cast<const float*>(b_ref_f32.host_ptr);
+            const float* f32_m9  = static_cast<const float*>(b_m9_f32.host_ptr);
+            float max_gu_diff = 0.0f;
+            for (uint32_t i = 0; i < B * N_gu; ++i) {
+                max_gu_diff = std::max(max_gu_diff, std::fabs(f32_m9[i] - f32_ref[i]) / std::max(1.0f, std::fabs(f32_ref[i])));
+            }
+            const float* dn_ref = static_cast<const float*>(b_dn_ref.host_ptr);
+            const float* dn_m4  = static_cast<const float*>(b_dn_m4.host_ptr);
+            float max_dn_diff = 0.0f;
+            for (uint32_t i = 0; i < B * N_dn; ++i) {
+                max_dn_diff = std::max(max_dn_diff, std::fabs(dn_m4[i] - dn_ref[i]) / std::max(1.0f, std::fabs(dn_ref[i])));
+            }
+            const int8_t* q_ref = static_cast<const int8_t*>(b_ref_q.host_ptr);
+            const int8_t* q_m8  = static_cast<const int8_t*>(b_m8_q.host_ptr);
+            const int8_t* q_m9  = static_cast<const int8_t*>(b_m9_q.host_ptr);
+            int max_q_diff = 0;
+            for (uint32_t i = 0; i < B * N_gu; ++i) {
+                max_q_diff = std::max(max_q_diff, std::max(std::abs(int(q_m8[i]) - int(q_ref[i])), std::abs(int(q_m9[i]) - int(q_ref[i]))));
+            }
+            std::printf("       nocoop DP4A MoE qt=%u: max_gu_rel=%.2e max_dn_rel=%.2e max_q8_lsb=%d\n",
+                        qt, max_gu_diff, max_dn_diff, max_q_diff);
+            EXPECT_TRUE(max_gu_diff <= 1e-3f, "nocoop MoE GateUp F32 parity");
+            EXPECT_TRUE(max_dn_diff <= 1e-4f, "nocoop MoE Down F32 parity");
+            EXPECT_TRUE(max_q_diff <= 1, "nocoop MoE GateUp Q8_1 within 1 ULP");
+
+            rt.destroy_pipeline(p_gu_m1);
+            rt.destroy_pipeline(p_gu_m6);
+            rt.destroy_pipeline(p_gu_m8);
+            rt.destroy_pipeline(p_gu_m9);
+            rt.destroy_pipeline(p_dn_m1);
+            rt.destroy_pipeline(p_dn_m4);
+        }
+
+        // Benchmark nocoop DP4A MoE prefill (cnt=64 expert, K=2048, N=512) MODE 8 vs MODE 6
+        {
+            const uint32_t MB = 64, MK = 2048, MN = 512;
+            auto mxq = arena.alloc(MB * MK), mxds = arena.alloc(MB * (MK >> 5) * 8);
+            auto mwg = arena.alloc(MN * (MK >> 8) * 144u), mwu = arena.alloc(MN * (MK >> 8) * 144u);
+            auto moq = arena.alloc(MB * MN), mods = arena.alloc(MB * (MN >> 5) * 8);
+            auto mge = arena.alloc(64), mgs = arena.alloc(64), mgc = arena.alloc(64), msp = arena.alloc(MB * 4), mst = arena.alloc(MB * 4);
+            std::memset(mxq.host_ptr, 0, mxq.size); std::memset(mxds.host_ptr, 0, mxds.size);
+            std::memset(mwg.host_ptr, 0, mwg.size); std::memset(mwu.host_ptr, 0, mwu.size);
+            static_cast<uint32_t*>(mge.host_ptr)[0] = 0u; static_cast<uint32_t*>(mgs.host_ptr)[0] = 0u;
+            static_cast<uint32_t*>(mgc.host_ptr)[0] = MB;
+            for (uint32_t i = 0; i < MB; ++i) { static_cast<uint32_t*>(msp.host_ptr)[i] = i; static_cast<uint32_t*>(mst.host_ptr)[i] = i; }
+            auto pm6 = rt.create_pipeline_from_file(sdir + "/moe_fused_gate_up_swiglu_nocoop.spv", sizeof(TestPcMoeGU), sg,
+                                                    {{0, 0u}, {1, 0u}, {2, 6u}, {3, 8u}, {4, 1u}}, &err);
+            auto pm8 = rt.create_pipeline_from_file(sdir + "/moe_fused_gate_up_swiglu_nocoop.spv", sizeof(TestPcMoeGU), sg,
+                                                    {{0, 0u}, {1, 0u}, {2, 8u}, {3, 1u}, {4, 1u}}, &err);
+            TestPcMoeGU pc{mwg.bda, mwu.bda, mxq.bda, mxds.bda, moq.bda,
+                           mge.bda, mgs.bda, mgc.bda, msp.bda, mst.bda, 0ul, 0ul,
+                           MK, MN, MB, 0u, mods.bda, 0ul};
+            double ms6 = 0.0, ms8 = 0.0;
+            for (int it = 0; it < 3; ++it) {
+                rt.begin_cmd(cb, true); rt.cmd_dispatch(cb, pm6, &pc, sizeof(pc), MN >> 5, 1u, 1u); rt.cmd_barrier_host_read(cb); rt.end_cmd(cb);
+                ms6 = rt.submit_and_wait(cb);
+                rt.begin_cmd(cb, true); rt.cmd_dispatch(cb, pm8, &pc, sizeof(pc), (MN + 63u) >> 6, 1u, 1u); rt.cmd_barrier_host_read(cb); rt.end_cmd(cb);
+                ms8 = rt.submit_and_wait(cb);
+            }
+            std::printf("       nocoop DP4A MoE GateUp [cnt=64, 2048->512]: MODE6=%.3f ms vs MODE8=%.3f ms (%.2fx)\n",
+                        ms6, ms8, ms6 / std::max(ms8, 1e-6));
+            rt.destroy_pipeline(pm6);
+            rt.destroy_pipeline(pm8);
+        }
+    }
+
+    // 9d. RDNA 3.5 WMMA Q4_K / Q6_K / Q8_0 parity + throughput benchmark
+    if (caps.has_coop_matrix_f16) {
+        const uint32_t B = 64, K = 512, N = 256;
+        auto b_x = arena.alloc(B * K * 4);
+        auto b_y = arena.alloc(B * N * 4);
+        for (size_t i = 0; i < B * K; ++i) static_cast<float*>(b_x.host_ptr)[i] = rng.next_f32(-0.5f, 0.5f);
+
+        struct WmmaCase { uint32_t qt; const char* spv; size_t bytes; };
+        const WmmaCase cases[3] = {
+            {0u, "gemm_wmma_q4_k.spv", size_t(N) * (K >> 8) * 144u},
+            {2u, "gemm_wmma_q6_k.spv", size_t(N) * (K >> 8) * 210u},
+            {3u, "gemm_wmma_q8_0.spv", size_t(N) * (K >> 5) * 34u},
+        };
+        for (const auto& wc : cases) {
+            auto pipe = rt.create_pipeline_from_file(sdir + "/" + wc.spv, sizeof(TestPcGemmQ), sg, {}, &err);
+            EXPECT_TRUE(pipe.valid(), wc.spv);
+            auto b_w = arena.alloc(wc.bytes);
+            if (wc.qt == 0u) { std::vector<RefQ4_K> t; fill_q4_k_mat(rng, t, N, K); std::memcpy(b_w.host_ptr, t.data(), wc.bytes); }
+            else if (wc.qt == 2u) { std::vector<RefQ6_K> t; fill_q6_k_mat(rng, t, N, K); std::memcpy(b_w.host_ptr, t.data(), wc.bytes); }
+            else { std::vector<RefQ8_0> t; fill_q8_0_mat(rng, t, N, K); std::memcpy(b_w.host_ptr, t.data(), wc.bytes); }
+
+            rt.begin_cmd(cb, true);
+            TestPcGemmQ pc{b_w.bda, b_x.bda, 0ul, b_y.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, pipe, &pc, sizeof(pc), (B + 63u) >> 6, (N + 127u) >> 7, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            std::vector<float> wrow;
+            const float* xp = static_cast<const float*>(b_x.host_ptr);
+            const float* yp = static_cast<const float*>(b_y.host_ptr);
+            float max_rel = 0.0f;
+            float max_abs = 0.0f;
+            for (uint32_t r = 0; r < N; ++r) {
+                dequant_row_ref(wc.qt, static_cast<const uint8_t*>(b_w.host_ptr), r, K, wrow);
+                for (float& wv : wrow) wv = f16_to_f32_ref(f32_to_f16_rne_ref(wv));
+                for (uint32_t b = 0; b < B; b += 7u) {
+                    double ref = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        const float x16 = f16_to_f32_ref(f32_to_f16_rne_ref(xp[b * K + k]));
+                        ref += double(wrow[k]) * double(x16);
+                    }
+                    const float got_v = yp[b * N + r];
+                    const float err_v = std::fabs(got_v - float(ref));
+                    max_abs = std::max(max_abs, err_v);
+                    const float tol = 5e-3f * std::max(1.0f, std::fabs(float(ref)));
+                    max_rel = std::max(max_rel, err_v / std::max(1.0f, std::fabs(float(ref))));
+                    EXPECT_TRUE(err_v <= tol, wc.spv);
+                }
+            }
+            std::printf("       %s parity max_rel=%.5f max_abs=%.5f\n", wc.spv, max_rel, max_abs);
+            rt.destroy_pipeline(pipe);
+        }
+
+        // Quick Radeon 890M prefill throughput check (B=512, K=2048, N=4096)
+        const uint32_t PB = 512, PK = 2048, PN = 4096;
+        auto pb_x = arena.alloc(size_t(PB) * PK * 4);
+        auto pb_y = arena.alloc(size_t(PB) * PN * 4);
+        auto pb_w = arena.alloc(size_t(PN) * (PK >> 8) * 210u);
+        std::memset(pb_x.host_ptr, 0, pb_x.size);
+        std::memset(pb_w.host_ptr, 0, pb_w.size);
+        for (const auto& wc : cases) {
+            auto pipe = rt.create_pipeline_from_file(sdir + "/" + wc.spv, sizeof(TestPcGemmQ), sg, {}, &err);
+            TestPcGemmQ pc{pb_w.bda, pb_x.bda, 0ul, pb_y.bda, PK, PN, PB, 0u};
+            for (int it = 0; it < 2; ++it) {
+                rt.begin_cmd(cb, true);
+                rt.cmd_dispatch(cb, pipe, &pc, sizeof(pc), (PB + 63u) >> 6, (PN + 127u) >> 7, 1u);
+                rt.cmd_barrier_host_read(cb);
+                rt.end_cmd(cb);
+                double ms = rt.submit_and_wait(cb);
+                if (it == 1) {
+                    double tflops = (2.0 * PB * PK * PN) / (ms * 1e9);
+                    std::printf("       %s [512x2048x4096]: %.3f ms (%.2f TFLOPS)\n", wc.spv, ms, tflops);
+                }
+            }
+            rt.destroy_pipeline(pipe);
+        }
+    }
+
+    // 9e. DFlash2 ctrl_bda (Mode 2 RoPE + GQA Attention) & Mode 6 parallel Top-K
+    {
+        const uint32_t B = 7, V = 16384, K_top = 16;
+        auto b_ctrl = arena.alloc(sizeof(strix::DFlashControlBlock));
+        auto* ctrl = static_cast<strix::DFlashControlBlock*>(b_ctrl.host_ptr);
+        ctrl->start_pos = 123;
+        ctrl->kv_len    = 123;
+        ctrl->min_pos   = 100;
+        ctrl->max_pos   = 130;
+        ctrl->n_draft   = B;
+
+        // Mode 6 parallel Top-K (including exact ties)
+        auto b_logits = arena.alloc(size_t(B) * V * 4);
+        auto b_oids   = arena.alloc(B * K_top * 4);
+        auto b_ovals  = arena.alloc(B * K_top * 4);
+        float* lp = static_cast<float*>(b_logits.host_ptr);
+        for (size_t i = 0; i < size_t(B) * V; ++i) lp[i] = rng.next_f32(-20.0f, 20.0f);
+        lp[100] = 50.0f; lp[200] = 50.0f; lp[300] = 50.0f; // tie-break lowest index first
+
+        rt.begin_cmd(cb, true);
+        strix::DFlashOpsPushConstants pc_top{};
+        pc_top.a_addr = b_logits.bda;
+        pc_top.b_addr = b_oids.bda;
+        pc_top.c_addr = b_ovals.bda;
+        pc_top.ctrl_addr = b_ctrl.bda;
+        pc_top.mode = 6u;
+        pc_top.p0 = V;
+        pc_top.p1 = K_top;
+        rt.cmd_dispatch(cb, p_dfop, &pc_top, sizeof(pc_top), B);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        double topk_ms = rt.submit_and_wait(cb);
+        std::printf("       dflash_ops Mode 6 Top-16 [7x16384]: %.3f ms\n", topk_ms);
+
+        for (uint32_t b = 0; b < B; ++b) {
+            std::vector<std::pair<float, uint32_t>> items(V);
+            for (uint32_t v = 0; v < V; ++v) items[v] = {lp[size_t(b) * V + v], v};
+            std::partial_sort(items.begin(), items.begin() + K_top, items.end(),
+                              [](const auto& x, const auto& y) {
+                                  return (x.first > y.first) || (x.first == y.first && x.second < y.second);
+                              });
+            for (uint32_t k = 0; k < K_top; ++k) {
+                const uint32_t gid = static_cast<uint32_t*>(b_oids.host_ptr)[b * K_top + k];
+                const float gval   = static_cast<float*>(b_ovals.host_ptr)[b * K_top + k];
+                EXPECT_TRUE(gid == items[k].second && gval == items[k].first, "dflash_ops Mode 6 parallel Top-K exact");
+            }
+        }
+
+        // Mode 2 RoPE & GQA attention with ctrl_bda != 0 vs ctrl_bda == 0
+        const uint32_t H = 16, KVH = 2, BS = 8, RING = 2048;
+        auto b_q0  = arena.alloc(BS * H * 128 * 4);
+        auto b_q1  = arena.alloc(BS * H * 128 * 4);
+        auto b_qw  = arena.alloc(128 * 4);
+        auto b_kb  = arena.alloc(BS * KVH * 128 * 4);
+        auto b_vb  = arena.alloc(BS * KVH * 128 * 4);
+        auto b_kr  = arena.alloc(RING * KVH * 128 * 4);
+        auto b_vr  = arena.alloc(RING * KVH * 128 * 4);
+        auto b_o0  = arena.alloc(BS * H * 128 * 4);
+        auto b_o1  = arena.alloc(BS * H * 128 * 4);
+        for (size_t i = 0; i < BS * H * 128; ++i) {
+            const float v = rng.next_f32(-1.0f, 1.0f);
+            static_cast<float*>(b_q0.host_ptr)[i] = v;
+            static_cast<float*>(b_q1.host_ptr)[i] = v;
+        }
+        for (size_t i = 0; i < 128; ++i) static_cast<float*>(b_qw.host_ptr)[i] = rng.next_f32(0.5f, 1.5f);
+        for (size_t i = 0; i < BS * KVH * 128; ++i) {
+            static_cast<float*>(b_kb.host_ptr)[i] = rng.next_f32(-1.0f, 1.0f);
+            static_cast<float*>(b_vb.host_ptr)[i] = rng.next_f32(-1.0f, 1.0f);
+        }
+        for (size_t i = 0; i < RING * KVH * 128; ++i) {
+            static_cast<float*>(b_kr.host_ptr)[i] = rng.next_f32(-1.0f, 1.0f);
+            static_cast<float*>(b_vr.host_ptr)[i] = rng.next_f32(-1.0f, 1.0f);
+        }
+
+        ctrl->start_pos = 123;
+        ctrl->min_pos   = 0;
+        ctrl->max_pos   = 0;
+        rt.begin_cmd(cb, true);
+        strix::DFlashOpsPushConstants pr0{b_q0.bda, b_qw.bda, 0ul, 0ul, 0ul, 0ul, 2u, H, 123u, 0u, 1e7f, 0u};
+        strix::DFlashOpsPushConstants pr1{b_q1.bda, b_qw.bda, 0ul, 0ul, 0ul, b_ctrl.bda, 2u, H, 0u, 0u, 1e7f, 0u};
+        rt.cmd_dispatch(cb, p_dfop, &pr0, sizeof(pr0), H, BS);
+        rt.cmd_dispatch(cb, p_dfop, &pr1, sizeof(pr1), H, BS);
+        rt.cmd_barrier_compute(cb);
+
+        strix::DFlashAttnPushConstants pa0{b_q0.bda, b_kb.bda, b_vb.bda, b_kr.bda, b_vr.bda, b_o0.bda, 0ul,
+                                           H, KVH, 123u, BS, RING, 1u, 0.0883883476f, 0u};
+        strix::DFlashAttnPushConstants pa1{b_q1.bda, b_kb.bda, b_vb.bda, b_kr.bda, b_vr.bda, b_o1.bda, b_ctrl.bda,
+                                           H, KVH, 0u, BS, RING, 1u, 0.0883883476f, 0u};
+        rt.cmd_dispatch(cb, p_dfat, &pa0, sizeof(pa0), H, BS);
+        rt.cmd_dispatch(cb, p_dfat, &pa1, sizeof(pa1), H, BS);
+        rt.cmd_barrier_host_read(cb);
+        rt.end_cmd(cb);
+        rt.submit_and_wait(cb);
+
+        EXPECT_TRUE(std::memcmp(b_q0.host_ptr, b_q1.host_ptr, BS * H * 128 * 4) == 0, "dflash_ops Mode 2 ctrl_bda exact");
+        EXPECT_TRUE(std::memcmp(b_o0.host_ptr, b_o1.host_ptr, BS * H * 128 * 4) == 0, "dflash_gqa_attn ctrl_bda exact");
+    }
+
+    rt.destroy_pipeline(p_q8);
+    rt.destroy_pipeline(p_hc);
+    rt.destroy_pipeline(p_gconv);
+    rt.destroy_pipeline(p_grec);
+    rt.destroy_pipeline(p_dfop);
+    rt.destroy_pipeline(p_dfat);
+    arena.destroy();
+    rt.free_command_buffer(cb);
+}
+
+} // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    test_ple_q8_0();
+    test_ple_fp8_e4m3();
+    test_extract_embedding_row();
+    test_shortlist_q4_k();
+    test_csv_svd();
+    test_samplers();
+    test_tmac_2bit();
+    test_spin_pool_concurrency();
+    test_vk_round2_parity();
+
+    if (g_failures == 0) {
+        std::printf("[PASS] All strix::avx512 SIMD & StrixSpinPool parity tests passed!\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] %d SIMD parity test assertion(s) failed.\n", g_failures);
+    return 1;
+}

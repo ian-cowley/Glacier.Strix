@@ -7,11 +7,22 @@
 // Each block token b in [0..block_size-1] at sequence position (start_pos + b) attends to:
 //   - Past injected context KV in ring buffer: [max(0, pos_b - window + 1) .. start_pos - 1]
 //   - Current block K_blk/V_blk:               [0 .. b] (causal within block when causal=1, else [0..block_size-1])
-// Dispatch: gx = n_heads (16), gy = block_size (8), gz = 1, local_size_x = 128.
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+// Wave32 single-subgroup reduction (vec4 = 4 dims/lane for head_dim=128), 0 B LDS, 0 loop barriers.
+// Dispatch: gx = n_heads (16), gy = block_size (8), gz = 1, local_size_x = 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Read { float d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Write { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Read { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Write { vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DFlashCtrlBuf {
+    uint start_pos;
+    uint kv_len;
+    uint min_pos;
+    uint max_pos;
+    uint n_draft;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
 
 layout(push_constant) uniform PC {
     uint64_t q_addr;       // [block_size, n_heads, 128]
@@ -20,6 +31,7 @@ layout(push_constant) uniform PC {
     uint64_t k_ring_addr;  // [ring_len, n_kv_heads, 128]
     uint64_t v_ring_addr;  // [ring_len, n_kv_heads, 128]
     uint64_t out_addr;     // [block_size, n_heads, 128]
+    uint64_t ctrl_addr;    // optional DFlashControlBlock* (0 = use pc.start_pos)
     uint     n_heads;      // 16
     uint     n_kv_heads;   // 2
     uint     start_pos;    // committed context length (kv_len)
@@ -27,64 +39,65 @@ layout(push_constant) uniform PC {
     uint     ring_len;     // 2048
     uint     causal;       // 1
     float    scale;        // 1 / sqrt(128)
+    uint     _pad;
 } pc;
 
-shared float s_dot[4];
-
 void main() {
-    uint d = gl_LocalInvocationID.x; // 0..127
-    uint h = gl_WorkGroupID.x;       // 0..15
-    uint b = gl_WorkGroupID.y;       // 0..7
+    uint lane = gl_LocalInvocationID.x; // 0..31 (4 dims/lane = 128 dims)
+    uint h    = gl_WorkGroupID.x;       // 0..15
+    uint b    = gl_WorkGroupID.y;       // 0..7
     uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
 
-    uint q_off = (b * pc.n_heads + h) * 128u + d;
-    F32Read Q = F32Read(pc.q_addr);
-    float qv = Q.d[q_off];
+    uint q_off4 = (b * pc.n_heads + h) * 32u + lane;
+    Vec4Read Q = Vec4Read(pc.q_addr);
+    vec4 qv = Q.d[q_off4];
 
-    F32Read KR = F32Read(pc.k_ring_addr);
-    F32Read VR = F32Read(pc.v_ring_addr);
-    F32Read KB = F32Read(pc.k_blk_addr);
-    F32Read VB = F32Read(pc.v_blk_addr);
+    Vec4Read KR = Vec4Read(pc.k_ring_addr);
+    Vec4Read VR = Vec4Read(pc.v_ring_addr);
+    Vec4Read KB = Vec4Read(pc.k_blk_addr);
+    Vec4Read VB = Vec4Read(pc.v_blk_addr);
 
-    uint pos_b = pc.start_pos + b;
-    uint min_pos = (pos_b >= pc.ring_len) ? (pos_b - pc.ring_len + 1u) : 0u;
-    uint max_pos = (pc.causal != 0u) ? pos_b : (pc.start_pos + pc.block_size - 1u);
-
-    uint warp = d >> 5;
-    uint lane = d & 31u;
+    uint start_pos = pc.start_pos;
+    uint pos_b     = start_pos + b;
+    uint min_pos   = (pos_b >= pc.ring_len) ? (pos_b - pc.ring_len + 1u) : 0u;
+    uint max_pos   = (pc.causal != 0u) ? pos_b : (start_pos + pc.block_size - 1u);
+    if (pc.ctrl_addr != 0ul) {
+        DFlashCtrlBuf ctrl = DFlashCtrlBuf(pc.ctrl_addr);
+        start_pos = ctrl.start_pos;
+        pos_b     = start_pos + b;
+        uint win_min = (pos_b >= pc.ring_len) ? (pos_b - pc.ring_len + 1u) : 0u;
+        min_pos   = max(ctrl.min_pos, win_min);
+        uint c_max   = (pc.causal != 0u) ? pos_b : (start_pos + pc.block_size - 1u);
+        max_pos   = (ctrl.max_pos > 0u) ? min(c_max, ctrl.max_pos) : c_max;
+    }
 
     float m_max = -1e30;
     float l_sum = 0.0;
-    float acc   = 0.0;
+    vec4  acc   = vec4(0.0);
 
     for (uint p = min_pos; p <= max_pos; ++p) {
-        float kv, vv;
-        if (p < pc.start_pos) {
+        vec4 kv, vv;
+        if (p < start_pos) {
             uint slot = p % pc.ring_len;
-            uint off = (slot * pc.n_kv_heads + kv_h) * 128u + d;
-            kv = KR.d[off];
-            vv = VR.d[off];
+            uint off4 = (slot * pc.n_kv_heads + kv_h) * 32u + lane;
+            kv = KR.d[off4];
+            vv = VR.d[off4];
         } else {
-            uint j = p - pc.start_pos;
-            uint off = (j * pc.n_kv_heads + kv_h) * 128u + d;
-            kv = KB.d[off];
-            vv = VB.d[off];
+            uint j = p - start_pos;
+            uint off4 = (j * pc.n_kv_heads + kv_h) * 32u + lane;
+            kv = KB.d[off4];
+            vv = VB.d[off4];
         }
 
-        float sg = subgroupAdd(qv * kv);
-        if (lane == 0u) s_dot[warp] = sg;
-        barrier();
-        float score = (s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3]) * pc.scale;
-        barrier();
-
+        float score = subgroupAdd(dot(qv, kv)) * pc.scale;
         float m_new = max(m_max, score);
         float alpha = exp(m_max - m_new);
         float w     = exp(score - m_new);
-        acc   = acc * alpha + w * vv;
+        acc   = fma(vec4(w), vv, acc * alpha);
         l_sum = l_sum * alpha + w;
         m_max = m_new;
     }
 
-    F32Write OUT = F32Write(pc.out_addr);
-    OUT.d[q_off] = (l_sum > 0.0) ? (acc / l_sum) : 0.0;
+    Vec4Write OUT = Vec4Write(pc.out_addr);
+    OUT.d[q_off4] = (l_sum > 0.0) ? (acc / l_sum) : vec4(0.0);
 }

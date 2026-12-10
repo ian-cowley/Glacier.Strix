@@ -25,7 +25,7 @@ static void write_err(char* err_buf, size_t err_buf_len, const std::string& msg)
 
 extern "C" {
 
-void strix_default_load_params(strix_load_params_t* params) {
+STRIX_API void strix_default_load_params(strix_load_params_t* params) {
     if (!params) return;
     std::memset(params, 0, sizeof(*params));
     params->device_ordinal       = 0;
@@ -42,7 +42,7 @@ void strix_default_load_params(strix_load_params_t* params) {
     params->use_int8_kv          = 0;
 }
 
-void strix_default_gen_params(strix_gen_params_t* params) {
+STRIX_API void strix_default_gen_params(strix_gen_params_t* params) {
     if (!params) return;
     std::memset(params, 0, sizeof(*params));
     params->max_tokens      = 512;
@@ -53,7 +53,7 @@ void strix_default_gen_params(strix_gen_params_t* params) {
     params->enable_thinking = 0;
 }
 
-strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, size_t err_buf_len) {
+STRIX_API strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, size_t err_buf_len) {
     if (!params || !params->model_gguf_path || params->model_gguf_path[0] == '\0') {
         write_err(err_buf, err_buf_len, "strix_load: model_gguf_path is required.");
         return nullptr;
@@ -98,7 +98,7 @@ strix_engine_t* strix_load(const strix_load_params_t* params, char* err_buf, siz
     }
 }
 
-void strix_free(strix_engine_t* engine) {
+STRIX_API void strix_free(strix_engine_t* engine) {
     if (!engine) return;
     try {
         engine->impl.runner.destroy();
@@ -107,13 +107,13 @@ void strix_free(strix_engine_t* engine) {
     delete engine;
 }
 
-void strix_reset(strix_engine_t* engine) {
+STRIX_API void strix_reset(strix_engine_t* engine) {
     if (!engine) return;
     engine->impl.runner.reset();
     engine->impl.speculator.reset_stats();
 }
 
-int32_t strix_prefill(strix_engine_t* engine,
+STRIX_API int32_t strix_prefill(strix_engine_t* engine,
                       const int32_t* tokens,
                       int32_t n_tokens,
                       int32_t start_pos,
@@ -127,7 +127,7 @@ int32_t strix_prefill(strix_engine_t* engine,
     }
 }
 
-int32_t strix_step(strix_engine_t* engine,
+STRIX_API int32_t strix_step(strix_engine_t* engine,
                    int32_t token_id,
                    int32_t pos,
                    const strix_gen_params_t* gen_params,
@@ -170,7 +170,7 @@ int32_t strix_step(strix_engine_t* engine,
     }
 }
 
-int32_t strix_generate(strix_engine_t* engine,
+STRIX_API int32_t strix_generate(strix_engine_t* engine,
                        const int32_t* prompt_tokens,
                        int32_t n_prompt,
                        const strix_gen_params_t* gen_params,
@@ -191,17 +191,17 @@ int32_t strix_generate(strix_engine_t* engine,
     }
 }
 
-int32_t strix_vocab_size(const strix_engine_t* engine) {
+STRIX_API int32_t strix_vocab_size(const strix_engine_t* engine) {
     if (!engine) return 0;
     return engine->impl.runner.config().vocab_size;
 }
 
-int32_t strix_eos_token(const strix_engine_t* engine) {
+STRIX_API int32_t strix_eos_token(const strix_engine_t* engine) {
     if (!engine) return 248046;
     return engine->impl.runner.tokenizer().eos_id();
 }
 
-int32_t strix_encode(const strix_engine_t* engine,
+STRIX_API int32_t strix_encode(const strix_engine_t* engine,
                      const char* utf8_text,
                      int32_t parse_special,
                      int32_t* out_ids,
@@ -219,7 +219,7 @@ int32_t strix_encode(const strix_engine_t* engine,
     }
 }
 
-int32_t strix_decode(const strix_engine_t* engine,
+STRIX_API int32_t strix_decode(const strix_engine_t* engine,
                      const int32_t* ids,
                      int32_t n_ids,
                      char* out_utf8,

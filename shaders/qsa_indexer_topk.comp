@@ -50,7 +50,10 @@ layout(push_constant) uniform PC {
 
 shared uint sRedU[4];
 shared uint sWriteCursor;
-shared float sIQ[16 * 4 * 128]; // 32 KB LDS for up to 16 query rows x 4 heads x 128 dims
+// Stage 32 key blocks in LDS ONLY when QSA_ROWS == 16u (8,192 B, fits RDNA2 32 KiB LDS!).
+// QSA_ROWS == 1u and 8u keep queries in registers with 0 B query/key LDS.
+shared uint sKP_x[(QSA_ROWS == 16u) ? 32u : 1u][32];
+shared uint sKP_y[(QSA_ROWS == 16u) ? 32u : 1u][32];
 
 bool isTreeMode() {
     if ((pc.flags & 2u) != 0u || pc.ctrl_addr == 0ul) return false;
@@ -103,6 +106,73 @@ vec4 loadF16x4(U16Buf B, uint baseIdx) {
     );
 }
 
+vec4 computeTreePooledKey(uint tok, uint blk, uint basePos, uint lane) {
+    uint chain[8];
+    uint chainLen;
+    buildTreeChain(tok, chain, chainLen);
+    uint p0 = blk * 4u;
+    uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
+    uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
+    uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
+    uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
+
+    U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
+    vec4 avg = 0.25 * (
+        loadF16x4(KRC, c0 * 128u + lane * 4u) +
+        loadF16x4(KRC, c1 * 128u + lane * 4u) +
+        loadF16x4(KRC, c2 * 128u + lane * 4u) +
+        loadF16x4(KRC, c3 * 128u + lane * 4u)
+    );
+    float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
+    vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
+    vec4 v = avg * invRms * wn;
+
+    vec4 partner = subgroupShuffle(v, lane ^ 8u);
+    if (lane < 16u) {
+        uint pairBase = (lane & 7u) * 4u;
+        bool isHi = (lane >= 8u);
+        vec4 vRot;
+        for (uint j = 0u; j < 4u; j++) {
+            float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
+            float ct = cos(theta);
+            float st = sin(theta);
+            float x0 = isHi ? partner[j] : v[j];
+            float x1 = isHi ? v[j] : partner[j];
+            vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
+        }
+        v = vRot;
+    }
+    return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+}
+
+// 6+3 xor-reduce-scatter across 4 indexer heads (9 shuffles vs 20 for 4x subgroupAdd, bitwise exact!).
+// Result is valid on lane == 0.
+float score4Heads(vec4 q0, vec4 q1, vec4 q2, vec4 q3, vec4 kv, uint lane) {
+    float d0 = dot(q0, kv);
+    float d1 = dot(q1, kv);
+    float d2 = dot(q2, kv);
+    float d3 = dot(q3, kv);
+
+    bool hi16 = (lane & 16u) != 0u;
+    float p0 = subgroupShuffleXor(hi16 ? d0 : d2, 16u);
+    float p1 = subgroupShuffleXor(hi16 ? d1 : d3, 16u);
+    float a0 = (hi16 ? d2 : d0) + p0;
+    float a1 = (hi16 ? d3 : d1) + p1;
+
+    bool hi8 = (lane & 8u) != 0u;
+    float b = (hi8 ? a1 : a0) + subgroupShuffleXor(hi8 ? a0 : a1, 8u);
+
+    b += subgroupShuffleXor(b, 4u);
+    b += subgroupShuffleXor(b, 2u);
+    b += subgroupShuffleXor(b, 1u);
+
+    float r = max(0.0, b);
+    float r1 = subgroupShuffle(r, 8u);
+    float r2 = subgroupShuffle(r, 16u);
+    float r3 = subgroupShuffle(r, 24u);
+    return ((r + r1) + r2) + r3;
+}
+
 uint wgSumU(uint v, uint t) {
     uint s = subgroupAdd(v);
     if (gl_SubgroupInvocationID == 0u) sRedU[gl_SubgroupID] = s;
@@ -128,30 +198,38 @@ void main() {
         uint basePos = resolveBasePos();
         uint maxKvLen = 0u;
         uint qKvLen[16];
-        for (uint q = 0u; q < nQ; q++) {
-            uint bp;
-            uint kl = resolveKvLen(tokBase + q, tree, bp);
-            qKvLen[q] = kl;
-            if (kl > maxKvLen) maxKvLen = kl;
+        if (!tree) {
+            for (uint q = 0u; q < nQ; q++) {
+                qKvLen[q] = basePos + tokBase + q + 1u;
+            }
+            maxKvLen = basePos + tokBase + nQ;
+        } else {
+            for (uint q = 0u; q < nQ; q++) {
+                uint bp;
+                uint kl = resolveKvLen(tokBase + q, true, bp);
+                qKvLen[q] = kl;
+                if (kl > maxKvLen) maxKvLen = kl;
+            }
         }
         if (maxKvLen <= 2051u) return;
 
         uint maxComplete = maxKvLen >> 2;
-        uint blkStart = gl_WorkGroupID.x * (4u * BLKS_PER_SG) + gl_SubgroupID * BLKS_PER_SG;
+        uint sg = gl_SubgroupID;
         uint lane = gl_SubgroupInvocationID;
         uint nCommittedBlks = basePos >> 2;
 
-        F32Buf IQ = F32Buf(pc.idx_q_addr);
+        Vec4Buf IQ4 = Vec4Buf(pc.idx_q_addr);
         F32Buf SC = F32Buf(pc.scores_addr);
         Uvec2Buf KP2 = Uvec2Buf(pc.k_pool_addr);
 
         if (QSA_ROWS == 1u) {
+            uint blkStart = gl_WorkGroupID.x * (4u * BLKS_PER_SG) + sg * BLKS_PER_SG;
             if (blkStart >= maxComplete) return;
-            uint qBase0 = (tokBase * 4u + 0u) * 128u + lane * 4u;
-            vec4 iq0 = vec4(IQ.d[qBase0 + 0u], IQ.d[qBase0 + 1u], IQ.d[qBase0 + 2u], IQ.d[qBase0 + 3u]);
-            vec4 iq1 = vec4(IQ.d[qBase0 + 128u], IQ.d[qBase0 + 129u], IQ.d[qBase0 + 130u], IQ.d[qBase0 + 131u]);
-            vec4 iq2 = vec4(IQ.d[qBase0 + 256u], IQ.d[qBase0 + 257u], IQ.d[qBase0 + 258u], IQ.d[qBase0 + 259u]);
-            vec4 iq3 = vec4(IQ.d[qBase0 + 384u], IQ.d[qBase0 + 385u], IQ.d[qBase0 + 386u], IQ.d[qBase0 + 387u]);
+            uint qBase4 = tokBase * 128u + lane;
+            vec4 iq0 = IQ4.d[qBase4 + 0u];
+            vec4 iq1 = IQ4.d[qBase4 + 32u];
+            vec4 iq2 = IQ4.d[qBase4 + 64u];
+            vec4 iq3 = IQ4.d[qBase4 + 96u];
 
             uint blkEnd = min(blkStart + BLKS_PER_SG, maxComplete);
             for (uint blk = blkStart; blk < blkEnd; blk++) {
@@ -160,47 +238,9 @@ void main() {
                     uvec2 kp = KP2.d[blk * 32u + lane];
                     kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
                 } else {
-                    uint chain[8];
-                    uint chainLen;
-                    buildTreeChain(tokBase, chain, chainLen);
-                    uint p0 = blk * 4u;
-                    uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
-                    uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
-                    uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
-                    uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
-
-                    U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
-                    vec4 avg = 0.25 * (
-                        loadF16x4(KRC, c0 * 128u + lane * 4u) +
-                        loadF16x4(KRC, c1 * 128u + lane * 4u) +
-                        loadF16x4(KRC, c2 * 128u + lane * 4u) +
-                        loadF16x4(KRC, c3 * 128u + lane * 4u)
-                    );
-                    float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
-                    vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
-                    vec4 v = avg * invRms * wn;
-
-                    vec4 partner = subgroupShuffle(v, lane ^ 8u);
-                    if (lane < 16u) {
-                        uint pairBase = (lane & 7u) * 4u;
-                        bool isHi = (lane >= 8u);
-                        vec4 vRot;
-                        for (uint j = 0u; j < 4u; j++) {
-                            float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
-                            float ct = cos(theta);
-                            float st = sin(theta);
-                            float x0 = isHi ? partner[j] : v[j];
-                            float x1 = isHi ? v[j] : partner[j];
-                            vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
-                        }
-                        v = vRot;
-                    }
-                    kv = vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+                    kv = computeTreePooledKey(tokBase, blk, basePos, lane);
                 }
-                float totalScore = max(0.0, subgroupAdd(dot(iq0, kv)))
-                                 + max(0.0, subgroupAdd(dot(iq1, kv)))
-                                 + max(0.0, subgroupAdd(dot(iq2, kv)))
-                                 + max(0.0, subgroupAdd(dot(iq3, kv)));
+                float totalScore = score4Heads(iq0, iq1, iq2, iq3, kv, lane);
                 if (lane == 0u) {
                     SC.d[tokBase * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
                 }
@@ -208,86 +248,128 @@ void main() {
             return;
         }
 
-        // Multi-query tile (QSA_ROWS = 8 or 16): cooperatively load idx_q into LDS ONCE per WG!
-        uint totalQFloats = nQ * 512u;
-        uint qOffBase = tokBase * 512u;
-        for (uint idx = t; idx < totalQFloats; idx += 128u) {
-            sIQ[idx] = IQ.d[qOffBase + idx];
-        }
-        barrier();
+        if (QSA_ROWS == 16u) {
+            // Prefill mode (16 queries partitioned 4/subgroup in registers + 32-blk k_pool LDS tile):
+            // 64 VGPRs/thread for queries, ~8.2 KiB LDS (fits RDNA2 32 KiB!), 0 bank conflicts.
+            uint blkBase = gl_WorkGroupID.x * (4u * BLKS_PER_SG);
+            if (blkBase >= maxComplete) return;
 
+            uint sgQOff = sg * 4u;
+            uint qBaseSg = tokBase + sgQOff;
+            uint nQ_sg = (qBaseSg < pc.batch) ? min(4u, pc.batch - qBaseSg) : 0u;
+            vec4 qr0[4], qr1[4], qr2[4], qr3[4];
+            uint qKvLenSg[4];
+            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                if (q < nQ_sg) {
+                    uint qb4 = (qBaseSg + q) * 128u + lane;
+                    qr0[q] = IQ4.d[qb4 + 0u];
+                    qr1[q] = IQ4.d[qb4 + 32u];
+                    qr2[q] = IQ4.d[qb4 + 64u];
+                    qr3[q] = IQ4.d[qb4 + 96u];
+                    qKvLenSg[q] = qKvLen[sgQOff + q];
+                } else {
+                    qr0[q] = vec4(0.0); qr1[q] = vec4(0.0); qr2[q] = vec4(0.0); qr3[q] = vec4(0.0);
+                    qKvLenSg[q] = 0u;
+                }
+            }
+
+            for (uint t0 = 0u; t0 < 64u; t0 += 32u) {
+                uint tileBlkBase = blkBase + t0;
+                if (tileBlkBase >= maxComplete) break;
+                uint tileBlks = min(32u, maxComplete - tileBlkBase);
+
+                for (uint b = sg; b < tileBlks; b += 4u) {
+                    uint blk = tileBlkBase + b;
+                    if (!tree || blk < nCommittedBlks) {
+                        uvec2 kp = KP2.d[blk * 32u + lane];
+                        sKP_x[b][lane] = kp.x;
+                        sKP_y[b][lane] = kp.y;
+                    }
+                }
+                barrier();
+
+                for (uint b = 0u; b < tileBlks; b++) {
+                    uint blk = tileBlkBase + b;
+                    if (!tree || blk < nCommittedBlks) {
+                        vec4 kv = vec4(unpackHalf2x16(sKP_x[b][lane]), unpackHalf2x16(sKP_y[b][lane]));
+                        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                            if (q < nQ_sg) {
+                                uint kl = qKvLenSg[q];
+                                if (kl > 2051u && blk < (kl >> 2)) {
+                                    float totalScore = score4Heads(qr0[q], qr1[q], qr2[q], qr3[q], kv, lane);
+                                    if (lane == 0u) {
+                                        SC.d[(qBaseSg + q) * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                            if (q < nQ_sg) {
+                                uint kl = qKvLenSg[q];
+                                if (kl > 2051u && blk < (kl >> 2)) {
+                                    uint tok = qBaseSg + q;
+                                    vec4 kv = computeTreePooledKey(tok, blk, basePos, lane);
+                                    float totalScore = score4Heads(qr0[q], qr1[q], qr2[q], qr3[q], kv, lane);
+                                    if (lane == 0u) {
+                                        SC.d[tok * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                barrier();
+            }
+            return;
+        }
+
+        // Register-resident multi-query tile (QSA_ROWS = 8): 0 B sIQ LDS, 0 loop barriers, 6+3 shuffles!
+        uint blkStart = gl_WorkGroupID.x * (4u * BLKS_PER_SG) + sg * BLKS_PER_SG;
         if (blkStart >= maxComplete) return;
         uint blkEnd = min(blkStart + BLKS_PER_SG, maxComplete);
+
+        vec4 qr0[8], qr1[8], qr2[8], qr3[8];
+        [[unroll]] for (uint q = 0u; q < 8u; q++) {
+            if (q < nQ) {
+                uint qb4 = (tokBase + q) * 128u + lane;
+                qr0[q] = IQ4.d[qb4 + 0u];
+                qr1[q] = IQ4.d[qb4 + 32u];
+                qr2[q] = IQ4.d[qb4 + 64u];
+                qr3[q] = IQ4.d[qb4 + 96u];
+            } else {
+                qr0[q] = vec4(0.0); qr1[q] = vec4(0.0); qr2[q] = vec4(0.0); qr3[q] = vec4(0.0);
+            }
+        }
 
         for (uint blk = blkStart; blk < blkEnd; blk++) {
             if (!tree || blk < nCommittedBlks) {
                 uvec2 kp = KP2.d[blk * 32u + lane];
                 vec4 kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
 
-                for (uint q = 0u; q < nQ; q++) {
-                    uint kl = qKvLen[q];
-                    if (kl <= 2051u || blk >= (kl >> 2)) continue;
-                    uint sBase = q * 512u + lane * 4u;
-                    float totalScore = 0.0;
-                    [[unroll]] for (uint h = 0u; h < 4u; h++) {
-                        uint qb = sBase + h * 128u;
-                        vec4 qv = vec4(sIQ[qb + 0u], sIQ[qb + 1u], sIQ[qb + 2u], sIQ[qb + 3u]);
-                        totalScore += max(0.0, subgroupAdd(dot(qv, kv)));
-                    }
-                    if (lane == 0u) {
-                        SC.d[(tokBase + q) * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                    if (q < nQ) {
+                        uint kl = qKvLen[q];
+                        if (kl > 2051u && blk < (kl >> 2)) {
+                            float totalScore = score4Heads(qr0[q], qr1[q], qr2[q], qr3[q], kv, lane);
+                            if (lane == 0u) {
+                                SC.d[(tokBase + q) * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                            }
+                        }
                     }
                 }
             } else {
-                for (uint q = 0u; q < nQ; q++) {
-                    uint kl = qKvLen[q];
-                    if (kl <= 2051u || blk >= (kl >> 2)) continue;
-                    uint tok = tokBase + q;
-                    uint chain[8];
-                    uint chainLen;
-                    buildTreeChain(tok, chain, chainLen);
-                    uint p0 = blk * 4u;
-                    uint c0 = mapCell(p0 + 0u, basePos, true, chain, chainLen);
-                    uint c1 = mapCell(p0 + 1u, basePos, true, chain, chainLen);
-                    uint c2 = mapCell(p0 + 2u, basePos, true, chain, chainLen);
-                    uint c3 = mapCell(p0 + 3u, basePos, true, chain, chainLen);
-
-                    U16Buf KRC = U16Buf(pc.k_raw_cache_addr);
-                    vec4 avg = 0.25 * (
-                        loadF16x4(KRC, c0 * 128u + lane * 4u) +
-                        loadF16x4(KRC, c1 * 128u + lane * 4u) +
-                        loadF16x4(KRC, c2 * 128u + lane * 4u) +
-                        loadF16x4(KRC, c3 * 128u + lane * 4u)
-                    );
-                    float invRms = inversesqrt(subgroupAdd(dot(avg, avg)) * (1.0 / 128.0) + pc.eps);
-                    vec4 wn = Vec4Buf(pc.k_norm_addr).d[lane];
-                    vec4 v = avg * invRms * wn;
-
-                    vec4 partner = subgroupShuffle(v, lane ^ 8u);
-                    if (lane < 16u) {
-                        uint pairBase = (lane & 7u) * 4u;
-                        bool isHi = (lane >= 8u);
-                        vec4 vRot;
-                        for (uint j = 0u; j < 4u; j++) {
-                            float theta = float(p0) * pow(pc.rope_base, -2.0 * float(pairBase + j) / 64.0);
-                            float ct = cos(theta);
-                            float st = sin(theta);
-                            float x0 = isHi ? partner[j] : v[j];
-                            float x1 = isHi ? v[j] : partner[j];
-                            vRot[j] = isHi ? (x0 * st + x1 * ct) : (x0 * ct - x1 * st);
+                [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                    if (q < nQ) {
+                        uint kl = qKvLen[q];
+                        if (kl > 2051u && blk < (kl >> 2)) {
+                            uint tok = tokBase + q;
+                            vec4 kv = computeTreePooledKey(tok, blk, basePos, lane);
+                            float totalScore = score4Heads(qr0[q], qr1[q], qr2[q], qr3[q], kv, lane);
+                            if (lane == 0u) {
+                                SC.d[tok * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
+                            }
                         }
-                        v = vRot;
-                    }
-                    vec4 kv = vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
-                    uint sBase = q * 512u + lane * 4u;
-                    float totalScore = 0.0;
-                    [[unroll]] for (uint h = 0u; h < 4u; h++) {
-                        uint qb = sBase + h * 128u;
-                        vec4 qv = vec4(sIQ[qb + 0u], sIQ[qb + 1u], sIQ[qb + 2u], sIQ[qb + 3u]);
-                        totalScore += max(0.0, subgroupAdd(dot(qv, kv)));
-                    }
-                    if (lane == 0u) {
-                        SC.d[tok * pc.max_blocks + blk] = totalScore * INV_SQRT_128;
                     }
                 }
             }

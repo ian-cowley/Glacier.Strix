@@ -1,10 +1,20 @@
 #include "strix/gguf.h"
 #include "strix/qwen4_model.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -275,6 +285,23 @@ bool read_gguf_kv(ByteReader& r, uint32_t vtype, GgufKvValue& out) {
     }
 }
 
+void unmap_file_view(void* base, size_t size, int fd) {
+#ifdef _WIN32
+    (void)size;
+    (void)fd;
+    if (base) {
+        ::UnmapViewOfFile(base);
+    }
+#else
+    if (base && base != MAP_FAILED && size > 0) {
+        munmap(base, size);
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+#endif
+}
+
 } // namespace
 
 GgufArchive::~GgufArchive() {
@@ -300,12 +327,9 @@ GgufArchive& GgufArchive::operator=(GgufArchive&& other) noexcept {
 
 void GgufArchive::close() {
     for (auto& f : files_) {
-        if (f.mmap_base && f.mmap_base != MAP_FAILED && f.file_size > 0) {
-            munmap(f.mmap_base, f.file_size);
-        }
-        if (f.fd >= 0) {
-            ::close(f.fd);
-        }
+        unmap_file_view(f.mmap_base, f.file_size, f.fd);
+        f.mmap_base = nullptr;
+        f.fd = -1;
     }
     files_.clear();
     tensors_.clear();
@@ -330,6 +354,36 @@ bool GgufArchive::parse_file(const std::string& path,
                              bool overwrite_tensors,
                              bool random_access,
                              std::string* err) {
+#ifdef _WIN32
+    const DWORD access_hint = random_access ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
+    HANDLE hFile = ::CreateFileA(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | access_hint, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (err) *err = "Failed to open GGUF file: " + path;
+        return false;
+    }
+    LARGE_INTEGER li{};
+    if (!::GetFileSizeEx(hFile, &li) || li.QuadPart < 24) {
+        ::CloseHandle(hFile);
+        if (err) *err = "Invalid GGUF file size: " + path;
+        return false;
+    }
+    const size_t fsize = static_cast<size_t>(li.QuadPart);
+    HANDLE hMap = ::CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    ::CloseHandle(hFile); // Mapping object retains kernel reference to underlying file
+    if (!hMap) {
+        if (err) *err = "CreateFileMappingA failed for GGUF file: " + path;
+        return false;
+    }
+    void* base = ::MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    ::CloseHandle(hMap); // Mapped view retains kernel reference until UnmapViewOfFile
+    if (!base) {
+        if (err) *err = "MapViewOfFile failed for GGUF file: " + path;
+        return false;
+    }
+    const int fd = -1;
+#else
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         if (err) *err = "Failed to open GGUF file: " + path;
@@ -350,6 +404,7 @@ bool GgufArchive::parse_file(const std::string& path,
         return false;
     }
     madvise(base, fsize, random_access ? MADV_RANDOM : MADV_SEQUENTIAL);
+#endif
 
     GgufMappedFile mf{};
     mf.path      = path;
@@ -360,8 +415,7 @@ bool GgufArchive::parse_file(const std::string& path,
     ByteReader r(mf.mmap_base, mf.file_size);
     uint32_t magic = r.read<uint32_t>();
     if (magic != 0x46554747u) { // "GGUF"
-        munmap(base, fsize);
-        ::close(fd);
+        unmap_file_view(base, fsize, fd);
         if (err) *err = "Invalid GGUF magic in: " + path;
         return false;
     }
@@ -383,8 +437,7 @@ bool GgufArchive::parse_file(const std::string& path,
         } else if (load_metadata) {
             GgufKvValue val;
             if (!read_gguf_kv(r, vtype, val)) {
-                munmap(base, fsize);
-                ::close(fd);
+                unmap_file_view(base, fsize, fd);
                 if (err) *err = "Failed reading GGUF KV key: " + key;
                 return false;
             }
@@ -416,8 +469,7 @@ bool GgufArchive::parse_file(const std::string& path,
     }
 
     if (!r.ok()) {
-        munmap(base, fsize);
-        ::close(fd);
+        unmap_file_view(base, fsize, fd);
         if (err) *err = "Truncated or malformed GGUF header in: " + path;
         return false;
     }
@@ -428,8 +480,7 @@ bool GgufArchive::parse_file(const std::string& path,
     for (auto& ti : file_tensors) {
         const uint64_t abs_off = mf.data_offset + ti.offset;
         if (abs_off + ti.byte_size > mf.file_size) {
-            munmap(base, fsize);
-            ::close(fd);
+            unmap_file_view(base, fsize, fd);
             if (err) *err = "Tensor out of file bounds: " + ti.name;
             return false;
         }
@@ -579,7 +630,7 @@ TensorRef upload_tensor(VkMegaArena& arena, const GgufArchive& arch, const std::
     }
     TensorRef tr{};
     tr.bda      = buf.bda;
-    tr.host_ptr = buf.host_ptr;
+    tr.host_ptr = buf.host_ptr ? buf.host_ptr : const_cast<uint8_t*>(ti->host_ptr);
     tr.type     = ti->type;
     for (int d = 0; d < 4; ++d) tr.ne[d] = static_cast<uint32_t>(ti->ne[d]);
     tr.bytes    = ti->byte_size;
@@ -824,7 +875,7 @@ bool load_qwen4_weights(VkRuntime& rt,
     out_weights.tok_embd_type     = emb_ti->type;
 
     // Initialize 2 MiB-aligned 1 GiB-slab Vulkan UMA mega-arena for static weights
-    out_weights.weight_arena.init(&rt, 1024ULL * 1024ULL * 1024ULL, /*host_cached=*/false);
+    out_weights.weight_arena.init(&rt, 1024ULL * 1024ULL * 1024ULL, /*host_cached=*/false, /*device_only=*/true);
 
     // Upload final HC mixer + output head first (hot every token)
     out_weights.output_hc_norm = upload_tensor(out_weights.weight_arena, a, "output_hc_norm.weight", true, err);
@@ -877,10 +928,13 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
                          const RuntimeOptions& opts,
                          Qwen4Scratch& sc,
                          std::string* err) {
-    sc.state_arena.init(&rt, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false);
+    sc.state_arena.init(&rt, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false, /*device_only=*/true);
 
     auto alloc_z = [&](size_t bytes) -> VkBufferRef {
         return sc.state_arena.alloc_zeroed(bytes, 256);
+    };
+    auto alloc_hz = [&](size_t bytes) -> VkBufferRef {
+        return sc.state_arena.alloc_host_zeroed(bytes, 256);
     };
 
     const size_t B    = static_cast<size_t>(cfg.max_batch);
@@ -891,9 +945,9 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     const size_t nGDN = 30;
     const size_t nQSA = 11; // 10 trunk + 1 MTP blk.40
 
-    sc.step_ctrl = alloc_z(sizeof(StepControlBlock));
-    sc.tok_ids   = alloc_z(B * sizeof(int32_t));
-    sc.emb_in    = alloc_z(B * D * sizeof(float));
+    sc.step_ctrl = alloc_hz(sizeof(StepControlBlock));
+    sc.tok_ids   = alloc_hz(B * sizeof(int32_t));
+    sc.emb_in    = alloc_hz(B * D * sizeof(float));
     sc.res_hc    = alloc_z(B * HCD * sizeof(float));
     sc.hc_xn     = alloc_z(B * HCD * sizeof(float));
     sc.hc_lo_inj = alloc_z(B * (cfg.hc_low_rank + HC) * sizeof(float));
@@ -907,7 +961,7 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
 
     // PLE scratch & history (blk.1)
     const size_t ple_hist_slots = static_cast<size_t>(cfg.ple.conv_history_slots());
-    sc.ple_emb       = alloc_z(B * cfg.ple.emb_dim() * sizeof(float));
+    sc.ple_emb       = alloc_hz(B * cfg.ple.emb_dim() * sizeof(float));
     sc.ple_key       = alloc_z(B * HCD * sizeof(float));
     sc.ple_val       = alloc_z(B * D * sizeof(float));
     sc.ple_gated     = alloc_z(B * HCD * sizeof(float));
@@ -937,8 +991,8 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     sc.tree_u           = alloc_z(nGDN * Kver * cfg.ssm_dt_rank * cfg.ssm_state_size * sizeof(float));
     sc.tree_k           = alloc_z(nGDN * Kver * cfg.ssm_n_group * cfg.ssm_state_size * sizeof(float));
     sc.tree_gamma       = alloc_z(nGDN * Kver * cfg.ssm_dt_rank * sizeof(float));
-    sc.tree_parents     = alloc_z(Kver * sizeof(int32_t));
-    sc.tree_accept_path = alloc_z(Kver * sizeof(int32_t));
+    sc.tree_parents     = alloc_hz(Kver * sizeof(int32_t));
+    sc.tree_accept_path = alloc_hz(Kver * sizeof(int32_t));
     sc.gdn_conv_snap    = alloc_z(nGDN * Kver * (cfg.ssm_conv_kernel - 1) * conv_ch * sizeof(float));
 
     // QSA + Lightning Indexer scratch & KV caches (10 trunk + 1 MTP)
@@ -1005,13 +1059,13 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     sc.mtp_e_norm       = alloc_z(Kver * D * sizeof(float));
     sc.mtp_h_norm       = alloc_z(Kver * HCD * sizeof(float));
     sc.mtp_eh_concat    = alloc_z(Kver * HC * (2 * D) * sizeof(float));
-    sc.final_hidden     = alloc_z(Kver * D * sizeof(float));
-    sc.logits           = alloc_z(Kver * cfg.vocab_size * sizeof(float));
-    sc.shortlist_logits = alloc_z(16384 * sizeof(float));
-    sc.csv_cand_ids     = alloc_z(Kver * 4096 * sizeof(uint32_t));
-    sc.csv_cand_logits  = alloc_z(Kver * 4096 * sizeof(float));
-    sc.argmax_out       = alloc_z(Kver * sizeof(uint32_t));
-    sc.argmax_val       = alloc_z(Kver * sizeof(float));
+    sc.final_hidden     = alloc_hz(Kver * D * sizeof(float));
+    sc.logits           = alloc_hz(Kver * cfg.vocab_size * sizeof(float));
+    sc.shortlist_logits = alloc_hz(16384 * sizeof(float));
+    sc.csv_cand_ids     = alloc_hz(Kver * 4096 * sizeof(uint32_t));
+    sc.csv_cand_logits  = alloc_hz(Kver * 4096 * sizeof(float));
+    sc.argmax_out       = alloc_hz(Kver * sizeof(uint32_t));
+    sc.argmax_val       = alloc_hz(Kver * sizeof(float));
     sc.lm_extrema_ids   = alloc_z(Kver * 4096 * sizeof(uint32_t));
     sc.lm_extrema_vals  = alloc_z(Kver * 4096 * sizeof(float));
 
@@ -1024,24 +1078,20 @@ bool alloc_qwen4_scratch(VkRuntime& rt,
     return true;
 }
 
-void reset_qwen4_state(VkRuntime& /*rt*/, Qwen4Scratch& sc) {
+void reset_qwen4_state(VkRuntime& rt, Qwen4Scratch& sc) {
     if (sc.step_ctrl.host_ptr) {
         *static_cast<StepControlBlock*>(sc.step_ctrl.host_ptr) = StepControlBlock{};
     }
-    if (sc.ple_conv_hist.host_ptr) {
-        std::memset(sc.ple_conv_hist.host_ptr, 0, sc.ple_conv_hist.size);
-    }
-    for (auto& b : sc.gdn_conv_state) {
-        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
-    }
-    for (auto& b : sc.gdn_rec_state) {
-        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
-    }
-    for (auto& b : sc.idx_k_raw_cache) {
-        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
-    }
-    for (auto& b : sc.idx_k_pool_cache) {
-        if (b.host_ptr) std::memset(b.host_ptr, 0, b.size);
+    std::vector<VkBufferRef> to_zero;
+    to_zero.reserve(1 + sc.gdn_conv_state.size() + sc.gdn_rec_state.size()
+                      + sc.idx_k_raw_cache.size() + sc.idx_k_pool_cache.size());
+    if (sc.ple_conv_hist.valid()) to_zero.push_back(sc.ple_conv_hist);
+    for (const auto& b : sc.gdn_conv_state)   if (b.valid()) to_zero.push_back(b);
+    for (const auto& b : sc.gdn_rec_state)    if (b.valid()) to_zero.push_back(b);
+    for (const auto& b : sc.idx_k_raw_cache)  if (b.valid()) to_zero.push_back(b);
+    for (const auto& b : sc.idx_k_pool_cache) if (b.valid()) to_zero.push_back(b);
+    if (!to_zero.empty()) {
+        rt.zero_buffers(to_zero.data(), to_zero.size());
     }
 }
 

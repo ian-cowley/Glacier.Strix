@@ -1,0 +1,67 @@
+{
+  "team_name": "glacier-strix-swarm",
+  "default_strategy": "fastest",
+  "default_neuralese": "shorthand",
+  "unhealthy_cooldown_sec": 15,
+  "security": {
+    "psk_file": "/home/ian/.strix_cluster_psk",
+    "psk_env": "STRIX_CLUSTER_KEY",
+    "compress": true
+  },
+  "members": [
+    {
+      "id": "lead",
+      "role": "lead",
+      "aliases": ["qwen4-35b-a3b", "architect", "strix-200"],
+      "backend": "local",
+      "model": "qwen4-35b-a3b",
+      "description": "Local Strix Halo lead node (Qwen4-35B-A3B Vulkan RADV)",
+      "max_concurrency": 1,
+      "timeout_sec": 300,
+      "priority": 1,
+      "enabled": true
+    },
+    {
+      "id": "beast-108",
+      "role": "worker",
+      "aliases": ["fast", "beast", "strix-108"],
+      "backend": "strixs",
+      "base_url": "strixs://192.168.1.108:8091",
+      "model": "qwen3.6-35b-a3b",
+      "api_key": "",
+      "description": "Remote GPU worker node (.108) over StrixLink-PQ v1 (X25519+ML-KEM-768+ChaCha20-Poly1305)",
+      "max_concurrency": 1,
+      "timeout_sec": 300,
+      "priority": 2,
+      "enabled": true
+    },
+    {
+      "id": "a7-177",
+      "role": "worker",
+      "aliases": ["a7", "780m", "gpt-oss"],
+      "backend": "strixs",
+      "base_url": "strixs://192.168.1.177:8085",
+      "model": "gpt-oss-20b",
+      "api_key": "",
+      "description": "Remote Radeon 780M worker node (.177) over StrixLink-PQ v1",
+      "max_concurrency": 1,
+      "timeout_sec": 300,
+      "priority": 3,
+      "enabled": true
+    },
+    {
+      "id": "worker-101",
+      "role": "worker",
+      "aliases": ["strix-101", "minisforum"],
+      "backend": "strixs",
+      "base_url": "strixs://192.168.1.101:8085",
+      "model": "qwen4-35b-a3b",
+      "api_key": "",
+      "description": "Remote Strix Halo worker node (.101) with native port-8085 StrixLink-PQ v1",
+      "max_concurrency": 1,
+      "timeout_sec": 300,
+      "priority": 4,
+      "enabled": true
+    }
+  ]
+}

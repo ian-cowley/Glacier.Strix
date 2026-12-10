@@ -1,0 +1,93 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// In-place rank-1 directional ablation with optional shaping / Norm-Preserving MPOA:
+//   mode_param ==  0.0 : standard unclamped rank-1 (y' = y - (alpha*dot - beta)*v)
+//   mode_param >   0.0 : linear per-channel clamp |delta_i| <= mode_param * |y_i|
+//   mode_param == -1.0 : Log-Up      g(r) = min(2.0, log(1 + r) / log(2))
+//   mode_param == -2.0 : Log-Down    g(r) = 1.0 / (1.0 + log(1 + r))
+//   mode_param == -3.0 : Log-Bell    g(r) = exp(-0.5 * (log(max(r, 1e-4)))^2)
+//   mode_param == -4.0 : Norm-Preserving MPOA (y_np = (||y|| / ||y'||) * y')
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t y_addr;
+    uint64_t v_addr; // v[0..D-1], v[D]=alpha, v[D+1]=beta, v[D+2]=enabled(>0.5), v[D+3]=mode_param
+    uint d_model;
+} pc;
+
+shared float s_dot[256];
+shared float s_aux[256]; // sum(|y|) for log modes, or sum(y^2) for MPOA (-4.0)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b   = gl_WorkGroupID.x;
+    F32Buf V = F32Buf(pc.v_addr);
+    float enabled = V.d[pc.d_model + 2u];
+    if (enabled < 0.5) return;
+
+    float alpha      = V.d[pc.d_model];
+    float beta       = V.d[pc.d_model + 1u];
+    float mode_param = V.d[pc.d_model + 3u];
+    F32Buf Y = F32Buf(pc.y_addr);
+    uint base = b * pc.d_model;
+
+    bool is_mpoa = (mode_param < -3.5);
+    float acc_dot = 0.0;
+    float acc_aux = 0.0;
+    for (uint i = tid; i < pc.d_model; i += 256u) {
+        float yv = Y.d[base + i];
+        acc_dot += yv * V.d[i];
+        acc_aux += is_mpoa ? (yv * yv) : abs(yv);
+    }
+    s_dot[tid] = acc_dot;
+    s_aux[tid] = acc_aux;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_dot[tid] += s_dot[tid + s];
+            s_aux[tid] += s_aux[tid + s];
+        }
+        barrier();
+    }
+
+    float dot_yv = s_dot[0];
+    float coeff  = alpha * dot_yv - beta;
+
+    if (is_mpoa) {
+        // Exact analytical ||y - coeff*v||^2 = ||y||^2 - 2*coeff*dot(y,v) + coeff^2 (since ||v||=1)
+        float norm2_old = max(s_aux[0], 1e-12);
+        float norm2_new = max(norm2_old - 2.0 * coeff * dot_yv + coeff * coeff, 1e-12);
+        float rescale   = sqrt(norm2_old / norm2_new);
+        for (uint i = tid; i < pc.d_model; i += 256u) {
+            Y.d[base + i] = (Y.d[base + i] - coeff * V.d[i]) * rescale;
+        }
+        return;
+    }
+
+    float mean_ay = max(s_aux[0] / float(pc.d_model), 1e-6);
+    for (uint i = tid; i < pc.d_model; i += 256u) {
+        float yv = Y.d[base + i];
+        float delta = coeff * V.d[i];
+        if (mode_param > 0.0) {
+            float lim = mode_param * abs(yv);
+            delta = clamp(delta, -lim, lim);
+        } else if (mode_param < -0.5) {
+            float r = abs(yv) / mean_ay;
+            float g = 1.0;
+            if (mode_param > -1.5) {
+                g = min(2.0, log(1.0 + r) * 1.44269504);
+            } else if (mode_param > -2.5) {
+                g = 1.0 / (1.0 + log(1.0 + r));
+            } else {
+                float lnr = log(max(r, 1e-4));
+                g = exp(-0.5 * lnr * lnr);
+            }
+            delta *= g;
+        }
+        Y.d[base + i] = yv - delta;
+    }
+}

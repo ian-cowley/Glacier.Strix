@@ -2,15 +2,18 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 // Multi-mode Hyper-Connection, MTP EH-Prep, and Copy utility shader (pure BDA, Wave32).
 // Mode 0: Per-stream RMSNorm: xn[b, c, d] = RMSNorm(R[b, c, d], w_norm[c, d], eps)
+//         Optional fused Q8_1 quantize into d_addr (q), e_addr (ds) when both != 0ul and (D & 31) == 0!
 //         Dispatch: gx = batch * hc, local_size_x = 256
 // Mode 1: Scale + SiLU on down_inject output:
 //         u[0..low_rank-1] = SiLU(u * (1/hc)); u[low_rank..stride-1] = u * (1/hc)
 //         Dispatch: gx = (batch * stride + 255) / 256, local_size_x = 256
 // Mode 2: Sigmoid-gated stream mean:
 //         mixed[b, d] = (1/hc) * sum_{c=0..hc-1} xn[b, c, d] * sigmoid(up[b, c, d])
+//         Optional fused Q8_1 quantize into d_addr (q), e_addr (ds) when both != 0ul and (D & 31) == 0!
 //         Dispatch: gx = (batch * d_model + 255) / 256, local_size_x = 256
 // Mode 3: Broadcast emb[b, d] -> res_hc[b, c, d] for c=0..hc-1
 //         Dispatch: gx = (batch * hc * d_model + 255) / 256, local_size_x = 256
@@ -24,13 +27,15 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32OutBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2OutBuf { vec2 d[]; };
 
 layout(push_constant) uniform PC {
     uint64_t a_addr;  // R / u / xn / emb / h_in / src
     uint64_t b_addr;  // w_norm / unused / up / res_hc / emb_in / dst
     uint64_t c_addr;  // xn / unused / mixed / unused / enorm / unused
-    uint64_t d_addr;  // unused / unused / unused / unused / hnorm / unused
-    uint64_t e_addr;  // unused / unused / unused / unused / eh_concat / unused
+    uint64_t d_addr;  // q8_q (mode 0,2 optional) / unused / hnorm / unused
+    uint64_t e_addr;  // q8_ds (mode 0,2 optional) / unused / eh_concat / unused
     uint mode;
     uint p0;          // d_model / stride / n_floats
     uint p1;          // hc / low_rank
@@ -39,6 +44,25 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float sRed[8]; // 256 / 32 = 8 Wave32 subgroups
+
+void emitQ8BlockWave32(float val, uint blkIdx, uint lane, U32OutBuf Q8Q, Vec2OutBuf Q8DS) {
+    float m = subgroupMax(abs(val));
+    float s = subgroupAdd(val);
+    float d = m * (1.0 / 127.0);
+    float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+    int q = clamp(int(roundEven(val * invD)), -127, 127);
+    uint bL = lane & ~3u;
+    int q1 = subgroupShuffle(q, bL + 1u);
+    int q2 = subgroupShuffle(q, bL + 2u);
+    int q3 = subgroupShuffle(q, bL + 3u);
+    if ((lane & 3u) == 0u) {
+        Q8Q.d[blkIdx * 8u + (lane >> 2)] =
+            (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+    }
+    if (lane == 0u) {
+        Q8DS.d[blkIdx] = vec2(d, s);
+    }
+}
 
 float wgSumSq(float v, uint t) {
     float s = subgroupAdd(v);
@@ -73,8 +97,24 @@ void main() {
             ss += v * v;
         }
         float invRms = inversesqrt(wgSumSq(ss, t) / float(D) + pc.eps);
-        for (uint i = t; i < D; i += 256u) {
-            XN.d[base + i] = R.d[base + i] * invRms * W.d[wbase + i];
+        if (pc.d_addr != 0ul && pc.e_addr != 0ul && (D & 31u) == 0u) {
+            U32OutBuf  Q8Q  = U32OutBuf(pc.d_addr);
+            Vec2OutBuf Q8DS = Vec2OutBuf(pc.e_addr);
+            uint nb32 = D >> 5;
+            uint rowIdx = b * pc.p1 + c;
+            uint dsBase = rowIdx * nb32;
+            uint sg = gl_SubgroupID;
+            uint lane = gl_SubgroupInvocationID;
+            for (uint blk = sg; blk < nb32; blk += 8u) {
+                uint i = blk * 32u + lane;
+                float outVal = R.d[base + i] * invRms * W.d[wbase + i];
+                XN.d[base + i] = outVal;
+                emitQ8BlockWave32(outVal, dsBase + blk, lane, Q8Q, Q8DS);
+            }
+        } else {
+            for (uint i = t; i < D; i += 256u) {
+                XN.d[base + i] = R.d[base + i] * invRms * W.d[wbase + i];
+            }
         }
     } else if (pc.mode == 1u) {
         // Scale by 1/hc on ALL elements [0..stride-1], SiLU on [0..low_rank-1].
@@ -112,7 +152,11 @@ void main() {
             float g = 1.0 / (1.0 + exp(-UP.d[idx]));
             acc += XN.d[idx] * g;
         }
-        MX.d[gid] = acc * (1.0 / float(hc));
+        float outVal = acc * (1.0 / float(hc));
+        MX.d[gid] = outVal;
+        if (pc.d_addr != 0ul && pc.e_addr != 0ul && (D & 31u) == 0u) {
+            emitQ8BlockWave32(outVal, gid >> 5, gl_SubgroupInvocationID, U32OutBuf(pc.d_addr), Vec2OutBuf(pc.e_addr));
+        }
     } else if (pc.mode == 3u) {
         // Broadcast emb[b, d] -> res_hc[b, c, d]
         uint D = pc.p0;

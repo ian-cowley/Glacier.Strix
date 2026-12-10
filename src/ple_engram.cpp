@@ -1,12 +1,30 @@
 #include "strix/ple_engram.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
 
-#if defined(__AVX512F__) && defined(__F16C__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
 
@@ -15,8 +33,8 @@ namespace strix {
 namespace {
 
 inline float fp16_to_fp32(uint16_t h) {
-#if defined(__F16C__)
-    return _cvtsh_ss(h);
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 #else
     uint32_t sign = (h & 0x8000u) << 16;
     uint32_t exp  = (h >> 10) & 0x1Fu;
@@ -135,14 +153,371 @@ inline void dequant_q8_0_row(const uint8_t* src, float* dst, int32_t head_dim, f
         _mm512_storeu_ps(out,      _mm512_mul_ps(f0, vd));
         _mm512_storeu_ps(out + 16, _mm512_mul_ps(f1, vd));
 #else
-        for (int i = 0; i < 32; ++i) {
-            out[i] = static_cast<float>(qs[i]) * d;
-        }
+    for (int i = 0; i < 32; ++i) {
+        out[i] = static_cast<float>(qs[i]) * d;
+    }
 #endif
     }
 }
 
+inline void dequant_row_any(GgmlType table_type,
+                            const uint8_t* src,
+                            float* out,
+                            int32_t hdim,
+                            float table_scale,
+                            const float* fp8_lut) {
+    if (table_type == GgmlType::Q8_0) {
+        dequant_q8_0_row(src, out, hdim, table_scale);
+    } else if (table_type == GgmlType::I8) {
+        dequant_fp8_e4m3_row(src, out, hdim, table_scale, fp8_lut);
+    } else if (table_type == GgmlType::BF16) {
+        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
+        for (int32_t d = 0; d < hdim; ++d) out[d] = bf16_to_fp32(s16[d]) * table_scale;
+    } else if (table_type == GgmlType::F16) {
+        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
+        for (int32_t d = 0; d < hdim; ++d) out[d] = fp16_to_fp32(s16[d]) * table_scale;
+    } else if (table_type == GgmlType::F32) {
+        const float* sf = reinterpret_cast<const float*>(src);
+        for (int32_t d = 0; d < hdim; ++d) out[d] = sf[d] * table_scale;
+    } else {
+        std::memset(out, 0, static_cast<size_t>(hdim) * sizeof(float));
+    }
+}
+
+inline uint64_t hash_row_idx(int64_t row) {
+    uint64_t x = static_cast<uint64_t>(row);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+inline int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 } // namespace
+
+struct PleEngramEngine::Impl {
+    static constexpr size_t kDefaultCacheBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kNumStripes        = 1024;
+    static constexpr size_t kMaxInlineRowBytes = 1024;
+
+    struct CacheSet {
+        int64_t tags[2] = {-1, -1};
+        uint8_t lru     = 0;
+    };
+
+    const uint8_t* table_ptr   = nullptr;
+    GgmlType       table_type  = GgmlType::Q8_0;
+    int64_t        total_rows  = 0;
+    int32_t        head_dim    = 128;
+    size_t         row_bytes   = 128;
+    size_t         slot_stride = 128;
+    float          table_scale = 1.0f;
+    const float*   fp8_lut     = nullptr;
+
+    // 128 MiB 2-way set-associative raw quantized block cache
+    size_t                  n_sets = 0;
+    std::vector<CacheSet>   sets;
+    std::vector<uint8_t>    cache_data;
+    std::array<std::atomic_flag, kNumStripes> locks{};
+
+    // Persistent worker pool for parallel offset-sorted NVMe reads
+    struct TaskBatch {
+        const int64_t*            unique_rows  = nullptr;
+        const uint32_t*           miss_ranges  = nullptr; // size n_unique + 1
+        const int32_t*            dst_slots    = nullptr; // flat [head_slot] indices (token*16 + head)
+        float*                    dst_base     = nullptr;
+        size_t                    n_unique     = 0;
+        std::atomic<size_t>       next_idx{0};
+        std::atomic<size_t>       done_workers{0};
+    };
+
+    std::vector<std::thread> workers;
+    std::mutex               work_mu;
+    std::condition_variable  work_cv;
+    std::condition_variable  done_cv;
+    bool                     stop_workers = false;
+    uint64_t                 work_gen     = 0;
+    TaskBatch*               active_task  = nullptr;
+
+    // NVMe KeepWarm background thread (touches 1 page / 10ms for 250ms after PLE activity)
+    std::thread              keepwarm_thread;
+    std::mutex               kw_mu;
+    std::condition_variable  kw_cv;
+    std::atomic<int64_t>     last_access_ns{0};
+    std::atomic<bool>        kw_stop{false};
+    bool                     kw_enabled = false;
+    size_t                   total_bytes = 0;
+
+    Impl() {
+        for (auto& f : locks) f.clear(std::memory_order_relaxed);
+    }
+
+    ~Impl() {
+        shutdown();
+    }
+
+    void init_resources(const uint8_t* ptr, GgmlType type, int64_t rows, int32_t hdim,
+                        float scale, const float* lut) {
+        shutdown();
+        table_ptr   = ptr;
+        table_type  = type;
+        total_rows  = rows;
+        head_dim    = hdim;
+        row_bytes   = ggml_row_bytes(type, hdim);
+        slot_stride = (row_bytes + 15u) & ~size_t(15u);
+        table_scale = scale;
+        fp8_lut     = lut;
+        total_bytes = static_cast<size_t>(std::max<int64_t>(0, rows)) * row_bytes;
+
+        size_t cache_bytes = kDefaultCacheBytes;
+        if (const char* env = std::getenv("STRIX_PLE_CACHE_MB")) {
+            const long mb = std::strtol(env, nullptr, 10);
+            if (mb >= 0) cache_bytes = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+        }
+        if (cache_bytes > 0 && row_bytes > 0 && row_bytes <= kMaxInlineRowBytes) {
+            const size_t bytes_per_set = sizeof(CacheSet) + 2u * slot_stride;
+            n_sets = std::max<size_t>(1, cache_bytes / bytes_per_set);
+            sets.assign(n_sets, CacheSet{});
+            cache_data.resize(n_sets * 2u * slot_stride);
+        } else {
+            n_sets = 0;
+            sets.clear();
+            cache_data.clear();
+        }
+
+        const uint32_t hw = std::thread::hardware_concurrency();
+        const uint32_t nw = std::clamp<uint32_t>(hw > 0 ? hw : 4u, 2u, 16u);
+        stop_workers = false;
+        work_gen = 0;
+        active_task = nullptr;
+        workers.reserve(nw);
+        for (uint32_t w = 0; w < nw; ++w) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+
+        bool want_kw = (total_bytes >= (256ULL << 20));
+        if (const char* env = std::getenv("STRIX_PLE_KEEPWARM")) {
+            want_kw = (std::atoi(env) != 0);
+        }
+        kw_enabled = want_kw && (table_ptr != nullptr) && (total_bytes >= 4096);
+        if (kw_enabled) {
+            kw_stop.store(false, std::memory_order_relaxed);
+            last_access_ns.store(0, std::memory_order_relaxed);
+            keepwarm_thread = std::thread([this]() { keepwarm_loop(); });
+        }
+    }
+
+    void shutdown() {
+        if (keepwarm_thread.joinable()) {
+            kw_stop.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(kw_mu);
+                kw_cv.notify_all();
+            }
+            keepwarm_thread.join();
+        }
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(work_mu);
+                stop_workers = true;
+                ++work_gen;
+                work_cv.notify_all();
+            }
+            for (auto& t : workers) {
+                if (t.joinable()) t.join();
+            }
+            workers.clear();
+        }
+        sets.clear();
+        cache_data.clear();
+        n_sets = 0;
+    }
+
+    inline void lock_stripe(size_t s) {
+        auto& f = locks[s & (kNumStripes - 1u)];
+        while (f.test_and_set(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+
+    inline void unlock_stripe(size_t s) {
+        locks[s & (kNumStripes - 1u)].clear(std::memory_order_release);
+    }
+
+    bool lookup_cache(int64_t row, uint8_t* out_raw) {
+        if (n_sets == 0) return false;
+        const size_t set_idx = static_cast<size_t>(hash_row_idx(row) % n_sets);
+        lock_stripe(set_idx);
+        CacheSet& st = sets[set_idx];
+        int way = -1;
+        if (st.tags[0] == row) way = 0;
+        else if (st.tags[1] == row) way = 1;
+        if (way >= 0) {
+            const uint8_t* src = cache_data.data() + (set_idx * 2u + static_cast<size_t>(way)) * slot_stride;
+            std::memcpy(out_raw, src, row_bytes);
+            st.lru = static_cast<uint8_t>(way ^ 1);
+            unlock_stripe(set_idx);
+            return true;
+        }
+        unlock_stripe(set_idx);
+        return false;
+    }
+
+    void insert_cache(int64_t row, const uint8_t* src_raw) {
+        if (n_sets == 0) return;
+        const size_t set_idx = static_cast<size_t>(hash_row_idx(row) % n_sets);
+        lock_stripe(set_idx);
+        CacheSet& st = sets[set_idx];
+        int way = -1;
+        if (st.tags[0] == row) way = 0;
+        else if (st.tags[1] == row) way = 1;
+        if (way < 0) {
+            way = st.lru & 1;
+            st.tags[way] = row;
+            uint8_t* dst = cache_data.data() + (set_idx * 2u + static_cast<size_t>(way)) * slot_stride;
+            std::memcpy(dst, src_raw, row_bytes);
+        }
+        st.lru = static_cast<uint8_t>(way ^ 1);
+        unlock_stripe(set_idx);
+    }
+
+    void touch_keepwarm() {
+        if (!kw_enabled) return;
+        const int64_t prev = last_access_ns.load(std::memory_order_relaxed);
+        const int64_t now  = steady_now_ns();
+        last_access_ns.store(now, std::memory_order_release);
+        if (prev == 0 || (now - prev) > 200'000'000LL) {
+            std::lock_guard<std::mutex> lk(kw_mu);
+            kw_cv.notify_one();
+        }
+    }
+
+    void process_batch_slice(TaskBatch& tb) {
+        constexpr size_t kChunk = 8;
+        while (true) {
+            const size_t start = tb.next_idx.fetch_add(kChunk, std::memory_order_relaxed);
+            if (start >= tb.n_unique) break;
+            const size_t end = std::min(start + kChunk, tb.n_unique);
+            for (size_t u = start; u < end; ++u) {
+                const int64_t row = tb.unique_rows[u];
+                const uint8_t* src = table_ptr + static_cast<size_t>(row) * row_bytes;
+                insert_cache(row, src);
+                const uint32_t r0 = tb.miss_ranges[u];
+                const uint32_t r1 = tb.miss_ranges[u + 1];
+                for (uint32_t m = r0; m < r1; ++m) {
+                    float* out = tb.dst_base + static_cast<size_t>(tb.dst_slots[m]) * head_dim;
+                    dequant_row_any(table_type, src, out, head_dim, table_scale, fp8_lut);
+                }
+            }
+        }
+    }
+
+    void run_parallel_misses(const int64_t* unique_rows,
+                             const uint32_t* miss_ranges,
+                             const int32_t* dst_slots,
+                             float* dst_base,
+                             size_t n_unique) {
+        if (n_unique == 0) return;
+        if (n_unique < 6 || workers.empty()) {
+            for (size_t u = 0; u < n_unique; ++u) {
+                const int64_t row = unique_rows[u];
+                const uint8_t* src = table_ptr + static_cast<size_t>(row) * row_bytes;
+                insert_cache(row, src);
+                for (uint32_t m = miss_ranges[u]; m < miss_ranges[u + 1]; ++m) {
+                    float* out = dst_base + static_cast<size_t>(dst_slots[m]) * head_dim;
+                    dequant_row_any(table_type, src, out, head_dim, table_scale, fp8_lut);
+                }
+            }
+            return;
+        }
+
+        TaskBatch tb;
+        tb.unique_rows = unique_rows;
+        tb.miss_ranges = miss_ranges;
+        tb.dst_slots   = dst_slots;
+        tb.dst_base    = dst_base;
+        tb.n_unique    = n_unique;
+        {
+            std::lock_guard<std::mutex> lk(work_mu);
+            active_task = &tb;
+            ++work_gen;
+            work_cv.notify_all();
+        }
+        process_batch_slice(tb);
+        {
+            std::unique_lock<std::mutex> lk(work_mu);
+            done_cv.wait(lk, [&]() { return tb.done_workers.load(std::memory_order_acquire) >= workers.size(); });
+            active_task = nullptr;
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen_gen = 0;
+        while (true) {
+            TaskBatch* tb = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(work_mu);
+                work_cv.wait(lk, [&]() { return work_gen != seen_gen; });
+                seen_gen = work_gen;
+                if (stop_workers) return;
+                tb = active_task;
+            }
+            if (tb) {
+                process_batch_slice(*tb);
+                if (tb->done_workers.fetch_add(1, std::memory_order_acq_rel) + 1 >= workers.size()) {
+                    std::lock_guard<std::mutex> lk(work_mu);
+                    done_cv.notify_one();
+                }
+            }
+        }
+    }
+
+    void keepwarm_loop() {
+        size_t cursor_page = 0;
+        const size_t total_pages = total_bytes / 4096ULL;
+        while (!kw_stop.load(std::memory_order_acquire)) {
+            const int64_t last = last_access_ns.load(std::memory_order_acquire);
+            const int64_t now  = steady_now_ns();
+            if (last == 0 || (now - last) > 250'000'000LL) {
+                std::unique_lock<std::mutex> lk(kw_mu);
+                kw_cv.wait(lk, [&]() {
+                    if (kw_stop.load(std::memory_order_acquire)) return true;
+                    const int64_t l = last_access_ns.load(std::memory_order_acquire);
+                    return l != 0 && (steady_now_ns() - l) <= 250'000'000LL;
+                });
+                continue;
+            }
+            if (total_pages > 0 && table_ptr) {
+                const size_t off = (cursor_page % total_pages) * 4096ULL;
+                const volatile uint8_t b = table_ptr[off];
+                (void)b;
+                cursor_page += 1009ULL;
+            }
+            std::unique_lock<std::mutex> lk(kw_mu);
+            kw_cv.wait_for(lk, std::chrono::milliseconds(10), [&]() {
+                return kw_stop.load(std::memory_order_acquire);
+            });
+        }
+    }
+};
+
+PleEngramEngine::~PleEngramEngine() {
+    destroy();
+}
+
+void PleEngramEngine::destroy() {
+    if (impl_) {
+        delete impl_;
+        impl_ = nullptr;
+    }
+    table_ptr_ = nullptr;
+}
 
 void ple_compute_ngram_rows(const PleConfig& cfg,
                             int32_t token,
@@ -183,6 +558,7 @@ void ple_compute_ngram_rows(const PleConfig& cfg,
 }
 
 bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std::string* err) {
+    destroy();
     cfg_ = cfg;
     prev_ = {-1, -1};
     table_ptr_ = nullptr;
@@ -238,6 +614,9 @@ bool PleEngramEngine::init(const GgufArchive& archive, const PleConfig& cfg, std
             fp8_lut_[static_cast<size_t>(b)] = fp8_e4m3fn_to_fp32(static_cast<uint8_t>(b)) * table_scale_;
         }
     }
+
+    impl_ = new Impl();
+    impl_->init_resources(table_ptr_, table_type_, total_rows_, cfg_.head_dim, table_scale_, fp8_lut_.data());
     return true;
 }
 
@@ -263,25 +642,55 @@ void PleEngramEngine::prefetch_rows(const int64_t rows[16]) const {
     const size_t row_bytes = ggml_row_bytes(table_type_, cfg_.head_dim);
     const int32_t n_heads  = cfg_.total_heads();
     constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(4095);
+    uint8_t scratch_raw[Impl::kMaxInlineRowBytes];
+#ifdef _WIN32
+    WIN32_MEMORY_RANGE_ENTRY entries[16];
+    ULONG n_entries = 0;
+    for (int32_t h = 0; h < n_heads && n_entries < 16; ++h) {
+        if (rows[h] < 0 || rows[h] >= total_rows_) continue;
+        if (impl_ && impl_->n_sets > 0 && impl_->lookup_cache(rows[h], scratch_raw)) continue;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(rows[h]) * row_bytes);
+        uintptr_t page = addr & kPageMask;
+        size_t len = (addr - page) + row_bytes;
+        entries[n_entries].VirtualAddress = reinterpret_cast<PVOID>(page);
+        entries[n_entries].NumberOfBytes  = len;
+        ++n_entries;
+    }
+    if (n_entries > 0) {
+        ::PrefetchVirtualMemory(::GetCurrentProcess(), n_entries, entries, 0);
+    }
+#else
     for (int32_t h = 0; h < n_heads; ++h) {
         if (rows[h] < 0 || rows[h] >= total_rows_) continue;
+        if (impl_ && impl_->n_sets > 0 && impl_->lookup_cache(rows[h], scratch_raw)) continue;
         uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(rows[h]) * row_bytes);
         uintptr_t page = addr & kPageMask;
         size_t len = (addr - page) + row_bytes;
         madvise(reinterpret_cast<void*>(page), len, MADV_WILLNEED);
     }
+#endif
 }
 
-void PleEngramEngine::gather_to_host(const int64_t rows[16], float* dst_2048, bool /*parallel_cold*/) const {
+void PleEngramEngine::gather_to_host(const int64_t rows[16], float* dst_2048, bool parallel_cold) const {
     const int32_t emb_dim = cfg_.emb_dim();
     if (!table_ptr_) {
         std::memset(dst_2048, 0, static_cast<size_t>(emb_dim) * sizeof(float));
         return;
     }
 
+    if (impl_) impl_->touch_keepwarm();
+
     const int32_t n_heads  = cfg_.total_heads();
     const int32_t hdim     = cfg_.head_dim;
     const size_t row_bytes = ggml_row_bytes(table_type_, hdim);
+    uint8_t cached_raw[Impl::kMaxInlineRowBytes];
+
+    struct Miss {
+        int64_t row;
+        int32_t slot;
+    };
+    std::array<Miss, 16> misses{};
+    int32_t n_miss = 0;
 
     for (int32_t h = 0; h < n_heads; ++h) {
         float* out = dst_2048 + static_cast<size_t>(h) * hdim;
@@ -289,51 +698,183 @@ void PleEngramEngine::gather_to_host(const int64_t rows[16], float* dst_2048, bo
             std::memset(out, 0, static_cast<size_t>(hdim) * sizeof(float));
             continue;
         }
-        const uint8_t* src = table_ptr_ + static_cast<size_t>(rows[h]) * row_bytes;
-        if (table_type_ == GgmlType::Q8_0) {
-            dequant_q8_0_row(src, out, hdim, table_scale_);
-        } else if (table_type_ == GgmlType::I8) {
-            dequant_fp8_e4m3_row(src, out, hdim, table_scale_, fp8_lut_.data());
-        } else if (table_type_ == GgmlType::BF16) {
-            const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-            for (int32_t d = 0; d < hdim; ++d) out[d] = bf16_to_fp32(s16[d]) * table_scale_;
-        } else if (table_type_ == GgmlType::F16) {
-            const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-            for (int32_t d = 0; d < hdim; ++d) out[d] = fp16_to_fp32(s16[d]) * table_scale_;
-        } else if (table_type_ == GgmlType::F32) {
-            const float* sf = reinterpret_cast<const float*>(src);
-            for (int32_t d = 0; d < hdim; ++d) out[d] = sf[d] * table_scale_;
+        if (impl_ && impl_->lookup_cache(rows[h], cached_raw)) {
+            dequant_row_any(table_type_, cached_raw, out, hdim, table_scale_, fp8_lut_.data());
         } else {
-            std::memset(out, 0, static_cast<size_t>(hdim) * sizeof(float));
+            misses[n_miss++] = Miss{rows[h], h};
+        }
+    }
+    if (n_miss == 0) return;
+
+    std::sort(misses.begin(), misses.begin() + n_miss,
+              [](const Miss& a, const Miss& b) { return a.row < b.row; });
+
+    int64_t  u_rows[16];
+    uint32_t u_ranges[17];
+    int32_t  u_slots[16];
+    size_t n_unique = 0;
+    u_ranges[0] = 0;
+    for (int32_t i = 0; i < n_miss; ++i) {
+        u_slots[i] = misses[i].slot;
+        if (i == 0 || misses[i].row != misses[i - 1].row) {
+            u_rows[n_unique] = misses[i].row;
+            u_ranges[n_unique] = static_cast<uint32_t>(i);
+            ++n_unique;
+        }
+    }
+    u_ranges[n_unique] = static_cast<uint32_t>(n_miss);
+
+    if (impl_ && (parallel_cold || n_unique >= 8)) {
+        impl_->run_parallel_misses(u_rows, u_ranges, u_slots, dst_2048, n_unique);
+        return;
+    }
+
+    for (size_t u = 0; u < n_unique; ++u) {
+        const int64_t row = u_rows[u];
+        const uint8_t* src = table_ptr_ + static_cast<size_t>(row) * row_bytes;
+        if (impl_) impl_->insert_cache(row, src);
+        for (uint32_t m = u_ranges[u]; m < u_ranges[u + 1]; ++m) {
+            float* out = dst_2048 + static_cast<size_t>(u_slots[m]) * hdim;
+            dequant_row_any(table_type_, src, out, hdim, table_scale_, fp8_lut_.data());
         }
     }
 }
 
 void PleEngramEngine::gather_batch(const int32_t* tokens, int32_t n_tokens, float* dst_batch, bool advance_state) {
+    if (n_tokens <= 0) return;
     const int32_t emb_dim = cfg_.emb_dim();
-    std::array<int32_t, 2> cur_prev = prev_;
-    std::vector<int64_t> all_rows(static_cast<size_t>(n_tokens) * 16);
+    const int32_t n_heads = cfg_.total_heads();
+    const int32_t hdim    = cfg_.head_dim;
 
-    // Hash all tokens first and batch MADV_WILLNEED prefetch
+    if (!table_ptr_) {
+        std::memset(dst_batch, 0, static_cast<size_t>(n_tokens) * emb_dim * sizeof(float));
+        if (advance_state) {
+            for (int32_t t = 0; t < n_tokens; ++t) push_token(tokens[t]);
+        }
+        return;
+    }
+
+    if (impl_) impl_->touch_keepwarm();
+
+    std::array<int32_t, 2> cur_prev = prev_;
+    struct Miss {
+        int64_t row;
+        int32_t slot;
+    };
+    std::vector<Miss> misses;
+    misses.reserve(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads));
+    uint8_t cached_raw[Impl::kMaxInlineRowBytes];
+
     for (int32_t t = 0; t < n_tokens; ++t) {
-        int64_t* r = all_rows.data() + static_cast<size_t>(t) * 16;
+        int64_t r[16];
         ple_compute_ngram_rows(cfg_, tokens[t], cur_prev.data(), 2, r);
-        prefetch_rows(r);
+        for (int32_t h = 0; h < n_heads; ++h) {
+            const int32_t slot = t * n_heads + h;
+            float* out = dst_batch + static_cast<size_t>(slot) * hdim;
+            if (r[h] < 0 || r[h] >= total_rows_) {
+                std::memset(out, 0, static_cast<size_t>(hdim) * sizeof(float));
+            } else if (impl_ && impl_->lookup_cache(r[h], cached_raw)) {
+                dequant_row_any(table_type_, cached_raw, out, hdim, table_scale_, fp8_lut_.data());
+            } else {
+                misses.push_back(Miss{r[h], slot});
+            }
+        }
         cur_prev[0] = cur_prev[1];
         cur_prev[1] = tokens[t];
     }
-    for (int32_t t = 0; t < n_tokens; ++t) {
-        gather_to_host(all_rows.data() + static_cast<size_t>(t) * 16,
-                       dst_batch + static_cast<size_t>(t) * emb_dim,
-                       /*parallel_cold=*/false);
+
+    if (!misses.empty()) {
+        // Cross-token dedup + file-offset sort
+        std::sort(misses.begin(), misses.end(),
+                  [](const Miss& a, const Miss& b) { return a.row < b.row; });
+
+        std::vector<int64_t>  unique_rows;
+        std::vector<uint32_t> miss_ranges;
+        std::vector<int32_t>  dst_slots(misses.size());
+        unique_rows.reserve(misses.size());
+        miss_ranges.reserve(misses.size() + 1);
+
+        for (size_t i = 0; i < misses.size(); ++i) {
+            dst_slots[i] = misses[i].slot;
+            if (i == 0 || misses[i].row != misses[i - 1].row) {
+                unique_rows.push_back(misses[i].row);
+                miss_ranges.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        miss_ranges.push_back(static_cast<uint32_t>(misses.size()));
+
+        // Batched page-ahead on sorted unique missing offsets
+        const size_t row_bytes = ggml_row_bytes(table_type_, hdim);
+        constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(4095);
+#ifdef _WIN32
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> win_entries;
+        win_entries.reserve(std::min<size_t>(unique_rows.size(), 4096));
+        uintptr_t prev_page = ~uintptr_t(0);
+        for (int64_t row : unique_rows) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(row) * row_bytes);
+            const uintptr_t page = addr & kPageMask;
+            if (page != prev_page) {
+                win_entries.push_back(WIN32_MEMORY_RANGE_ENTRY{reinterpret_cast<PVOID>(page), (addr - page) + row_bytes});
+                prev_page = page;
+            }
+        }
+        if (!win_entries.empty()) {
+            ::PrefetchVirtualMemory(::GetCurrentProcess(),
+                                    static_cast<ULONG>(win_entries.size()),
+                                    win_entries.data(), 0);
+        }
+#else
+        uintptr_t prev_page = ~uintptr_t(0);
+        for (int64_t row : unique_rows) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(table_ptr_ + static_cast<size_t>(row) * row_bytes);
+            const uintptr_t page = addr & kPageMask;
+            if (page != prev_page) {
+                madvise(reinterpret_cast<void*>(page), (addr - page) + row_bytes, MADV_WILLNEED);
+                prev_page = page;
+            }
+        }
+#endif
+
+        if (impl_) {
+            impl_->run_parallel_misses(unique_rows.data(), miss_ranges.data(),
+                                       dst_slots.data(), dst_batch, unique_rows.size());
+        } else {
+            for (size_t u = 0; u < unique_rows.size(); ++u) {
+                const uint8_t* src = table_ptr_ + static_cast<size_t>(unique_rows[u]) * row_bytes;
+                for (uint32_t m = miss_ranges[u]; m < miss_ranges[u + 1]; ++m) {
+                    dequant_row_any(table_type_, src,
+                                    dst_batch + static_cast<size_t>(dst_slots[m]) * hdim,
+                                    hdim, table_scale_, fp8_lut_.data());
+                }
+            }
+        }
     }
+
     if (advance_state) {
         prev_ = cur_prev;
     }
 }
 
 void PleEngramEngine::gather_tree(const int32_t* tokens, const int32_t* parent_idx, int32_t n_nodes, float* dst_batch) const {
+    if (n_nodes <= 0) return;
     const int32_t emb_dim = cfg_.emb_dim();
+    const int32_t n_heads = cfg_.total_heads();
+    const int32_t hdim    = cfg_.head_dim;
+
+    if (!table_ptr_) {
+        std::memset(dst_batch, 0, static_cast<size_t>(n_nodes) * emb_dim * sizeof(float));
+        return;
+    }
+    if (impl_) impl_->touch_keepwarm();
+
+    struct Miss {
+        int64_t row;
+        int32_t slot;
+    };
+    std::vector<Miss> misses;
+    misses.reserve(static_cast<size_t>(n_nodes) * static_cast<size_t>(n_heads));
+    uint8_t cached_raw[Impl::kMaxInlineRowBytes];
+
     for (int32_t i = 0; i < n_nodes; ++i) {
         int32_t p[2] = {prev_[0], prev_[1]};
         const int32_t par = parent_idx[i];
@@ -347,9 +888,52 @@ void PleEngramEngine::gather_tree(const int32_t* tokens, const int32_t* parent_i
                 p[1] = tokens[par];
             }
         }
-        int64_t rows[16];
-        ple_compute_ngram_rows(cfg_, tokens[i], p, 2, rows);
-        gather_to_host(rows, dst_batch + static_cast<size_t>(i) * emb_dim, /*parallel_cold=*/false);
+        int64_t r[16];
+        ple_compute_ngram_rows(cfg_, tokens[i], p, 2, r);
+        for (int32_t h = 0; h < n_heads; ++h) {
+            const int32_t slot = i * n_heads + h;
+            float* out = dst_batch + static_cast<size_t>(slot) * hdim;
+            if (r[h] < 0 || r[h] >= total_rows_) {
+                std::memset(out, 0, static_cast<size_t>(hdim) * sizeof(float));
+            } else if (impl_ && impl_->lookup_cache(r[h], cached_raw)) {
+                dequant_row_any(table_type_, cached_raw, out, hdim, table_scale_, fp8_lut_.data());
+            } else {
+                misses.push_back(Miss{r[h], slot});
+            }
+        }
+    }
+
+    if (misses.empty()) return;
+    std::sort(misses.begin(), misses.end(),
+              [](const Miss& a, const Miss& b) { return a.row < b.row; });
+
+    std::vector<int64_t>  unique_rows;
+    std::vector<uint32_t> miss_ranges;
+    std::vector<int32_t>  dst_slots(misses.size());
+    unique_rows.reserve(misses.size());
+    miss_ranges.reserve(misses.size() + 1);
+    for (size_t i = 0; i < misses.size(); ++i) {
+        dst_slots[i] = misses[i].slot;
+        if (i == 0 || misses[i].row != misses[i - 1].row) {
+            unique_rows.push_back(misses[i].row);
+            miss_ranges.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    miss_ranges.push_back(static_cast<uint32_t>(misses.size()));
+
+    if (impl_) {
+        impl_->run_parallel_misses(unique_rows.data(), miss_ranges.data(),
+                                   dst_slots.data(), dst_batch, unique_rows.size());
+    } else {
+        const size_t row_bytes = ggml_row_bytes(table_type_, hdim);
+        for (size_t u = 0; u < unique_rows.size(); ++u) {
+            const uint8_t* src = table_ptr_ + static_cast<size_t>(unique_rows[u]) * row_bytes;
+            for (uint32_t m = miss_ranges[u]; m < miss_ranges[u + 1]; ++m) {
+                dequant_row_any(table_type_, src,
+                                dst_batch + static_cast<size_t>(dst_slots[m]) * hdim,
+                                hdim, table_scale_, fp8_lut_.data());
+            }
+        }
     }
 }
 

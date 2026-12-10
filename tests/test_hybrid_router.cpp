@@ -79,16 +79,39 @@ void test_probation_code_lock_and_long_ctx_transition() {
     }
     EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::LockedDFlash, "20/8 == 2.50 must lock DFlash2");
 
-    // Further low-acceptance passes must NOT unlock or switch while pos < drafter_long_ctx
-    for (int p = 0; p < 10; ++p) {
-        router.record_dflash2_pass(1, true);
-        EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::LockedDFlash, "locked DFlash2 never re-probes");
+    // Healthy passes keep LockedDFlash while pos < drafter_long_ctx
+    for (int p = 0; p < 5; ++p) {
+        router.record_dflash2_pass(3, true);
+        EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::LockedDFlash, "healthy passes stay LockedDFlash");
         EXPECT_TRUE(router.should_use_dflash2(500 + p, true, true), "locked DFlash2 stays on DFlash2 < long_ctx");
     }
 
-    // Crossing drafter_long_ctx mid-turn still routes directly to blk.40 MTP
+    // Continuous adaptive gating: sustained low acceptance (ema_emitted < 2.00 for kLowStreakTrigger passes) switches to MTP
+    for (int p = 0; p < 12 && router.state == strix::HybridDrafterRouter::State::LockedDFlash; ++p) {
+        router.record_dflash2_pass(1, true);
+    }
+    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::SwitchedMtp, "sustained low EMA switches LockedDFlash to SwitchedMtp");
+    EXPECT_TRUE(!router.should_use_dflash2(520, true, true), "after EMA switch, routes to blk.40 MTP");
+
+    // Re-probe cooldown (24 MTP rounds) re-enters 4-pass Probation and can re-lock DFlash2
+    for (int m = 0; m < strix::HybridDrafterRouter::kReprobeCooldown - 1; ++m) {
+        router.record_mtp_pass(520 + m, 2);
+        EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::SwitchedMtp, "stays SwitchedMtp during re-probe cooldown");
+    }
+    router.record_mtp_pass(550, 2);
+    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::Probation, "re-enters Probation after cooldown");
+    EXPECT_TRUE(router.target_passes == strix::HybridDrafterRouter::kReprobePasses, "re-probe uses shorter kReprobePasses");
+    for (int p = 0; p < strix::HybridDrafterRouter::kReprobePasses; ++p) {
+        EXPECT_TRUE(router.should_use_dflash2(560 + p * 3, true, true), "re-probe uses DFlash2");
+        router.record_dflash2_pass(3, true);
+    }
+    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::LockedDFlash, "successful re-probe re-locks DFlash2");
+
+    // Crossing drafter_long_ctx mid-turn still routes permanently to blk.40 MTP
     EXPECT_TRUE(!router.should_use_dflash2(8192, true, true), "locked DFlash2 routes to MTP once pos >= 8192");
     EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::SwitchedMtp, "state transitions to SwitchedMtp at long_ctx");
+    router.record_mtp_pass(8200, 2);
+    EXPECT_TRUE(router.state == strix::HybridDrafterRouter::State::SwitchedMtp, "long_ctx switch does not re-probe");
 }
 
 void test_no_mtp_guardrail() {

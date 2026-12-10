@@ -8,8 +8,11 @@
 namespace strix::avx512 {
 
 // ============================================================================
-// Zen 5 AVX-512 Low-BW Control Plane & L3-Resident Kernels
-// Implemented by cpu-avx512-bridge in src/avx512_kernels.cpp (-O3 -march=znver5, persistent StrixSpinPool — no OpenMP runtime)
+// CPU SIMD Low-BW Control Plane & L3-Resident Kernels
+// Implemented in src/avx512_kernels.cpp:
+//   - Zen 5 AVX-512 / VNNI / VBMI hot path (-O3 -march=znver5, persistent StrixSpinPool)
+//   - Zen 3+ / x86-64 AVX2 + FMA + F16C fast path (Windows MSVC /arch:AVX2 & Linux)
+//   - Portable scalar fallback for non-AVX2 builds
 // ============================================================================
 
 // Issue non-blocking madvise(MADV_WILLNEED) on the 16 4KiB pages covering row_ids[0..15]

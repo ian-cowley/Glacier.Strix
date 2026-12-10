@@ -15,8 +15,16 @@
 //
 //   Mode 1 (Per-Head L2 Norm on Q[16,128] & K[16,128] + Beta/Decay Gate Transform):
 //     Dispatch: gx = (batch * 33 + 7) / 8, local_size_x = 256 (8 Wave32 subgroups per WG).
+//
+//   Mode 2 (B=1 Single-Token Fused Conv1d + SiLU + History Update + Q/K L2 Norm + Beta/Decay):
+//     Eliminates the Mode 0 -> Mode 1 barrier & gdn_conv_out[0..4095] round-trip across all 30 DeltaNet layers!
+//     Subgroups 0..31: Q/K heads (conv1d + SiLU + history + subgroupAdd L2 norm -> gdn_conv_out)
+//     Subgroups 32..63: V heads (conv1d + SiLU + history -> gdn_conv_out)
+//     Subgroup 64: beta & decay gate transform -> gdn_ba
+//     Dispatch: gx = 9 (72 Wave32 subgroups >= 65), local_size_x = 256, 0 B LDS!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf { vec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int d[]; };
 
@@ -94,7 +102,7 @@ void main() {
                 }
             }
         }
-    } else {
+    } else if (pc.mode == 1u) {
         uint sgGlobal = gl_WorkGroupID.x * 8u + gl_SubgroupID;
         uint lane = gl_SubgroupInvocationID;
         uint b = sgGlobal / 33u;
@@ -127,6 +135,59 @@ void main() {
             float decay = exp(SA.d[lane] * sp);
             BA.d[base + lane]       = beta;
             BA.d[base + 32u + lane] = decay;
+        }
+    } else {
+        // Mode 2: B=1 Single-Token Fused Conv1d + SiLU + History Update + Q/K L2 Norm + Beta/Decay
+        uint sgGlobal = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        if (sgGlobal < 64u) {
+            uint chBase = sgGlobal * 128u + lane * 4u;
+            uint ch4    = chBase >> 2;
+            Vec4Buf QKVZ4 = Vec4Buf(pc.qkvz_addr);
+            Vec4Buf CW4   = Vec4Buf(pc.conv_w_addr);
+            Vec4Buf ST4   = Vec4Buf(pc.conv_st_addr);
+            Vec4Buf OUT4  = Vec4Buf(pc.conv_out_addr);
+
+            vec4 cur = QKVZ4.d[ch4];
+            vec4 h0  = ST4.d[0u * 2048u + ch4];
+            vec4 h1  = ST4.d[1u * 2048u + ch4];
+            vec4 h2  = ST4.d[2u * 2048u + ch4];
+            vec4 w0  = CW4.d[chBase + 0u];
+            vec4 w1  = CW4.d[chBase + 1u];
+            vec4 w2  = CW4.d[chBase + 2u];
+            vec4 w3  = CW4.d[chBase + 3u];
+
+            vec4 cv = vec4(
+                w0.x * h0.x + w0.y * h1.x + w0.z * h2.x + w0.w * cur.x,
+                w1.x * h0.y + w1.y * h1.y + w1.z * h2.y + w1.w * cur.y,
+                w2.x * h0.z + w2.y * h1.z + w2.z * h2.z + w2.w * cur.z,
+                w3.x * h0.w + w3.y * h1.w + w3.z * h2.w + w3.w * cur.w
+            );
+            vec4 silu = cv / (vec4(1.0) + exp(-cv));
+
+            ST4.d[0u * 2048u + ch4] = h1;
+            ST4.d[1u * 2048u + ch4] = h2;
+            ST4.d[2u * 2048u + ch4] = cur;
+
+            if (sgGlobal < 32u) {
+                float ss = dot(silu, silu);
+                float inv = inversesqrt(subgroupAdd(ss) + pc.eps);
+                OUT4.d[ch4] = silu * inv;
+            } else {
+                OUT4.d[ch4] = silu;
+            }
+        } else if (sgGlobal == 64u) {
+            F32Buf BA = F32Buf(pc.ba_addr);
+            F32Buf SA = F32Buf(pc.ssm_a_addr);
+            F32Buf DT = F32Buf(pc.ssm_dt_addr);
+            float br = BA.d[lane];
+            float ar = BA.d[32u + lane];
+            float beta = 1.0 / (1.0 + exp(-br));
+            float x = ar + DT.d[lane];
+            float sp = (x > 20.0) ? x : log(1.0 + exp(x));
+            float decay = exp(SA.d[lane] * sp);
+            BA.d[lane]       = beta;
+            BA.d[32u + lane] = decay;
         }
     }
 }

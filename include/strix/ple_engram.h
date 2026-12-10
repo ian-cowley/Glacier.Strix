@@ -53,10 +53,15 @@ public:
     static constexpr float kQwen4PleFp8Scale = 8.72802734375e-3f;
 
     PleEngramEngine() = default;
+    ~PleEngramEngine();
+
+    PleEngramEngine(const PleEngramEngine&) = delete;
+    PleEngramEngine& operator=(const PleEngramEngine&) = delete;
 
     // Bind to the loaded GgufArchive containing `per_layer_token_embd.weight`.
     // Supports Q8_0 (136 B/row), FP8 E4M3FN stored as GgmlType::I8 (128 B/row), BF16, F16, and F32.
     bool init(const GgufArchive& archive, const PleConfig& cfg, std::string* err = nullptr);
+    void destroy();
 
     bool is_enabled() const { return table_ptr_ != nullptr; }
     bool is_fp8_e4m3() const { return table_type_ == GgmlType::I8; }
@@ -96,6 +101,8 @@ public:
     void gather_tree(const int32_t* tokens, const int32_t* parent_idx, int32_t n_nodes, float* dst_batch) const;
 
 private:
+    struct Impl;
+
     PleConfig                cfg_{};
     const uint8_t*           table_ptr_   = nullptr;
     GgmlType                 table_type_  = GgmlType::Q8_0;
@@ -103,6 +110,7 @@ private:
     float                    table_scale_ = 1.0f;
     std::array<int32_t, 2>   prev_        = {-1, -1};
     alignas(64) std::array<float, 256> fp8_lut_{};
+    Impl*                    impl_        = nullptr;
 };
 
 } // namespace strix
