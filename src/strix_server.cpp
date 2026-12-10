@@ -225,6 +225,12 @@ concept HasPrefixRamOpt = requires(Opts& o, int32_t mb) {
 };
 
 template <typename Opts>
+concept HasCacheDiskOpts = requires(Opts& o, std::string d, int32_t gb) {
+    o.cache_disk_dir    = d;
+    o.cache_disk_max_gb = gb;
+};
+
+template <typename Opts>
 void try_set_opt_drafter_long_ctx(Opts& o, int32_t v) {
     if constexpr (HasHybridOpts<Opts>) {
         o.drafter_long_ctx = v;
@@ -241,6 +247,26 @@ void try_set_opt_prefix_ram_mb(Opts& o, int32_t mb) {
     } else {
         (void)o;
         (void)mb;
+    }
+}
+
+template <typename Opts>
+void try_set_opt_cache_disk_dir(Opts& o, const std::string& dir) {
+    if constexpr (HasCacheDiskOpts<Opts>) {
+        o.cache_disk_dir = dir;
+    } else {
+        (void)o;
+        (void)dir;
+    }
+}
+
+template <typename Opts>
+void try_set_opt_cache_disk_gb(Opts& o, int32_t gb) {
+    if constexpr (HasCacheDiskOpts<Opts>) {
+        o.cache_disk_max_gb = gb;
+    } else {
+        (void)o;
+        (void)gb;
     }
 }
 
@@ -1169,13 +1195,35 @@ bool query_has_flag(const std::string& query, const std::string& key) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared concurrent server context (local GPU serialized via local_gpu_mu_)
+// Shared concurrent server context (local GPU serialized via local_gpu_mu)
 // ---------------------------------------------------------------------------
+struct ActiveLeaderInfo {
+    bool                 active        = false;
+    bool                 done_prefill  = false;
+    uint64_t             req_seq       = 0;
+    uint8_t              steer_tag     = 0;
+    int32_t              prefilled_pos = 0;
+    int32_t              total_prompt  = 0;
+    std::vector<int32_t> prompt_tokens;
+    std::vector<int32_t> share_targets;
+};
+
+struct PrefillCoordState {
+    std::mutex              mu;
+    std::condition_variable cv;
+    int32_t                 waiting_short         = 0;
+    bool                    short_priority_active = false;
+    bool                    leader_yielding       = false;
+    int32_t                 short_burst_remaining = 0;
+    ActiveLeaderInfo        leader;
+};
+
 struct ServerContext {
     strix::StrixEngineImpl& engine;
     std::mutex              local_gpu_mu;
     bool                    steer_thinking_only = false;
     bool                    steer_prev_paused   = false;
+    std::atomic<bool>       steer_active{false};
     strix::team::TeamRouter team_router;
     strix::link::Psk        link_psk;
     bool                    require_secure_lan  = false;
@@ -1183,6 +1231,7 @@ struct ServerContext {
     std::atomic<int>        active_conns{0};
     std::mutex              conn_mu;
     std::condition_variable conn_cv;
+    PrefillCoordState       coord;
 };
 
 struct LocalPreparedReq {
@@ -1243,6 +1292,287 @@ LocalPreparedReq prepare_local_chat_req(const std::string& body) {
     return p;
 }
 
+uint8_t expected_steer_tag(const ServerContext& ctx, bool enable_thinking_eff) {
+    if (!ctx.steer_active.load()) return 0u;
+    if (ctx.steer_thinking_only) return enable_thinking_eff ? 1u : 0u;
+    return 1u;
+}
+
+int32_t compute_common_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return static_cast<int32_t>(i);
+}
+
+// Pre-lock tokenization + AlignToLiveFrontier + WaitForSharedPrefix + short-request classification.
+// Runs completely outside local_gpu_mu so tokenizer CPU work never blocks GPU decode!
+bool prepare_and_coalesce_local_req(ServerContext&          ctx,
+                                    const LocalPreparedReq& p,
+                                    std::vector<int32_t>&   prompt_ids,
+                                    int32_t&                out_max_tok,
+                                    bool&                   out_is_short,
+                                    std::string&            out_err_json) {
+    prompt_ids = ctx.engine.runner.tokenizer().encode(p.prompt, true);
+    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
+    if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
+        const std::string msg = "Prompt exceeds server context length ("
+                              + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
+        out_err_json = "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"invalid_request_error\"}}";
+        return false;
+    }
+
+    auto compute_max_tok = [&](size_t n_ids) -> int32_t {
+        const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(n_ids) - 8);
+        return (p.raw_max_tok <= 0.0)
+            ? std::min<int32_t>(32768, rem)
+            : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
+    };
+
+    out_max_tok = compute_max_tok(prompt_ids.size());
+    const uint8_t want_tag = expected_steer_tag(ctx, p.enable_thinking_eff);
+    const bool cache_ready = ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready();
+
+    if (cache_ready) {
+        // 1. Align across any BPE seam mismatch against RAM/Disk checkpoints
+        (void)ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(want_tag));
+
+        // 2. Align & optionally coalesce with an actively prefilling leader
+        {
+            std::unique_lock<std::mutex> lk(ctx.coord.mu);
+            if (ctx.coord.leader.active && !ctx.coord.leader.done_prefill &&
+                ctx.coord.leader.steer_tag == want_tag && !ctx.coord.leader.prompt_tokens.empty()) {
+                const uint64_t leader_seq = ctx.coord.leader.req_seq;
+                std::vector<int32_t> leader_toks = ctx.coord.leader.prompt_tokens;
+                lk.unlock();
+                (void)strix::align_tokens_to_candidate(ctx.engine.runner.tokenizer(),
+                                                       prompt_ids, leader_toks, max_ctx - 8);
+                lk.lock();
+
+                if (ctx.coord.leader.active && !ctx.coord.leader.done_prefill &&
+                    ctx.coord.leader.req_seq == leader_seq && ctx.coord.leader.steer_tag == want_tag) {
+                    const int32_t common = compute_common_prefix(prompt_ids, ctx.coord.leader.prompt_tokens);
+                    const int32_t best_cached = ctx.engine.runner.estimate_cached_prefix_len(
+                        prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+                        static_cast<int32_t>(want_tag));
+                    const bool worthwhile = (common >= 512)
+                                         && (common > ctx.coord.leader.prefilled_pos)
+                                         && (common >= best_cached + 512 ||
+                                             (common == static_cast<int32_t>(prompt_ids.size()) && common > best_cached));
+                    if (worthwhile) {
+                        auto& targets = ctx.coord.leader.share_targets;
+                        if (std::find(targets.begin(), targets.end(), common) == targets.end()) {
+                            targets.push_back(common);
+                            std::sort(targets.begin(), targets.end());
+                        }
+                        std::printf("[strix-sched] req#%llu coalescing with leader req#%llu at common=%d/%zu (leader_pos=%d)\n",
+                                    static_cast<unsigned long long>(p.req_seq),
+                                    static_cast<unsigned long long>(leader_seq),
+                                    common, prompt_ids.size(), ctx.coord.leader.prefilled_pos);
+                        std::fflush(stdout);
+                        ctx.coord.cv.wait_for(lk, std::chrono::milliseconds(20000), [&]() {
+                            return !ctx.coord.leader.active
+                                || ctx.coord.leader.req_seq != leader_seq
+                                || ctx.coord.leader.done_prefill
+                                || ctx.coord.leader.prefilled_pos >= common
+                                || !g_running.load();
+                        });
+                    }
+                }
+            }
+        }
+
+        out_max_tok = compute_max_tok(prompt_ids.size());
+        const int32_t best_cached = ctx.engine.runner.estimate_cached_prefix_len(
+            prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()),
+            static_cast<int32_t>(want_tag));
+        const int32_t np = static_cast<int32_t>(prompt_ids.size());
+        const bool small_prompt = (np <= 256 && out_max_tok <= 512);
+        const bool mostly_cached = (best_cached > 0 && best_cached * 5 >= np * 4 &&
+                                    (np - best_cached) <= 512 && out_max_tok <= 2048);
+        out_is_short = small_prompt || mostly_cached;
+    } else {
+        out_is_short = (static_cast<int32_t>(prompt_ids.size()) <= 256 && out_max_tok <= 512);
+    }
+    return true;
+}
+
+// Lock-order-safe RAII GPU lease (`local_gpu_mu` is ALWAYS locked outside `coord.mu`).
+struct LocalGpuLease {
+    ServerContext&               ctx;
+    bool                         is_short = false;
+    bool                         counted_waiting = false;
+    std::unique_lock<std::mutex> gpu_lock;
+
+    LocalGpuLease(ServerContext& c, bool short_req)
+        : ctx(c), is_short(short_req), gpu_lock(c.local_gpu_mu, std::defer_lock) {
+        if (is_short) {
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            ctx.coord.waiting_short += 1;
+            counted_waiting = true;
+        } else {
+            std::unique_lock<std::mutex> lk(ctx.coord.mu);
+            ctx.coord.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+                return (!ctx.coord.short_priority_active && !ctx.coord.leader_yielding) || !g_running.load();
+            });
+        }
+        gpu_lock.lock();
+        if (is_short) {
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            if (counted_waiting && ctx.coord.waiting_short > 0) {
+                ctx.coord.waiting_short -= 1;
+            }
+            counted_waiting = false;
+            if (ctx.coord.short_priority_active && ctx.coord.short_burst_remaining > 0) {
+                ctx.coord.short_burst_remaining -= 1;
+            }
+        }
+    }
+
+    ~LocalGpuLease() {
+        if (gpu_lock.owns_lock()) {
+            gpu_lock.unlock();
+        }
+        if (is_short) {
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            if (counted_waiting && ctx.coord.waiting_short > 0) {
+                ctx.coord.waiting_short -= 1;
+            }
+            if (ctx.coord.short_priority_active &&
+                (ctx.coord.short_burst_remaining <= 0 || ctx.coord.waiting_short == 0)) {
+                ctx.coord.short_priority_active = false;
+            }
+            ctx.coord.cv.notify_all();
+        }
+    }
+};
+
+// Registers active prefill leader state & chunk-boundary yield/coalescing callbacks on StrixEngineImpl.
+struct ScopedPrefillCoordinator {
+    ServerContext&           ctx;
+    const LocalPreparedReq&  req;
+    LocalGpuLease&           lease;
+    bool                     owns_leader = false;
+    strix::PrefillCoordHook* prev_hook   = nullptr;
+    strix::PrefillCoordHook  hook{};
+    int32_t                  yields_done = 0;
+    int32_t                  chunks_since_yield = 0;
+    double                   total_yielded_ms = 0.0;
+
+    ScopedPrefillCoordinator(ServerContext& c,
+                             const LocalPreparedReq& p,
+                             LocalGpuLease& l,
+                             const std::vector<int32_t>& prompt_ids,
+                             uint8_t steer_tag)
+        : ctx(c), req(p), lease(l), prev_hook(c.engine.prefill_coord_hook) {
+        {
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            // If another leader is temporarily yielded, preserve its active state & share_targets!
+            if (!ctx.coord.leader_yielding && !ctx.coord.leader.active) {
+                owns_leader                    = true;
+                ctx.coord.leader.active        = true;
+                ctx.coord.leader.done_prefill  = false;
+                ctx.coord.leader.req_seq       = req.req_seq;
+                ctx.coord.leader.steer_tag     = steer_tag;
+                ctx.coord.leader.prefilled_pos = 0;
+                ctx.coord.leader.total_prompt  = static_cast<int32_t>(prompt_ids.size());
+                ctx.coord.leader.prompt_tokens = prompt_ids;
+                ctx.coord.leader.share_targets.clear();
+            }
+        }
+        if (!owns_leader) {
+            ctx.engine.prefill_coord_hook = nullptr;
+            return;
+        }
+
+        hook.full_prompt_tokens = &prompt_ids;
+        hook.steer_tag          = steer_tag;
+        hook.next_share_target = [this](int32_t cur_pos) -> int32_t {
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            if (!ctx.coord.leader.active || ctx.coord.leader.req_seq != req.req_seq) return 0;
+            for (int32_t t : ctx.coord.leader.share_targets) {
+                if (t > cur_pos) return t;
+            }
+            return 0;
+        };
+        hook.on_chunk_progress = [this](int32_t cur_pos, bool saved_ckpt) {
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            if (!ctx.coord.leader.active || ctx.coord.leader.req_seq != req.req_seq) return;
+            ctx.coord.leader.prefilled_pos = cur_pos;
+            const bool reached_end = (cur_pos >= ctx.coord.leader.total_prompt);
+            if (reached_end) ctx.coord.leader.done_prefill = true;
+            bool woke_target = reached_end;
+            while (!ctx.coord.leader.share_targets.empty() &&
+                   ctx.coord.leader.share_targets.front() <= cur_pos) {
+                ctx.coord.leader.share_targets.erase(ctx.coord.leader.share_targets.begin());
+                woke_target = true;
+            }
+            if (saved_ckpt || woke_target) {
+                ctx.coord.cv.notify_all();
+            }
+        };
+        hook.should_yield = [this](int32_t /*cur_pos*/, int32_t /*rem_tokens*/) -> bool {
+            ++chunks_since_yield;
+            if (yields_done >= 8 || total_yielded_ms >= 20000.0) return false;
+            if (yields_done > 0 && chunks_since_yield < 2) return false;
+            std::lock_guard<std::mutex> lk(ctx.coord.mu);
+            return ctx.coord.waiting_short > 0;
+        };
+        hook.yield_and_wait_resume = [this]() {
+            const auto y0 = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lk(ctx.coord.mu);
+                if (ctx.coord.waiting_short <= 0) return;
+                ctx.coord.short_priority_active = true;
+                ctx.coord.leader_yielding       = true;
+                ctx.coord.short_burst_remaining = std::min<int32_t>(ctx.coord.waiting_short, 2);
+                ctx.coord.cv.notify_all();
+            }
+            lease.gpu_lock.unlock();
+            {
+                std::unique_lock<std::mutex> lk(ctx.coord.mu);
+                ctx.coord.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+                    return !ctx.coord.short_priority_active || !g_running.load();
+                });
+                ctx.coord.short_priority_active = false;
+            }
+            lease.gpu_lock.lock();
+            {
+                std::lock_guard<std::mutex> lk(ctx.coord.mu);
+                ctx.coord.leader_yielding = false;
+                ctx.coord.cv.notify_all();
+            }
+            try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
+                                         !req.enable_thinking_eff);
+            ++yields_done;
+            chunks_since_yield = 0;
+            const double yms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - y0).count();
+            total_yielded_ms += yms;
+            std::printf("[strix-sched] leader req#%llu yielded at pos=%d for %.1fms (yield #%d)\n",
+                        static_cast<unsigned long long>(req.req_seq),
+                        ctx.engine.runner.current_pos(), yms, yields_done);
+            std::fflush(stdout);
+        };
+
+        ctx.engine.prefill_coord_hook = &hook;
+    }
+
+    ~ScopedPrefillCoordinator() {
+        ctx.engine.prefill_coord_hook = prev_hook;
+        if (!owns_leader) return;
+        std::lock_guard<std::mutex> lk(ctx.coord.mu);
+        if (ctx.coord.leader.req_seq == req.req_seq) {
+            ctx.coord.leader.active        = false;
+            ctx.coord.leader.done_prefill  = true;
+            ctx.coord.leader.prompt_tokens.clear();
+            ctx.coord.leader.share_targets.clear();
+        }
+        ctx.coord.leader_yielding = false;
+        ctx.coord.cv.notify_all();
+    }
+};
+
 // Run a buffered (non-streaming) local chat completion under local_gpu_mu (used by both HTTP and /v1/team/dispatch).
 strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
                                                      const std::string& body,
@@ -1250,25 +1580,31 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
     strix::team::LocalChatResult out;
     LocalPreparedReq p = prepare_local_chat_req(body);
 
-    std::lock_guard<std::mutex> gpu_lock(ctx.local_gpu_mu);
-    try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
-                                 !p.enable_thinking_eff);
-
-    const auto prompt_ids = ctx.engine.runner.tokenizer().encode(p.prompt, true);
-    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
-    if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
-        out.ok          = false;
-        out.status_code = 400;
-        out.error       = "Prompt exceeds server context length ("
-                        + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx) + ")";
-        out.response_json = "{\"error\":{\"message\":\"" + json_escape(out.error) + "\",\"type\":\"invalid_request_error\"}}";
+    std::vector<int32_t> prompt_ids;
+    int32_t max_tok = 0;
+    bool is_short = false;
+    std::string err_json;
+    if (!prepare_and_coalesce_local_req(ctx, p, prompt_ids, max_tok, is_short, err_json)) {
+        out.ok            = false;
+        out.status_code   = 400;
+        out.error         = "Prompt exceeds server context length";
+        out.response_json = std::move(err_json);
         return out;
     }
 
-    const int32_t remaining_ctx = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
-    const int32_t max_tok = (p.raw_max_tok <= 0.0)
-        ? std::min<int32_t>(32768, remaining_ctx)
-        : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), remaining_ctx);
+    LocalGpuLease lease(ctx, is_short);
+    try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
+                                 !p.enable_thinking_eff);
+
+    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
+    if (ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+        if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
+            const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+            max_tok = (p.raw_max_tok <= 0.0)
+                ? std::min<int32_t>(32768, rem)
+                : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
+        }
+    }
 
     strix_gen_params_t gp{};
     gp.max_tokens      = max_tok;
@@ -1284,7 +1620,10 @@ strix::team::LocalChatResult run_local_chat_buffered(ServerContext&     ctx,
         static_cast<std::string*>(ud)->append(piece);
         return 0;
     };
-    ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+    {
+        ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
+        ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &full_text, &metrics);
+    }
     const size_t rem_utf8 = trailing_incomplete_utf8_len(full_text);
     if (rem_utf8 > 0 && rem_utf8 <= full_text.size()) {
         full_text.resize(full_text.size() - rem_utf8);
@@ -1364,24 +1703,28 @@ bool handle_local_chat_http(ServerContext&      ctx,
     }
 
     LocalPreparedReq p = prepare_local_chat_req(body);
-    std::lock_guard<std::mutex> gpu_lock(ctx.local_gpu_mu);
-    try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
-                                 !p.enable_thinking_eff);
-
-    const auto prompt_ids = ctx.engine.runner.tokenizer().encode(p.prompt, true);
-    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
-    if (static_cast<int32_t>(prompt_ids.size()) >= max_ctx - 8) {
-        std::string err_js = "{\"error\":{\"message\":\"Prompt exceeds server context length ("
-                           + std::to_string(prompt_ids.size()) + " >= " + std::to_string(max_ctx)
-                           + ")\",\"type\":\"invalid_request_error\"}}";
-        sink.send_json(400, err_js, member_id_hdr);
+    std::vector<int32_t> prompt_ids;
+    int32_t max_tok = 0;
+    bool is_short = false;
+    std::string err_json;
+    if (!prepare_and_coalesce_local_req(ctx, p, prompt_ids, max_tok, is_short, err_json)) {
+        sink.send_json(400, err_json, member_id_hdr);
         return false;
     }
 
-    const int32_t remaining_ctx = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
-    const int32_t max_tok = (p.raw_max_tok <= 0.0)
-        ? std::min<int32_t>(32768, remaining_ctx)
-        : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), remaining_ctx);
+    LocalGpuLease lease(ctx, is_short);
+    try_update_thinking_steering(ctx.engine.runner, ctx.steer_thinking_only, ctx.steer_prev_paused,
+                                 !p.enable_thinking_eff);
+
+    const int32_t max_ctx = ctx.engine.runner.config().max_seq_len;
+    if (ctx.engine.enable_prefix_cache && ctx.engine.runner.prefix_cache_ready()) {
+        if (ctx.engine.runner.align_to_live_frontier(prompt_ids, static_cast<int32_t>(ctx.engine.runner.prefix_steer_tag()))) {
+            const int32_t rem = std::max<int32_t>(1, max_ctx - static_cast<int32_t>(prompt_ids.size()) - 8);
+            max_tok = (p.raw_max_tok <= 0.0)
+                ? std::min<int32_t>(32768, rem)
+                : std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(p.raw_max_tok)), rem);
+        }
+    }
 
     strix_gen_params_t gp{};
     gp.max_tokens      = max_tok;
@@ -1496,7 +1839,10 @@ bool handle_local_chat_http(ServerContext&      ctx,
 
     ctx.engine.round_flush_cb = flush_cb;
     ctx.engine.round_flush_ud = &sctx;
-    ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+    {
+        ScopedPrefillCoordinator coord_guard(ctx, p, lease, prompt_ids, ctx.engine.runner.prefix_steer_tag());
+        ctx.engine.generate(prompt_ids.data(), static_cast<int32_t>(prompt_ids.size()), gp, cb, &sctx, &metrics);
+    }
     ctx.engine.round_flush_cb = nullptr;
     ctx.engine.round_flush_ud = nullptr;
 
@@ -1735,6 +2081,7 @@ void handle_debug_steer_endpoint(ServerContext& ctx, Runner& runner, const Respo
             runner.clear_steering();
             try_set_prefix_steer_tag(runner, 0u);
             runner.clear_prefix_cache();
+            ctx.steer_active.store(false);
             json = "{\"ok\":true,\"active_slots\":0}";
         } else {
             int n = runner.load_steering_file(spath);
@@ -1742,6 +2089,7 @@ void handle_debug_steer_endpoint(ServerContext& ctx, Runner& runner, const Respo
             if (n > 0 && cfrac != 0.0f) runner.set_steering_clamp(cfrac);
             try_set_prefix_steer_tag(runner, (n > 0 && runner.steering_enabled()) ? 1u : 0u);
             if (n >= 0) runner.clear_prefix_cache();
+            ctx.steer_active.store(runner.steering_enabled());
             json = (n >= 0)
                 ? ("{\"ok\":true,\"active_slots\":" + std::to_string(n) + ",\"clamp_frac\":" + std::to_string(cfrac) + "}")
                 : "{\"ok\":false,\"error\":\"failed to load steering file\"}";
@@ -2156,6 +2504,12 @@ int main(int argc, char** argv) {
         const int32_t v = std::atoi(e);
         if (v > 0) try_set_opt_drafter_long_ctx(opts, v);
     }
+    if (const char* e = std::getenv("STRIX_CACHE_DISK")) {
+        try_set_opt_cache_disk_dir(opts, e);
+    }
+    if (const char* e = std::getenv("STRIX_CACHE_DISK_GB")) {
+        try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(e)));
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2211,6 +2565,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-prefix-cache")        prefix_cache = false;
         else if (a == "--prefix-ram-mb")          try_set_opt_prefix_ram_mb(opts, std::max(0, std::atoi(next_val().c_str())));
+        else if (a == "--cache-disk")             try_set_opt_cache_disk_dir(opts, next_val());
+        else if (a == "--cache-disk-gb")          try_set_opt_cache_disk_gb(opts, std::max(0, std::atoi(next_val().c_str())));
         else if (a == "--test-prefix-cache") {
             std::string report;
             const bool ok = strix::run_prefix_cache_selftest(&report);
@@ -2252,6 +2608,7 @@ int main(int argc, char** argv) {
     ServerContext srv_ctx{engine};
     srv_ctx.steer_thinking_only = steer_thinking_only;
     srv_ctx.require_secure_lan  = require_secure_lan;
+    srv_ctx.steer_active.store(try_steering_enabled(engine.runner));
 
     if (!link_psk_file.empty()) {
         std::string perr;
@@ -2312,7 +2669,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string hybrid_banner = format_hybrid_banner(engine.speculator);
-    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, Hadamard=%s, Steer=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
+    const std::string disk_banner = opts.cache_disk_dir.empty()
+        ? std::string("OFF")
+        : (opts.cache_disk_dir + "(" + std::to_string(engine.runner.disk_cache_budget_bytes() >> 30) + "GiB)");
+    std::printf("[strix-serve] Listening on http://%s:%d (Qwen4-35B-A3B, Vulkan 1.4 RADV, KV=%s, Batch=%d, MTP=%s%s, DFlash2=%s, Lookup=%s(max=%d)%s, PrefixCache=%s, DiskCache=%s, Hadamard=%s, Steer=%s, StrixLinkPQ=%s, SecureLAN=%s)\n",
                 host.c_str(), port,
                 opts.use_int8_kv ? "INT8" : "FP16",
                 engine.runner.config().max_batch,
@@ -2323,6 +2683,7 @@ int main(int argc, char** argv) {
                 engine.speculator.lookup_max(),
                 hybrid_banner.c_str(),
                 prefix_cache ? "ON" : "OFF",
+                disk_banner.c_str(),
                 engine.runner.options().use_hadamard_tier2 ? "ON" : "OFF",
                 try_steering_enabled(engine.runner) ? (steer_thinking_only ? "ON(thinking-only)" : "ON") : "OFF",
                 srv_ctx.link_psk.valid ? "ON(X25519+ML-KEM-768+ChaCha20-Poly1305)" : "OFF",

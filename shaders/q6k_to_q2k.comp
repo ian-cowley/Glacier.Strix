@@ -1,0 +1,169 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// On-GPU Q6_K -> canonical GGML Q2_K quantizer (0 B LDS, 0 host staging, non-ReBAR safe).
+// Each Wave32 subgroup processes 1 superblock of 256 elements:
+//   Q6_K: 210 B (105 x uint16) -> Q2_K: 84 B (21 x uint32: scales[16], qs[64], fp16 d, fp16 dmin).
+// Dispatch: n_wg = (N * (K >> 8) + 3) >> 2, gx = min(n_wg, 32768), gy = (n_wg + 32767) / 32768,
+//           local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Buf { uint d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint     K;
+    uint     N;
+} pc;
+
+void subblock_sc_min(float w, out float sc_out, out float m_out) {
+    float mn = w;
+    float mx = w;
+    mn = min(mn, subgroupShuffleXor(mn, 1u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    mn = min(mn, subgroupShuffleXor(mn, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mn = min(mn, subgroupShuffleXor(mn, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mn = min(mn, subgroupShuffleXor(mn, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    if (mn > 0.0) mn = 0.0;
+    m_out  = -mn;
+    sc_out = (mx > mn) ? ((mx - mn) * (1.0 / 3.0)) : 0.0;
+}
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint nb = pc.K >> 8;
+    uint total_blks = pc.N * nb;
+    uint g_warp = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 4u + warp;
+    if (g_warp >= total_blks) return;
+
+    U16Buf S = U16Buf(pc.src_addr + uint64_t(g_warp) * 210ul);
+    U32Buf D = U32Buf(pc.dst_addr + uint64_t(g_warp) * 84ul);
+
+    uint is = lane >> 4;
+    uint b_shift = (lane & 1u) * 8u;
+    uint l_half = lane >> 1;
+
+    float d_q6 = unpackHalf2x16(uint(S.d[104u])).x;
+
+    // n = 0 (elements 0..127 -> subblocks 0+is, 2+is, 4+is, 6+is)
+    uint ql0_a = (uint(S.d[0u  + l_half]) >> b_shift) & 0xFFu;
+    uint ql1_a = (uint(S.d[16u + l_half]) >> b_shift) & 0xFFu;
+    uint qh_a  = (uint(S.d[64u + l_half]) >> b_shift) & 0xFFu;
+    float w0 = d_q6 * float(bitfieldExtract(int(uint(S.d[96u])), int(is * 8u), 8)) * float(int((ql0_a & 0xFu) | (((qh_a >> 0u) & 3u) << 4)) - 32);
+    float w1 = d_q6 * float(bitfieldExtract(int(uint(S.d[97u])), int(is * 8u), 8)) * float(int((ql1_a & 0xFu) | (((qh_a >> 2u) & 3u) << 4)) - 32);
+    float w2 = d_q6 * float(bitfieldExtract(int(uint(S.d[98u])), int(is * 8u), 8)) * float(int((ql0_a >> 4u)  | (((qh_a >> 4u) & 3u) << 4)) - 32);
+    float w3 = d_q6 * float(bitfieldExtract(int(uint(S.d[99u])), int(is * 8u), 8)) * float(int((ql1_a >> 4u)  | (((qh_a >> 6u) & 3u) << 4)) - 32);
+
+    // n = 1 (elements 128..255 -> subblocks 8+is, 10+is, 12+is, 14+is)
+    uint ql0_b = (uint(S.d[32u + l_half]) >> b_shift) & 0xFFu;
+    uint ql1_b = (uint(S.d[48u + l_half]) >> b_shift) & 0xFFu;
+    uint qh_b  = (uint(S.d[80u + l_half]) >> b_shift) & 0xFFu;
+    float w4 = d_q6 * float(bitfieldExtract(int(uint(S.d[100u])), int(is * 8u), 8)) * float(int((ql0_b & 0xFu) | (((qh_b >> 0u) & 3u) << 4)) - 32);
+    float w5 = d_q6 * float(bitfieldExtract(int(uint(S.d[101u])), int(is * 8u), 8)) * float(int((ql1_b & 0xFu) | (((qh_b >> 2u) & 3u) << 4)) - 32);
+    float w6 = d_q6 * float(bitfieldExtract(int(uint(S.d[102u])), int(is * 8u), 8)) * float(int((ql0_b >> 4u)  | (((qh_b >> 4u) & 3u) << 4)) - 32);
+    float w7 = d_q6 * float(bitfieldExtract(int(uint(S.d[103u])), int(is * 8u), 8)) * float(int((ql1_b >> 4u)  | (((qh_b >> 6u) & 3u) << 4)) - 32);
+
+    float sc0, mn0, sc1, mn1, sc2, mn2, sc3, mn3;
+    float sc4, mn4, sc5, mn5, sc6, mn6, sc7, mn7;
+    subblock_sc_min(w0, sc0, mn0);
+    subblock_sc_min(w1, sc1, mn1);
+    subblock_sc_min(w2, sc2, mn2);
+    subblock_sc_min(w3, sc3, mn3);
+    subblock_sc_min(w4, sc4, mn4);
+    subblock_sc_min(w5, sc5, mn5);
+    subblock_sc_min(w6, sc6, mn6);
+    subblock_sc_min(w7, sc7, mn7);
+
+    float local_max_sc = max(max(max(sc0, sc1), max(sc2, sc3)), max(max(sc4, sc5), max(sc6, sc7)));
+    float local_max_mn = max(max(max(mn0, mn1), max(mn2, mn3)), max(max(mn4, mn5), max(mn6, mn7)));
+    float max_sc = subgroupMax(local_max_sc);
+    float max_mn = subgroupMax(local_max_mn);
+
+    uint d_dm_u32 = packHalf2x16(vec2(max_sc * (1.0 / 15.0), max_mn * (1.0 / 15.0)));
+    vec2 dm = unpackHalf2x16(d_dm_u32);
+    float df  = dm.x;
+    float dmf = dm.y;
+    float inv_df  = (df  > 0.0) ? (1.0 / df)  : 0.0;
+    float inv_dmf = (dmf > 0.0) ? (1.0 / dmf) : 0.0;
+
+    uint sq0 = uint(clamp(int(roundEven(sc0 * inv_df)), 0, 15));
+    uint sq1 = uint(clamp(int(roundEven(sc1 * inv_df)), 0, 15));
+    uint sq2 = uint(clamp(int(roundEven(sc2 * inv_df)), 0, 15));
+    uint sq3 = uint(clamp(int(roundEven(sc3 * inv_df)), 0, 15));
+    uint sq4 = uint(clamp(int(roundEven(sc4 * inv_df)), 0, 15));
+    uint sq5 = uint(clamp(int(roundEven(sc5 * inv_df)), 0, 15));
+    uint sq6 = uint(clamp(int(roundEven(sc6 * inv_df)), 0, 15));
+    uint sq7 = uint(clamp(int(roundEven(sc7 * inv_df)), 0, 15));
+
+    uint mq0 = uint(clamp(int(roundEven(mn0 * inv_dmf)), 0, 15));
+    uint mq1 = uint(clamp(int(roundEven(mn1 * inv_dmf)), 0, 15));
+    uint mq2 = uint(clamp(int(roundEven(mn2 * inv_dmf)), 0, 15));
+    uint mq3 = uint(clamp(int(roundEven(mn3 * inv_dmf)), 0, 15));
+    uint mq4 = uint(clamp(int(roundEven(mn4 * inv_dmf)), 0, 15));
+    uint mq5 = uint(clamp(int(roundEven(mn5 * inv_dmf)), 0, 15));
+    uint mq6 = uint(clamp(int(roundEven(mn6 * inv_dmf)), 0, 15));
+    uint mq7 = uint(clamp(int(roundEven(mn7 * inv_dmf)), 0, 15));
+
+    uint sb0 = sq0 | (mq0 << 4);
+    uint sb1 = sq1 | (mq1 << 4);
+    uint sb2 = sq2 | (mq2 << 4);
+    uint sb3 = sq3 | (mq3 << 4);
+    uint sb4 = sq4 | (mq4 << 4);
+    uint sb5 = sq5 | (mq5 << 4);
+    uint sb6 = sq6 | (mq6 << 4);
+    uint sb7 = sq7 | (mq7 << 4);
+
+    uint q0 = (sq0 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w0 + dmf * float(mq0)) / (df * float(sq0)))), 0, 3)) : 0u;
+    uint q1 = (sq1 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w1 + dmf * float(mq1)) / (df * float(sq1)))), 0, 3)) : 0u;
+    uint q2 = (sq2 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w2 + dmf * float(mq2)) / (df * float(sq2)))), 0, 3)) : 0u;
+    uint q3 = (sq3 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w3 + dmf * float(mq3)) / (df * float(sq3)))), 0, 3)) : 0u;
+    uint q4 = (sq4 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w4 + dmf * float(mq4)) / (df * float(sq4)))), 0, 3)) : 0u;
+    uint q5 = (sq5 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w5 + dmf * float(mq5)) / (df * float(sq5)))), 0, 3)) : 0u;
+    uint q6 = (sq6 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w6 + dmf * float(mq6)) / (df * float(sq6)))), 0, 3)) : 0u;
+    uint q7 = (sq7 > 0u && df > 0.0) ? uint(clamp(int(roundEven((w7 + dmf * float(mq7)) / (df * float(sq7)))), 0, 3)) : 0u;
+
+    uint b_n0 = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+    uint b_n1 = q4 | (q5 << 2) | (q6 << 4) | (q7 << 6);
+
+    uint src_base = (lane & 7u) * 4u;
+    uint w_n0 = subgroupShuffle(b_n0, src_base + 0u)
+              | (subgroupShuffle(b_n0, src_base + 1u) << 8)
+              | (subgroupShuffle(b_n0, src_base + 2u) << 16)
+              | (subgroupShuffle(b_n0, src_base + 3u) << 24);
+    uint w_n1 = subgroupShuffle(b_n1, src_base + 0u)
+              | (subgroupShuffle(b_n1, src_base + 1u) << 8)
+              | (subgroupShuffle(b_n1, src_base + 2u) << 16)
+              | (subgroupShuffle(b_n1, src_base + 3u) << 24);
+    if (lane < 8u) {
+        D.d[4u + lane] = w_n0;
+    } else if (lane < 16u) {
+        D.d[12u + (lane - 8u)] = w_n1;
+    }
+
+    uint o0 = subgroupShuffle(sb0, 16u);
+    uint o1 = subgroupShuffle(sb1, 16u);
+    uint o2 = subgroupShuffle(sb2, 16u);
+    uint o3 = subgroupShuffle(sb3, 16u);
+    uint o4 = subgroupShuffle(sb4, 16u);
+    uint o5 = subgroupShuffle(sb5, 16u);
+    uint o6 = subgroupShuffle(sb6, 16u);
+    uint o7 = subgroupShuffle(sb7, 16u);
+    if (lane == 0u) {
+        D.d[0u]  = sb0 | (o0 << 8) | (sb1 << 16) | (o1 << 24);
+        D.d[1u]  = sb2 | (o2 << 8) | (sb3 << 16) | (o3 << 24);
+        D.d[2u]  = sb4 | (o4 << 8) | (sb5 << 16) | (o5 << 24);
+        D.d[3u]  = sb6 | (o6 << 8) | (sb7 << 16) | (o7 << 24);
+        D.d[20u] = d_dm_u32;
+    }
+}

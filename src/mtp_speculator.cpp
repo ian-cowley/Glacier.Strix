@@ -738,20 +738,26 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
 
         int32_t cursor = cached_n;
         if (prev_boundary > cursor && (n_prompt - prev_boundary) >= 16) {
-            if (!runner.prefill(prompt_tokens + cursor, prev_boundary - cursor, cursor, nullptr, /*compute_logits=*/false)) {
+            if (!runner.prefill(prompt_tokens + cursor, prev_boundary - cursor, cursor, nullptr, /*compute_logits=*/false, prefill_coord_hook)) {
                 return -1;
             }
             runner.save_prefix_checkpoint(/*is_boundary=*/true, /*has_end_state=*/false, static_cast<int32_t>(active_steer_tag));
+            if (prefill_coord_hook && prefill_coord_hook->on_chunk_progress) {
+                prefill_coord_hook->on_chunk_progress(runner.current_pos(), /*saved_ckpt=*/true);
+            }
             cursor = prev_boundary;
         }
         if (tail_boundary > cursor && (n_prompt - tail_boundary) >= 64) {
-            if (!runner.prefill(prompt_tokens + cursor, tail_boundary - cursor, cursor, nullptr, /*compute_logits=*/false)) {
+            if (!runner.prefill(prompt_tokens + cursor, tail_boundary - cursor, cursor, nullptr, /*compute_logits=*/false, prefill_coord_hook)) {
                 return -1;
             }
             runner.save_prefix_checkpoint(/*is_boundary=*/false, /*has_end_state=*/false, static_cast<int32_t>(active_steer_tag));
+            if (prefill_coord_hook && prefill_coord_hook->on_chunk_progress) {
+                prefill_coord_hook->on_chunk_progress(runner.current_pos(), /*saved_ckpt=*/true);
+            }
             cursor = tail_boundary;
         }
-        if (!runner.prefill(prompt_tokens + cursor, n_prompt - cursor, cursor, nullptr, /*compute_logits=*/true)) {
+        if (!runner.prefill(prompt_tokens + cursor, n_prompt - cursor, cursor, nullptr, /*compute_logits=*/true, prefill_coord_hook)) {
             return -1;
         }
     }
@@ -760,6 +766,9 @@ int32_t StrixEngineImpl::generate(const int32_t* prompt_tokens,
     // Save pre-assistant checkpoint (L_prompt) as boundary + end-state so Turn 2 w/ stripped <think> OR exact replay hits!
     if (enable_prefix_cache && n_prompt >= 32) {
         runner.save_prefix_checkpoint(/*is_boundary=*/true, /*has_end_state=*/true, static_cast<int32_t>(active_steer_tag));
+    }
+    if (prefill_coord_hook && prefill_coord_hook->on_chunk_progress) {
+        prefill_coord_hook->on_chunk_progress(n_prompt, /*saved_ckpt=*/true);
     }
 
     // Populate O(1) Prompt-Lookup suffix index from the full prompt (0 GPU cost, < 0.1 ms on Zen 5!)

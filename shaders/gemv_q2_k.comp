@@ -1,0 +1,186 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Wave32 BDA Q2_K x Q8_1 DP4A GEMV (0 B LDS, RDNA 2 signed v_dot4_i32_i8 safe):
+//   - Q2_K weights (84 B/256): 2-bit quants in {0,1,2,3} have sign bit 0 -> signed dotPacked4x8EXT exact.
+//   - Standard Q8_1 activations (xQ: int8[B, K], xDS: vec2(d_x, sum_32)):
+//     Reconstructs each 16-element sum(x) in-register via dotPacked4x8EXT(0x01010101, int(x4)) * d_x.
+//   - Supports B = 1..MAX_B (1..8) and configurable vocab_n (pc.N, e.g. 98,304 or 248,320).
+// Dispatch: n_wg = (N + 3) / 4, gx = min(n_wg, 32768), gy = (n_wg + 32767) / 32768,
+//           local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t xds_addr;
+    uint64_t y_addr;
+    uint K;
+    uint N;
+    uint B;
+    uint flags;
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 4u + warp;
+    if (row >= pc.N) return;
+
+    uint nb   = pc.K >> 8;
+    uint nb32 = pc.K >> 5;
+    uint k4   = pc.K >> 2;
+
+    U32Buf  W   = U32Buf(pc.w_addr + uint64_t(row) * uint64_t(nb) * 84ul);
+    U32Buf  XQ  = U32Buf(pc.x_addr);
+    Vec2Buf XDS = Vec2Buf(pc.xds_addr);
+
+    float acc[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) acc[bi] = 0.0;
+
+    uint blk0 = lane >> 2;
+    uint sub4 = lane & 3u;
+    uint n    = sub4 >> 1;
+    uint is   = sub4 & 1u;
+
+    for (uint blk = blk0; blk < nb; blk += 8u) {
+        uint wi = blk * 21u;
+        vec2 dm = unpackHalf2x16(W.d[wi + 20u]);
+
+        uint sc01 = W.d[wi + n * 2u + 0u];
+        uint sc23 = W.d[wi + n * 2u + 1u];
+        uint sb0 = (sc01 >> (is * 8u)) & 0xFFu;
+        uint sb1 = (sc01 >> ((2u + is) * 8u)) & 0xFFu;
+        uint sb2 = (sc23 >> (is * 8u)) & 0xFFu;
+        uint sb3 = (sc23 >> ((2u + is) * 8u)) & 0xFFu;
+
+        uint qOff = wi + 4u + sub4 * 4u;
+        uint q0 = W.d[qOff + 0u];
+        uint q1 = W.d[qOff + 1u];
+        uint q2 = W.d[qOff + 2u];
+        uint q3 = W.d[qOff + 3u];
+
+        uint xblkOff = blk * 8u + n * 4u;
+        uint xqOff   = xblkOff * 8u + is * 4u;
+
+        // j = 0 (shift 0)
+        {
+            float dsc = dm.x * float(sb0 & 0x0Fu);
+            float dmn = dm.y * float(sb0 >> 4u);
+            int w0 = int(q0 & 0x03030303u);
+            int w1 = int(q1 & 0x03030303u);
+            int w2 = int(q2 & 0x03030303u);
+            int w3 = int(q3 & 0x03030303u);
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xqOff;
+                    int x0 = int(XQ.d[xb + 0u]);
+                    int x1 = int(XQ.d[xb + 1u]);
+                    int x2 = int(XQ.d[xb + 2u]);
+                    int x3 = int(XQ.d[xb + 3u]);
+                    int dot_qx = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+                               + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3);
+                    int sum_x  = dotPacked4x8EXT(0x01010101, x0) + dotPacked4x8EXT(0x01010101, x1)
+                               + dotPacked4x8EXT(0x01010101, x2) + dotPacked4x8EXT(0x01010101, x3);
+                    float dx = XDS.d[bi * nb32 + xblkOff + 0u].x;
+                    acc[bi] += dx * (dsc * float(dot_qx) - dmn * float(sum_x));
+                }
+            }
+        }
+        // j = 1 (shift 2)
+        {
+            float dsc = dm.x * float(sb1 & 0x0Fu);
+            float dmn = dm.y * float(sb1 >> 4u);
+            int w0 = int((q0 >> 2u) & 0x03030303u);
+            int w1 = int((q1 >> 2u) & 0x03030303u);
+            int w2 = int((q2 >> 2u) & 0x03030303u);
+            int w3 = int((q3 >> 2u) & 0x03030303u);
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xqOff + 8u;
+                    int x0 = int(XQ.d[xb + 0u]);
+                    int x1 = int(XQ.d[xb + 1u]);
+                    int x2 = int(XQ.d[xb + 2u]);
+                    int x3 = int(XQ.d[xb + 3u]);
+                    int dot_qx = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+                               + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3);
+                    int sum_x  = dotPacked4x8EXT(0x01010101, x0) + dotPacked4x8EXT(0x01010101, x1)
+                               + dotPacked4x8EXT(0x01010101, x2) + dotPacked4x8EXT(0x01010101, x3);
+                    float dx = XDS.d[bi * nb32 + xblkOff + 1u].x;
+                    acc[bi] += dx * (dsc * float(dot_qx) - dmn * float(sum_x));
+                }
+            }
+        }
+        // j = 2 (shift 4)
+        {
+            float dsc = dm.x * float(sb2 & 0x0Fu);
+            float dmn = dm.y * float(sb2 >> 4u);
+            int w0 = int((q0 >> 4u) & 0x03030303u);
+            int w1 = int((q1 >> 4u) & 0x03030303u);
+            int w2 = int((q2 >> 4u) & 0x03030303u);
+            int w3 = int((q3 >> 4u) & 0x03030303u);
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xqOff + 16u;
+                    int x0 = int(XQ.d[xb + 0u]);
+                    int x1 = int(XQ.d[xb + 1u]);
+                    int x2 = int(XQ.d[xb + 2u]);
+                    int x3 = int(XQ.d[xb + 3u]);
+                    int dot_qx = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+                               + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3);
+                    int sum_x  = dotPacked4x8EXT(0x01010101, x0) + dotPacked4x8EXT(0x01010101, x1)
+                               + dotPacked4x8EXT(0x01010101, x2) + dotPacked4x8EXT(0x01010101, x3);
+                    float dx = XDS.d[bi * nb32 + xblkOff + 2u].x;
+                    acc[bi] += dx * (dsc * float(dot_qx) - dmn * float(sum_x));
+                }
+            }
+        }
+        // j = 3 (shift 6)
+        {
+            float dsc = dm.x * float(sb3 & 0x0Fu);
+            float dmn = dm.y * float(sb3 >> 4u);
+            int w0 = int((q0 >> 6u) & 0x03030303u);
+            int w1 = int((q1 >> 6u) & 0x03030303u);
+            int w2 = int((q2 >> 6u) & 0x03030303u);
+            int w3 = int((q3 >> 6u) & 0x03030303u);
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xqOff + 24u;
+                    int x0 = int(XQ.d[xb + 0u]);
+                    int x1 = int(XQ.d[xb + 1u]);
+                    int x2 = int(XQ.d[xb + 2u]);
+                    int x3 = int(XQ.d[xb + 3u]);
+                    int dot_qx = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+                               + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3);
+                    int sum_x  = dotPacked4x8EXT(0x01010101, x0) + dotPacked4x8EXT(0x01010101, x1)
+                               + dotPacked4x8EXT(0x01010101, x2) + dotPacked4x8EXT(0x01010101, x3);
+                    float dx = XDS.d[bi * nb32 + xblkOff + 3u].x;
+                    acc[bi] += dx * (dsc * float(dot_qx) - dmn * float(sum_x));
+                }
+            }
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+        if (bi < pc.B) {
+            float s = subgroupAdd(acc[bi]);
+            if (lane == 0u) {
+                uint yidx = bi * pc.N + row;
+                if ((pc.flags & 1u) != 0u) Y.d[yidx] += s;
+                else Y.d[yidx] = s;
+            }
+        }
+    }
+}

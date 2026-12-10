@@ -124,6 +124,8 @@ struct RuntimeOptions {
     bool        hybrid_router        = false; // Safe-Fallback Hybrid Drafter Router (DFlash2 <-> blk.40 MTP)
     int32_t     drafter_long_ctx     = 8192;  // pos >= drafter_long_ctx routes directly to blk.40 MTP
     int32_t     prefix_cache_ram_mb  = -1;    // -1 = auto generous host-RAM spillover budget; 0 = VRAM only
+    std::string cache_disk_dir;               // --cache-disk <dir>: NVMe prefix cache dir (empty = disabled)
+    int32_t     cache_disk_max_gb    = 64;    // --cache-disk-gb <N>: disk budget in GiB (0 = auto min(free/2, 64 GiB))
 
     // Tier 2 Optional Controls (disabled by default for strictly lossless Tier 1!)
     bool        use_bf16_deltanet_state = false;

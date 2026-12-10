@@ -100,6 +100,10 @@ private:
 
     VkComputePipeline p_ops_{};
     VkComputePipeline p_attn_{};
+    VkComputePipeline p_q6k_to_q2k_{};
+    VkComputePipeline p_gemv_q2k_[4]{}; // MAX_B buckets: 1, 3, 5, 8
+    VkComputePipeline p_topk_s1_{};
+    VkComputePipeline p_topk_s2_{};
 
     bool    loaded_          = false;
     int32_t quant_mode_      = 2;
@@ -158,6 +162,26 @@ private:
     VkBufferRef q8_q_{};       // [max_target_batch, 10240] int8 (for cmd_linear)
     VkBufferRef q8_ds_{};      // [max_target_batch, 10240/32] vec2
 
+    // Q2_K coarse LM head + 2-stage radix Top-K -> exact Q6_K rescore buffers
+    static constexpr uint32_t kRescoreK          = 64u;
+    static constexpr uint32_t kDraftPrefixVocab  = 98304u;
+    static constexpr int32_t  kRescoreWindowSteps = 32;
+    VkBufferRef q2k_head_{};          // [vocab_size, d_model] Q2_K (~166.87 MB, lazy on-GPU quant)
+    VkBufferRef topk_scratch_vals_{}; // [7, 2048] F32
+    VkBufferRef topk_scratch_ids_{};  // [7, 2048] U32
+    VkBufferRef coarse_ids_{};        // [7, kRescoreK] U32 (host-visible for selector ID remap)
+    VkBufferRef coarse_vals_{};       // [7, kRescoreK] F32
+    VkBufferRef rescore_logits_{};    // [7, kRescoreK] F32
+
+    bool     q2k_ready_            = false;
+    uint64_t q2k_src_bda_          = 0;
+    uint32_t q2k_src_rows_         = 0;
+    uint32_t q2k_src_cols_         = 0;
+    int32_t  rescore_mode_         = 1; // 0=off (16K), 1=auto (98K->248K), 2=98K, 3=248K
+    int32_t  rescore_248k_window_  = 0;
+    int32_t  last_draft_start_pos_ = -1;
+    uint64_t last_target_out_bda_  = 0;
+
     std::vector<float> sel_hidden_f32_; // [rank, D] F32 cached in system RAM
     std::vector<float> h_norm_cache_;   // [B, D] F32 cached copy per draft_block
     std::vector<float> gate_cache_;     // [B - 1, rank] F32 cached selector gates per draft_block
@@ -172,12 +196,13 @@ private:
         VkCommandBuffer cb             = VK_NULL_HANDLE;
         bool            valid          = false;
         uint32_t        n_draft        = 0;
-        bool            use_shortlist  = false;
+        uint32_t        vocab_mode     = 0; // 0=16K shortlist, 1=98K Q2K->Q6K, 2=248K Q2K->Q6K, 3=full lmhead
         uint32_t        lm_vocab       = 0;
         uint64_t        target_out_bda = 0;
     };
     static constexpr int32_t kMaxDraftCbSlots = 8; // n_draft in 1..7 direct-mapped
-    std::array<DraftCbSlot, kMaxDraftCbSlots> draft_cb_cache_{};
+    static constexpr int32_t kMaxDraftCbModes = 4; // 0=16K, 1=98K, 2=248K, 3=full
+    std::array<std::array<DraftCbSlot, kMaxDraftCbModes>, kMaxDraftCbSlots> draft_cb_cache_{};
 };
 
 } // namespace strix

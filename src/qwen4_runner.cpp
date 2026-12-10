@@ -13,6 +13,10 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -22,6 +26,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <limits>
 #include <sstream>
 #include <tuple>
 
@@ -171,7 +177,687 @@ int32_t select_host_victim_ckpt(const CkptArray& ckpts,
     return best;
 }
 
+// ============================================================================
+// Self-contained SHA-256 + CRC64-ECMA-182 + STRXCKP1 Binary Codec
+// ============================================================================
+constexpr uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32u - n)); }
+
+struct Sha256Stream {
+    uint32_t state[8]{};
+    uint64_t total_bits = 0;
+    uint8_t  buf[64]{};
+    size_t   buf_len = 0;
+
+    Sha256Stream() noexcept { reset(); }
+
+    void reset() noexcept {
+        state[0] = 0x6a09e667u; state[1] = 0xbb67ae85u;
+        state[2] = 0x3c6ef372u; state[3] = 0xa54ff53au;
+        state[4] = 0x510e527fu; state[5] = 0x9b05688cu;
+        state[6] = 0x1f83d9abu; state[7] = 0x5be0cd19u;
+        total_bits = 0;
+        buf_len = 0;
+    }
+
+    void transform(const uint8_t block[64]) noexcept {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + kSha256K[i] + w[i];
+            const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const void* data, size_t len) noexcept {
+        const auto* p = static_cast<const uint8_t*>(data);
+        total_bits += static_cast<uint64_t>(len) * 8ULL;
+        size_t i = 0;
+        if (buf_len > 0) {
+            const size_t take = std::min(64u - buf_len, len);
+            std::memcpy(buf + buf_len, p, take);
+            buf_len += take;
+            i += take;
+            if (buf_len == 64) {
+                transform(buf);
+                buf_len = 0;
+            }
+        }
+        while (i + 64 <= len) {
+            transform(p + i);
+            i += 64;
+        }
+        if (i < len) {
+            buf_len = len - i;
+            std::memcpy(buf, p + i, buf_len);
+        }
+    }
+
+    void update_str(const std::string& s) noexcept {
+        const uint32_t len = static_cast<uint32_t>(s.size());
+        update(&len, sizeof(len));
+        if (len > 0) update(s.data(), len);
+    }
+
+    template <typename T>
+    void update_pod(const T& v) noexcept {
+        update(&v, sizeof(T));
+    }
+
+    std::array<uint8_t, 32> finish() noexcept {
+        uint8_t pad_byte = 0x80u;
+        const uint64_t saved_bits = total_bits;
+        update(&pad_byte, 1);
+        const uint8_t zero = 0u;
+        while (buf_len != 56) {
+            update(&zero, 1);
+        }
+        uint8_t len_be[8];
+        for (int i = 0; i < 8; ++i) {
+            len_be[i] = static_cast<uint8_t>((saved_bits >> ((7 - i) * 8)) & 0xFFu);
+        }
+        update(len_be, 8);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4]     = static_cast<uint8_t>((state[i] >> 24) & 0xFFu);
+            out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xFFu);
+            out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xFFu);
+            out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xFFu);
+        }
+        return out;
+    }
+};
+
+std::string hex_encode(const uint8_t* p, size_t n) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(kHex[(p[i] >> 4) & 0xFu]);
+        out.push_back(kHex[p[i] & 0xFu]);
+    }
+    return out;
+}
+
+const std::array<uint64_t, 256>& crc64_ecma_table() {
+    static const std::array<uint64_t, 256> tbl = []() {
+        std::array<uint64_t, 256> t{};
+        constexpr uint64_t kPoly = 0xC96C5795D7870F42ULL; // CRC-64-ECMA-182 reflected
+        for (uint64_t i = 0; i < 256; ++i) {
+            uint64_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1ULL) ? ((c >> 1) ^ kPoly) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    return tbl;
+}
+
+inline uint64_t crc64_ecma_update(uint64_t crc, const void* data, size_t len) noexcept {
+    const auto& tbl = crc64_ecma_table();
+    const auto* p = static_cast<const uint8_t*>(data);
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc = tbl[static_cast<uint8_t>(crc ^ p[i])] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+inline void write_u32_le(uint8_t* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+inline void write_u64_le(uint8_t* dst, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+inline uint32_t read_u32_le(const uint8_t* src) noexcept {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8) |
+           (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+inline uint64_t read_u64_le(const uint8_t* src) noexcept {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(src[i]) << (i * 8);
+    }
+    return v;
+}
+
+constexpr char     kDiskCkptMagic[8]      = {'S', 'T', 'R', 'X', 'C', 'K', 'P', '1'};
+constexpr uint32_t kDiskCkptVersion       = 1u;
+constexpr uint32_t kDiskCkptHeaderBytes   = 128u;
+constexpr uint32_t kCkptFlagBoundary      = 1u << 0;
+constexpr uint32_t kCkptFlagEndState      = 1u << 1;
+constexpr uint32_t kCkptFlagKvInt8        = 1u << 2;
+constexpr uint32_t kCkptFlagBf16Gdn       = 1u << 3;
+constexpr uint32_t kCkptFlagHadamardAttn  = 1u << 4;
+constexpr uint32_t kCkptFlagHadamardMoeIn = 1u << 5;
+constexpr uint32_t kCkptFlagHadamardMoeDn = 1u << 6;
+constexpr uint32_t kCkptFlagHasDflash2    = 1u << 7;
+
+struct DiskCkptParsedHeader {
+    uint32_t               version            = 0;
+    uint32_t               header_bytes       = 0;
+    uint32_t               flags              = 0;
+    uint8_t                steer_tag          = 0;
+    std::array<uint8_t, 32> compat_hash{};
+    uint32_t               n_tokens           = 0;
+    int32_t                mtp_kv_pos         = 0;
+    int32_t                argmax_tok         = 0;
+    std::array<int32_t, 2> ple_prev_window    = {-1, -1};
+    uint64_t               lru_tick           = 0;
+    uint32_t               hit_count          = 0;
+    uint32_t               final_hidden_bytes = 0;
+    uint32_t               mtp_h_in_bytes     = 0;
+    uint64_t               gdn_ple_bytes      = 0;
+    uint64_t               qsa_bytes          = 0;
+    uint64_t               dflash2_bytes      = 0;
+    uint64_t               created_ns         = 0;
+};
+
+void encode_ckpt_header_128(const DiskCkptParsedHeader& h, uint8_t out[128]) noexcept {
+    std::memset(out, 0, 128);
+    std::memcpy(out + 0, kDiskCkptMagic, 8);
+    write_u32_le(out + 8,  kDiskCkptVersion);
+    write_u32_le(out + 12, kDiskCkptHeaderBytes);
+    write_u32_le(out + 16, h.flags);
+    out[20] = h.steer_tag;
+    std::memcpy(out + 24, h.compat_hash.data(), 32);
+    write_u32_le(out + 56,  h.n_tokens);
+    write_u32_le(out + 60,  static_cast<uint32_t>(h.mtp_kv_pos));
+    write_u32_le(out + 64,  static_cast<uint32_t>(h.argmax_tok));
+    write_u32_le(out + 68,  static_cast<uint32_t>(h.ple_prev_window[0]));
+    write_u32_le(out + 72,  static_cast<uint32_t>(h.ple_prev_window[1]));
+    write_u64_le(out + 76,  h.lru_tick);
+    write_u32_le(out + 84,  h.hit_count);
+    write_u32_le(out + 88,  h.final_hidden_bytes);
+    write_u32_le(out + 92,  h.mtp_h_in_bytes);
+    write_u64_le(out + 96,  h.gdn_ple_bytes);
+    write_u64_le(out + 104, h.qsa_bytes);
+    write_u64_le(out + 112, h.dflash2_bytes);
+    write_u64_le(out + 120, h.created_ns);
+}
+
+bool decode_ckpt_header_128(const uint8_t in[128], DiskCkptParsedHeader& out) noexcept {
+    if (std::memcmp(in + 0, kDiskCkptMagic, 8) != 0) return false;
+    out.version      = read_u32_le(in + 8);
+    out.header_bytes = read_u32_le(in + 12);
+    if (out.version != kDiskCkptVersion || out.header_bytes != kDiskCkptHeaderBytes) return false;
+    out.flags              = read_u32_le(in + 16);
+    out.steer_tag          = in[20];
+    std::memcpy(out.compat_hash.data(), in + 24, 32);
+    out.n_tokens           = read_u32_le(in + 56);
+    out.mtp_kv_pos         = static_cast<int32_t>(read_u32_le(in + 60));
+    out.argmax_tok         = static_cast<int32_t>(read_u32_le(in + 64));
+    out.ple_prev_window[0] = static_cast<int32_t>(read_u32_le(in + 68));
+    out.ple_prev_window[1] = static_cast<int32_t>(read_u32_le(in + 72));
+    out.lru_tick           = read_u64_le(in + 76);
+    out.hit_count          = read_u32_le(in + 84);
+    out.final_hidden_bytes = read_u32_le(in + 88);
+    out.mtp_h_in_bytes     = read_u32_le(in + 92);
+    out.gdn_ple_bytes      = read_u64_le(in + 96);
+    out.qsa_bytes          = read_u64_le(in + 104);
+    out.dflash2_bytes      = read_u64_le(in + 112);
+    out.created_ns         = read_u64_le(in + 120);
+    return out.n_tokens > 0 && out.n_tokens <= (1u << 22);
+}
+
+bool ckpt_expected_file_size(const DiskCkptParsedHeader& h, uint64_t& out_size) noexcept {
+    auto add_checked = [](uint64_t a, uint64_t b, uint64_t& dst) -> bool {
+        if (a > (std::numeric_limits<uint64_t>::max)() - b) return false;
+        dst = a + b;
+        return true;
+    };
+    uint64_t total = kDiskCkptHeaderBytes;
+    if (!add_checked(total, static_cast<uint64_t>(h.n_tokens) * 4ULL, total)) return false;
+    if (!add_checked(total, h.final_hidden_bytes, total)) return false;
+    if (!add_checked(total, h.mtp_h_in_bytes, total)) return false;
+    if (!add_checked(total, h.gdn_ple_bytes, total)) return false;
+    if (!add_checked(total, h.qsa_bytes, total)) return false;
+    if (!add_checked(total, h.dflash2_bytes, total)) return false;
+    if (!add_checked(total, 8ULL, total)) return false; // 8-byte CRC64 trailer
+    out_size = total;
+    return true;
+}
+
+bool write_ckpt_file_atomic(const std::filesystem::path& tmp_path,
+                            const std::filesystem::path& final_path,
+                            const std::filesystem::path& v1_dir,
+                            const DiskCkptParsedHeader& hdr,
+                            const std::vector<int32_t>& tokens,
+                            const std::vector<float>& final_hidden_0,
+                            const std::vector<float>& mtp_h_in_0,
+                            const std::vector<uint8_t>& gdn_ple_blob,
+                            const std::vector<uint8_t>& qsa_blob,
+                            const std::vector<uint8_t>& dflash2_blob,
+                            uint64_t* out_file_bytes) {
+    uint8_t hdr_buf[128];
+    encode_ckpt_header_128(hdr, hdr_buf);
+
+    std::vector<uint8_t> tok_le(tokens.size() * 4ULL);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        write_u32_le(tok_le.data() + i * 4ULL, static_cast<uint32_t>(tokens[i]));
+    }
+
+    uint64_t crc = 0;
+    crc = crc64_ecma_update(crc, hdr_buf, sizeof(hdr_buf));
+    if (!tok_le.empty())          crc = crc64_ecma_update(crc, tok_le.data(), tok_le.size());
+    if (!final_hidden_0.empty())  crc = crc64_ecma_update(crc, final_hidden_0.data(), final_hidden_0.size() * sizeof(float));
+    if (!mtp_h_in_0.empty())      crc = crc64_ecma_update(crc, mtp_h_in_0.data(), mtp_h_in_0.size() * sizeof(float));
+    if (!gdn_ple_blob.empty())    crc = crc64_ecma_update(crc, gdn_ple_blob.data(), gdn_ple_blob.size());
+    if (!qsa_blob.empty())        crc = crc64_ecma_update(crc, qsa_blob.data(), qsa_blob.size());
+    if (!dflash2_blob.empty())    crc = crc64_ecma_update(crc, dflash2_blob.data(), dflash2_blob.size());
+
+    uint8_t crc_buf[8];
+    write_u64_le(crc_buf, crc);
+
+    uint64_t total_written = 0;
+#ifdef _WIN32
+    HANDLE hFile = ::CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    auto write_all = [&](const void* data, size_t len) -> bool {
+        const auto* p = static_cast<const uint8_t*>(data);
+        size_t off = 0;
+        while (off < len) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - off, 64ULL << 20));
+            DWORD written = 0;
+            if (!::WriteFile(hFile, p + off, chunk, &written, nullptr) || written == 0) return false;
+            off += written;
+        }
+        total_written += len;
+        return true;
+    };
+    bool ok = write_all(hdr_buf, sizeof(hdr_buf))
+           && (tok_le.empty() || write_all(tok_le.data(), tok_le.size()))
+           && (final_hidden_0.empty() || write_all(final_hidden_0.data(), final_hidden_0.size() * sizeof(float)))
+           && (mtp_h_in_0.empty() || write_all(mtp_h_in_0.data(), mtp_h_in_0.size() * sizeof(float)))
+           && (gdn_ple_blob.empty() || write_all(gdn_ple_blob.data(), gdn_ple_blob.size()))
+           && (qsa_blob.empty() || write_all(qsa_blob.data(), qsa_blob.size()))
+           && (dflash2_blob.empty() || write_all(dflash2_blob.data(), dflash2_blob.size()))
+           && write_all(crc_buf, sizeof(crc_buf));
+    if (ok) ok = (::FlushFileBuffers(hFile) != 0);
+    ::CloseHandle(hFile);
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    if (!::MoveFileExW(tmp_path.c_str(), final_path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+#else
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    auto write_all = [&](const void* data, size_t len) -> bool {
+        const auto* p = static_cast<const uint8_t*>(data);
+        size_t off = 0;
+        while (off < len) {
+            const ssize_t w = ::write(fd, p + off, len - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (w == 0) return false;
+            off += static_cast<size_t>(w);
+        }
+        total_written += len;
+        return true;
+    };
+    bool ok = write_all(hdr_buf, sizeof(hdr_buf))
+           && (tok_le.empty() || write_all(tok_le.data(), tok_le.size()))
+           && (final_hidden_0.empty() || write_all(final_hidden_0.data(), final_hidden_0.size() * sizeof(float)))
+           && (mtp_h_in_0.empty() || write_all(mtp_h_in_0.data(), mtp_h_in_0.size() * sizeof(float)))
+           && (gdn_ple_blob.empty() || write_all(gdn_ple_blob.data(), gdn_ple_blob.size()))
+           && (qsa_blob.empty() || write_all(qsa_blob.data(), qsa_blob.size()))
+           && (dflash2_blob.empty() || write_all(dflash2_blob.data(), dflash2_blob.size()))
+           && write_all(crc_buf, sizeof(crc_buf));
+    if (ok) {
+        if (::fdatasync(fd) != 0) ok = false;
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    ::close(fd);
+    if (!ok) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    const int dfd = ::open(v1_dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        (void)::fsync(dfd);
+        ::close(dfd);
+    }
+#endif
+    if (out_file_bytes) *out_file_bytes = total_written;
+    return true;
+}
+
+bool read_ckpt_header_and_tokens(const std::filesystem::path& path,
+                                 const std::array<uint8_t, 32>& expected_compat,
+                                 DiskCkptParsedHeader& out_hdr,
+                                 std::vector<int32_t>& out_tokens,
+                                 uint64_t& out_file_size) {
+    std::error_code ec;
+    const uint64_t fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz < kDiskCkptHeaderBytes + 8ULL) return false;
+
+    FILE* f = std::fopen(path.string().c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr_buf[128];
+    const size_t nh = std::fread(hdr_buf, 1, sizeof(hdr_buf), f);
+    if (nh != sizeof(hdr_buf)) {
+        std::fclose(f);
+        return false;
+    }
+    if (!decode_ckpt_header_128(hdr_buf, out_hdr)) {
+        std::fclose(f);
+        return false;
+    }
+    if (std::memcmp(out_hdr.compat_hash.data(), expected_compat.data(), 32) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    uint64_t exp_sz = 0;
+    if (!ckpt_expected_file_size(out_hdr, exp_sz) || exp_sz != fsz) {
+        std::fclose(f);
+        return false;
+    }
+    std::vector<uint8_t> tok_raw(static_cast<size_t>(out_hdr.n_tokens) * 4ULL);
+    if (std::fread(tok_raw.data(), 1, tok_raw.size(), f) != tok_raw.size()) {
+        std::fclose(f);
+        return false;
+    }
+    std::fclose(f);
+    out_tokens.resize(out_hdr.n_tokens);
+    for (uint32_t i = 0; i < out_hdr.n_tokens; ++i) {
+        out_tokens[i] = static_cast<int32_t>(read_u32_le(tok_raw.data() + static_cast<size_t>(i) * 4ULL));
+    }
+    out_file_size = fsz;
+    return true;
+}
+
+bool read_ckpt_full_verified(const std::filesystem::path& path,
+                             const std::array<uint8_t, 32>& expected_compat,
+                             DiskCkptParsedHeader& out_hdr,
+                             std::vector<int32_t>& out_tokens,
+                             std::vector<float>& out_final_hidden,
+                             std::vector<float>& out_mtp_h_in,
+                             std::vector<uint8_t>& out_gdn_ple,
+                             std::vector<uint8_t>& out_qsa,
+                             std::vector<uint8_t>& out_dflash2,
+                             std::string* out_err) {
+    auto fail = [&](const char* msg) -> bool {
+        if (out_err) *out_err = msg;
+        return false;
+    };
+    std::error_code ec;
+    const uint64_t fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz < kDiskCkptHeaderBytes + 8ULL) return fail("file missing or truncated");
+
+#ifdef _WIN32
+    HANDLE hFile = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return fail("open failed");
+    auto read_all = [&](void* dst, size_t len) -> bool {
+        auto* p = static_cast<uint8_t*>(dst);
+        size_t off = 0;
+        while (off < len) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - off, 64ULL << 20));
+            DWORD got = 0;
+            if (!::ReadFile(hFile, p + off, chunk, &got, nullptr) || got == 0) return false;
+            off += got;
+        }
+        return true;
+    };
+    auto close_file = [&]() { ::CloseHandle(hFile); };
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return fail("open failed");
+    auto read_all = [&](void* dst, size_t len) -> bool {
+        auto* p = static_cast<uint8_t*>(dst);
+        size_t off = 0;
+        while (off < len) {
+            const ssize_t r = ::read(fd, p + off, len - off);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            off += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    auto close_file = [&]() {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(fd);
+    };
+#endif
+
+    uint8_t hdr_buf[128];
+    if (!read_all(hdr_buf, sizeof(hdr_buf))) { close_file(); return fail("header read failed"); }
+    if (!decode_ckpt_header_128(hdr_buf, out_hdr)) { close_file(); return fail("bad magic/version"); }
+    if (std::memcmp(out_hdr.compat_hash.data(), expected_compat.data(), 32) != 0) {
+        close_file();
+        return fail("compat_hash mismatch");
+    }
+    uint64_t exp_sz = 0;
+    if (!ckpt_expected_file_size(out_hdr, exp_sz) || exp_sz != fsz) {
+        close_file();
+        return fail("file size mismatch");
+    }
+    if ((out_hdr.final_hidden_bytes % sizeof(float)) != 0 ||
+        (out_hdr.mtp_h_in_bytes % sizeof(float)) != 0) {
+        close_file();
+        return fail("unaligned float state size");
+    }
+
+    std::vector<uint8_t> tok_raw(static_cast<size_t>(out_hdr.n_tokens) * 4ULL);
+    out_final_hidden.resize(out_hdr.final_hidden_bytes / sizeof(float));
+    out_mtp_h_in.resize(out_hdr.mtp_h_in_bytes / sizeof(float));
+    out_gdn_ple.resize(static_cast<size_t>(out_hdr.gdn_ple_bytes));
+    out_qsa.resize(static_cast<size_t>(out_hdr.qsa_bytes));
+    out_dflash2.resize(static_cast<size_t>(out_hdr.dflash2_bytes));
+
+    uint8_t crc_buf[8];
+    const bool read_ok = read_all(tok_raw.data(), tok_raw.size())
+                      && (out_hdr.final_hidden_bytes == 0 || read_all(out_final_hidden.data(), out_hdr.final_hidden_bytes))
+                      && (out_hdr.mtp_h_in_bytes == 0 || read_all(out_mtp_h_in.data(), out_hdr.mtp_h_in_bytes))
+                      && (out_hdr.gdn_ple_bytes == 0 || read_all(out_gdn_ple.data(), static_cast<size_t>(out_hdr.gdn_ple_bytes)))
+                      && (out_hdr.qsa_bytes == 0 || read_all(out_qsa.data(), static_cast<size_t>(out_hdr.qsa_bytes)))
+                      && (out_hdr.dflash2_bytes == 0 || read_all(out_dflash2.data(), static_cast<size_t>(out_hdr.dflash2_bytes)))
+                      && read_all(crc_buf, sizeof(crc_buf));
+    close_file();
+    if (!read_ok) return fail("payload read failed");
+
+    uint64_t calc_crc = 0;
+    calc_crc = crc64_ecma_update(calc_crc, hdr_buf, sizeof(hdr_buf));
+    if (!tok_raw.empty())          calc_crc = crc64_ecma_update(calc_crc, tok_raw.data(), tok_raw.size());
+    if (!out_final_hidden.empty()) calc_crc = crc64_ecma_update(calc_crc, out_final_hidden.data(), out_hdr.final_hidden_bytes);
+    if (!out_mtp_h_in.empty())     calc_crc = crc64_ecma_update(calc_crc, out_mtp_h_in.data(), out_hdr.mtp_h_in_bytes);
+    if (!out_gdn_ple.empty())      calc_crc = crc64_ecma_update(calc_crc, out_gdn_ple.data(), out_gdn_ple.size());
+    if (!out_qsa.empty())          calc_crc = crc64_ecma_update(calc_crc, out_qsa.data(), out_qsa.size());
+    if (!out_dflash2.empty())      calc_crc = crc64_ecma_update(calc_crc, out_dflash2.data(), out_dflash2.size());
+
+    const uint64_t expected_crc = read_u64_le(crc_buf);
+    if (calc_crc != expected_crc) return fail("CRC64 mismatch");
+
+    out_tokens.resize(out_hdr.n_tokens);
+    for (uint32_t i = 0; i < out_hdr.n_tokens; ++i) {
+        out_tokens[i] = static_cast<int32_t>(read_u32_le(tok_raw.data() + static_cast<size_t>(i) * 4ULL));
+    }
+    return true;
+}
+
+uint64_t ckpt_token_hash64(const std::vector<int32_t>& tokens, uint8_t steer_tag) noexcept {
+    Sha256Stream sh;
+    sh.update_pod(steer_tag);
+    const uint32_t n = static_cast<uint32_t>(tokens.size());
+    sh.update_pod(n);
+    if (!tokens.empty()) sh.update(tokens.data(), tokens.size() * sizeof(int32_t));
+    const auto digest = sh.finish();
+    return read_u64_le(digest.data());
+}
+
+size_t utf8_incomplete_tail(const std::string& s) noexcept {
+    const size_t n = s.size();
+    if (n == 0) return 0;
+    const size_t max_back = std::min<size_t>(n, 3);
+    for (size_t back = 1; back <= max_back; ++back) {
+        const unsigned char b = static_cast<unsigned char>(s[n - back]);
+        if ((b & 0xC0u) == 0x80u) continue;
+        size_t need = 1;
+        if (b >= 0xC2u && b <= 0xDFu)      need = 2;
+        else if (b >= 0xE0u && b <= 0xEFu) need = 3;
+        else if (b >= 0xF0u && b <= 0xF4u) need = 4;
+        else return 0;
+        return (back < need) ? back : 0;
+    }
+    return 0;
+}
+
 } // namespace
+
+bool align_tokens_to_candidate(const Qwen4Tokenizer& tok,
+                               std::vector<int32_t>& prompt_tokens,
+                               const std::vector<int32_t>& candidate,
+                               int32_t max_ctx_limit) {
+    const size_t n = prompt_tokens.size();
+    const size_t m = candidate.size();
+    if (n < 16 || m < 16) return false;
+
+    size_t common = 0;
+    const size_t lim = std::min(n, m);
+    while (common < lim && prompt_tokens[common] == candidate[common]) {
+        ++common;
+    }
+    if (common < 16 || common >= n || common >= m) return false;
+
+    // Incrementally decode only from `common` onward until the decoded UTF-8 byte streams diverge
+    std::string sc;
+    std::string sp;
+    size_t ic = common;
+    size_t ip = common;
+    size_t text_pos = 0;
+    std::vector<std::pair<size_t, size_t>> cand_boundaries; // (end_token_idx, byte_len)
+    cand_boundaries.reserve(64);
+
+    while (true) {
+        while (text_pos >= sc.size() && ic < m) {
+            const size_t prev_sz = sc.size();
+            sc += tok.decode_token(candidate[ic], /*skip_special=*/false);
+            ++ic;
+            if (sc.size() > prev_sz) {
+                cand_boundaries.emplace_back(ic, sc.size());
+            }
+        }
+        while (text_pos >= sp.size() && ip < n) {
+            sp += tok.decode_token(prompt_tokens[ip], /*skip_special=*/false);
+            ++ip;
+        }
+        const size_t avail = std::min(sc.size(), sp.size());
+        if (text_pos >= avail) break;
+        while (text_pos < avail && sc[text_pos] == sp[text_pos]) {
+            ++text_pos;
+        }
+        if (text_pos < avail) break; // diverged!
+    }
+
+    if (text_pos == 0) return false;
+
+    // Pick the furthest candidate token boundary `<= text_pos` that lands on a clean UTF-8 boundary
+    // and does not bisect an unclosed `<|...` special token in the remaining prompt tail.
+    size_t best_end = 0;
+    size_t best_bytes = 0;
+    for (auto it = cand_boundaries.rbegin(); it != cand_boundaries.rend(); ++it) {
+        const size_t end_idx = it->first;
+        const size_t bytes   = it->second;
+        if (bytes > text_pos || end_idx <= common) continue;
+        if (utf8_incomplete_tail(sc.substr(0, bytes)) != 0) continue;
+        // Avoid splitting right before a closing `|>` of a special token
+        bool splits_special = false;
+        const size_t lookback = std::min<size_t>(bytes, 24);
+        const size_t lt_pos = sc.rfind("<|", bytes - 1);
+        if (lt_pos != std::string::npos && lt_pos >= bytes - lookback) {
+            if (sc.find("|>", lt_pos) >= bytes) {
+                splits_special = true;
+            }
+        }
+        if (splits_special) continue;
+        best_end   = end_idx;
+        best_bytes = bytes;
+        break;
+    }
+
+    if (best_end <= common || best_bytes == 0) return false;
+
+    std::string rem_text;
+    if (best_bytes < sp.size()) {
+        rem_text.assign(sp.data() + best_bytes, sp.size() - best_bytes);
+    }
+    if (ip < n) {
+        rem_text += tok.decode(prompt_tokens.data() + ip, n - ip, /*skip_special=*/false);
+    }
+
+    std::vector<int32_t> tail_ids;
+    if (!rem_text.empty()) {
+        tail_ids = tok.encode(rem_text, /*parse_special=*/true);
+    }
+    const size_t new_len = best_end + tail_ids.size();
+    if (max_ctx_limit > 0 && new_len >= static_cast<size_t>(max_ctx_limit)) return false;
+
+    std::vector<int32_t> aligned;
+    aligned.reserve(new_len);
+    aligned.insert(aligned.end(), candidate.begin(), candidate.begin() + static_cast<std::ptrdiff_t>(best_end));
+    aligned.insert(aligned.end(), tail_ids.begin(), tail_ids.end());
+    prompt_tokens = std::move(aligned);
+    return true;
+}
 
 Qwen4Runner::~Qwen4Runner() {
     destroy();
@@ -461,6 +1147,9 @@ bool Qwen4Runner::init(const RuntimeOptions& opts,
     // Reclaim upload staging buffer now that static weights/scratch/DFlash2 are loaded.
     rt_.release_staging_buffer();
 
+    compute_compat_hash();
+    init_disk_cache();
+
     initialized_ = true;
     reset();
     return true;
@@ -494,6 +1183,13 @@ void Qwen4Runner::destroy() {
     if (probe_hidden_buf_.valid()) { rt_.free_buffer(probe_hidden_buf_); }
     if (steer_buf_.valid())        { rt_.free_buffer(steer_buf_); }
     clear_prefix_cache();
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        disk_index_.clear();
+        disk_used_bytes_   = 0;
+        disk_budget_bytes_ = 0;
+        cache_disk_dir_.clear();
+    }
     if (work_cb_ != VK_NULL_HANDLE)        { rt_.free_command_buffer(work_cb_);        work_cb_ = VK_NULL_HANDLE; }
     if (single_cb_ != VK_NULL_HANDLE)      { rt_.free_command_buffer(single_cb_);      single_cb_ = VK_NULL_HANDLE; }
     if (single_nolm_cb_ != VK_NULL_HANDLE) { rt_.free_command_buffer(single_nolm_cb_); single_nolm_cb_ = VK_NULL_HANDLE; }
@@ -532,6 +1228,7 @@ void Qwen4Runner::reset() {
 }
 
 void Qwen4Runner::clear_prefix_cache() {
+    std::lock_guard<std::mutex> lk(prefix_meta_mu_);
     for (auto& vs : vram_slots_) {
         vs.ckpt_idx = -1;
     }
@@ -539,6 +1236,7 @@ void Qwen4Runner::clear_prefix_cache() {
         c.valid           = false;
         c.is_boundary     = false;
         c.has_end_state   = false;
+        c.disk_backed     = false;
         c.steer_tag       = 0;
         c.vram_slot       = -1;
         c.hit_count       = 0;
@@ -548,6 +1246,7 @@ void Qwen4Runner::clear_prefix_cache() {
         c.tokens.clear();
         c.final_hidden_0.clear();
         c.mtp_h_in_0.clear();
+        c.disk_filename.clear();
         free_host_spill(c);
     }
     host_ram_used_bytes_ = 0;
@@ -687,6 +1386,397 @@ bool copy_host_to_gpu_segs(VkRuntime& rt,
 
 } // namespace
 
+void Qwen4Runner::compute_compat_hash() {
+    Sha256Stream sh;
+    static constexpr char kTag[] = "STRIX_CKPT_COMPAT_V1";
+    sh.update(kTag, sizeof(kTag) - 1);
+
+    const auto& cfg = weights_.cfg;
+    sh.update_pod(cfg.n_layers);
+    sh.update_pod(cfg.n_layer_all);
+    sh.update_pod(cfg.d_model);
+    sh.update_pod(cfg.vocab_size);
+    sh.update_pod(cfg.n_heads);
+    sh.update_pod(cfg.n_kv_heads);
+    sh.update_pod(cfg.head_dim);
+    sh.update_pod(cfg.rope_dim);
+    sh.update_pod(cfg.rope_freq_base);
+    sh.update_pod(cfg.idx_n_heads);
+    sh.update_pod(cfg.idx_head_dim);
+    sh.update_pod(cfg.idx_kpool);
+    sh.update_pod(cfg.ssm_conv_kernel);
+    sh.update_pod(cfg.ssm_state_size);
+    sh.update_pod(cfg.ssm_n_group);
+    sh.update_pod(cfg.ssm_dt_rank);
+    sh.update_pod(cfg.ssm_inner_size);
+    sh.update_pod(cfg.hc_count);
+    sh.update_pod(cfg.hc_low_rank);
+    sh.update_pod(cfg.n_experts);
+    sh.update_pod(cfg.top_k);
+    sh.update_pod(cfg.moe_ffn);
+    sh.update_pod(cfg.shared_ffn);
+    sh.update_pod(weights_.n_gdn_layers);
+    sh.update_pod(weights_.n_qsa_layers);
+    sh.update_pod(weights_.has_mtp_layer);
+    sh.update_pod(cfg.kv_int8);
+    sh.update_pod(opts_.use_bf16_deltanet_state);
+    sh.update_pod(hadamard_attn_);
+    sh.update_pod(hadamard_moe_in_);
+    sh.update_pod(cfg.strix_hadamard);
+    sh.update_pod(cfg.strix_hadamard_attn);
+    sh.update_pod(cfg.strix_hadamard_moe_in);
+    sh.update_pod(cfg.strix_hadamard_moe_down);
+    sh.update_str(cfg.strix_tier2_mode);
+
+    // GGUF header / quant profile
+    sh.update_str(weights_.archive.get_str("general.architecture"));
+    sh.update_str(weights_.archive.get_str("general.name"));
+    const uint32_t ftype = weights_.archive.get_u32("general.file_type", 0u);
+    sh.update_pod(ftype);
+    if (!weights_.archive.files().empty()) {
+        const auto& mf = weights_.archive.files()[0];
+        sh.update_pod(mf.file_size);
+        sh.update_pod(mf.data_offset);
+        sh.update_pod(mf.tensor_count);
+        sh.update_pod(mf.kv_count);
+    }
+    sh.update_pod(weights_.tok_embd_type);
+    sh.update_pod(weights_.output.type);
+    if (!weights_.layers.empty()) {
+        sh.update_pod(weights_.layers[0].attn_qkv_gate.type);
+        sh.update_pod(weights_.layers[0].ffn_gate_exps.type);
+        sh.update_pod(weights_.layers[0].ffn_down_exps.type);
+    }
+    if (weights_.layers.size() > 3) {
+        sh.update_pod(weights_.layers[3].attn_q.type);
+        sh.update_pod(weights_.layers[3].attn_k.type);
+        sh.update_pod(weights_.layers[3].attn_v.type);
+    }
+    sh.update_str(mtp_override_path_);
+    sh.update_pod(weights_.mtp_layer.attn_q.type);
+    sh.update_pod(weights_.mtp_layer.ffn_gate_exps.type);
+
+    // PLE hash
+    const bool ple_on = ple_.is_enabled();
+    sh.update_pod(ple_on);
+    if (ple_on) {
+        const auto& pcfg = ple_.config();
+        sh.update_pod(pcfg.ple_layer);
+        sh.update_pod(pcfg.ngram_size);
+        sh.update_pod(pcfg.heads_per_ngram);
+        sh.update_pod(pcfg.head_dim);
+        sh.update_pod(pcfg.conv_kernel);
+        sh.update_pod(pcfg.eos_token_id);
+        sh.update_pod(pcfg.image_token_id);
+        sh.update(pcfg.multipliers, sizeof(pcfg.multipliers));
+        sh.update(pcfg.head_offsets, sizeof(pcfg.head_offsets));
+        sh.update(pcfg.head_vocab_sizes, sizeof(pcfg.head_vocab_sizes));
+        const GgmlType pt_type = ple_.table_type();
+        const float pt_scale = ple_.table_scale();
+        sh.update_pod(pt_type);
+        sh.update_pod(pt_scale);
+        if (const auto* pt = weights_.archive.find_tensor("per_layer_token_embd.weight")) {
+            sh.update_pod(pt->type);
+            sh.update_pod(pt->byte_size);
+        }
+    }
+
+    // DFlash2 hash
+    const bool df_on = dflash2_.valid();
+    sh.update_pod(df_on);
+    if (df_on) {
+        const int32_t qm = dflash2_.quant_mode();
+        const int32_t nt = dflash2_.n_taps();
+        const int32_t wl = dflash2_.window_len();
+        const int32_t bs = dflash2_.block_size();
+        const size_t  kb = dflash2_.kv_backup_bytes();
+        sh.update_pod(qm);
+        sh.update_pod(nt);
+        sh.update_pod(wl);
+        sh.update_pod(bs);
+        sh.update_pod(kb);
+    }
+
+    // Steering vector hash (excluding paused flag; paused vs active is tracked by steer_tag 0 vs 1)
+    sh.update_pod(steer_enabled_);
+    if (steer_enabled_ && steer_buf_.host_ptr) {
+        const float* base = static_cast<const float*>(steer_buf_.host_ptr);
+        for (int slot = 0; slot < kMaxSteerLayers * 2; ++slot) {
+            if (!steer_slot_active_[slot]) continue;
+            sh.update_pod(slot);
+            const float* sp = base + static_cast<size_t>(slot) * kSteerSlotFloats;
+            sh.update(sp, static_cast<size_t>(cfg.d_model + 2) * sizeof(float));
+            sh.update_pod(sp[cfg.d_model + 3]); // clamp_frac
+        }
+    }
+
+    compat_hash_ = sh.finish();
+}
+
+void Qwen4Runner::remove_disk_entry_at(size_t idx, bool unlink_file) {
+    if (idx >= disk_index_.size()) return;
+    const auto& entry = disk_index_[idx];
+    const std::string fname = entry.filename;
+    const uint64_t fbytes = entry.file_bytes;
+    if (unlink_file && !cache_disk_dir_.empty() && !fname.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(cache_disk_dir_) / "v1" / fname, ec);
+    }
+    disk_used_bytes_ = (disk_used_bytes_ >= fbytes) ? (disk_used_bytes_ - static_cast<size_t>(fbytes)) : 0;
+    for (auto& c : prefix_ckpts_) {
+        if (c.valid && c.disk_backed && c.disk_filename == fname) {
+            c.disk_backed = false;
+            c.disk_filename.clear();
+        }
+    }
+    if (idx + 1 < disk_index_.size()) {
+        disk_index_[idx] = std::move(disk_index_.back());
+    }
+    disk_index_.pop_back();
+}
+
+bool Qwen4Runner::evict_disk_for_bytes(size_t need_bytes,
+                                       const std::vector<int32_t>& incoming_tokens,
+                                       bool incoming_is_boundary,
+                                       uint8_t incoming_steer_tag) {
+    if (disk_budget_bytes_ == 0 || need_bytes > disk_budget_bytes_) return false;
+    while (disk_used_bytes_ + need_bytes > disk_budget_bytes_) {
+        const int32_t dv = select_host_victim_ckpt(disk_index_, static_cast<int32_t>(disk_index_.size()),
+                                                   incoming_tokens, incoming_is_boundary, incoming_steer_tag);
+        if (dv < 0) return false;
+        remove_disk_entry_at(static_cast<size_t>(dv), /*unlink_file=*/true);
+    }
+    return true;
+}
+
+void Qwen4Runner::reload_disk_index() {
+    if (cache_disk_dir_.empty() || disk_budget_bytes_ == 0) return;
+    const std::filesystem::path root(cache_disk_dir_);
+    const std::filesystem::path tmp_dir = root / "tmp";
+    const std::filesystem::path v1_dir  = root / "v1";
+
+    std::error_code ec;
+    // Purge orphan .tmp files from prior crash/interrupt
+    if (std::filesystem::exists(tmp_dir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(tmp_dir, ec)) {
+            if (de.is_regular_file(ec)) {
+                std::filesystem::remove(de.path(), ec);
+            }
+        }
+    }
+
+    std::vector<DiskCkptIndex> loaded;
+    size_t loaded_bytes = 0;
+    uint64_t max_lru = prefix_lru_tick_;
+    if (std::filesystem::exists(v1_dir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(v1_dir, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            const auto p = de.path();
+            if (p.extension() != ".ckpt") continue;
+
+            DiskCkptParsedHeader hdr{};
+            std::vector<int32_t> toks;
+            uint64_t fsz = 0;
+            if (!read_ckpt_header_and_tokens(p, compat_hash_, hdr, toks, fsz)) {
+                continue;
+            }
+            if (static_cast<int32_t>(hdr.n_tokens) > weights_.cfg.max_seq_len) {
+                continue;
+            }
+
+            DiskCkptIndex idx;
+            idx.valid           = true;
+            idx.is_boundary     = (hdr.flags & kCkptFlagBoundary) != 0;
+            idx.has_end_state   = (hdr.flags & kCkptFlagEndState) != 0;
+            idx.steer_tag       = hdr.steer_tag;
+            idx.vram_slot       = -1;
+            idx.flags           = hdr.flags;
+            idx.lru_tick        = hdr.lru_tick;
+            idx.hit_count       = hdr.hit_count;
+            idx.mtp_kv_pos      = hdr.mtp_kv_pos;
+            idx.argmax_tok      = hdr.argmax_tok;
+            idx.ple_prev_window = hdr.ple_prev_window;
+            idx.file_bytes      = fsz;
+            idx.created_ns      = hdr.created_ns;
+            idx.filename        = p.filename().string();
+            idx.tokens          = std::move(toks);
+            max_lru             = std::max(max_lru, idx.lru_tick);
+            loaded_bytes       += static_cast<size_t>(fsz);
+            loaded.push_back(std::move(idx));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        disk_index_      = std::move(loaded);
+        disk_used_bytes_ = loaded_bytes;
+        prefix_lru_tick_ = std::max(prefix_lru_tick_, max_lru);
+        evict_disk_for_bytes(0, {}, false, 0);
+    }
+
+    std::printf("[strix-cache] Disk tier ready: dir=%s loaded=%zu ckpts (%.1f MiB / %.1f GiB budget)\n",
+                cache_disk_dir_.c_str(),
+                disk_index_.size(),
+                static_cast<double>(disk_used_bytes_) / (1024.0 * 1024.0),
+                static_cast<double>(disk_budget_bytes_) / static_cast<double>(1ULL << 30));
+    std::fflush(stdout);
+}
+
+void Qwen4Runner::init_disk_cache() {
+    cache_disk_dir_ = opts_.cache_disk_dir;
+    if (cache_disk_dir_.empty()) {
+        if (const char* e = std::getenv("STRIX_CACHE_DISK")) {
+            cache_disk_dir_ = e;
+        }
+    }
+    if (cache_disk_dir_.empty()) {
+        disk_budget_bytes_ = 0;
+        disk_used_bytes_   = 0;
+        disk_index_.clear();
+        return;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path root(cache_disk_dir_);
+    std::filesystem::create_directories(root / "tmp", ec);
+    std::filesystem::create_directories(root / "v1", ec);
+    if (ec) {
+        std::fprintf(stderr, "[strix-cache] WARN: failed to create --cache-disk dirs under '%s': %s\n",
+                     cache_disk_dir_.c_str(), ec.message().c_str());
+        cache_disk_dir_.clear();
+        disk_budget_bytes_ = 0;
+        return;
+    }
+
+    int32_t max_gb = opts_.cache_disk_max_gb;
+    if (const char* e = std::getenv("STRIX_CACHE_DISK_GB")) {
+        if (opts_.cache_disk_max_gb == 64) {
+            max_gb = std::max(0, std::atoi(e));
+        }
+    }
+    if (max_gb <= 0) {
+        const auto sp = std::filesystem::space(root, ec);
+        if (!ec && sp.available > 0) {
+            disk_budget_bytes_ = static_cast<size_t>(std::min<uint64_t>(sp.available / 2ULL, 64ULL << 30));
+        } else {
+            disk_budget_bytes_ = 16ULL << 30;
+        }
+    } else {
+        disk_budget_bytes_ = static_cast<size_t>(max_gb) << 30;
+    }
+
+    reload_disk_index();
+}
+
+bool Qwen4Runner::spill_ckpt_to_disk(PrefixCheckpoint& ckpt) {
+    if (!disk_cache_enabled() || !ckpt.valid || ckpt.tokens.empty() || !ckpt.host_spill.valid) {
+        return false;
+    }
+
+    // Check if an identical or richer entry already lives on disk
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        for (size_t i = 0; i < disk_index_.size(); ++i) {
+            auto& d = disk_index_[i];
+            if (!d.valid || d.steer_tag != ckpt.steer_tag || d.tokens.size() != ckpt.tokens.size()) continue;
+            if (std::memcmp(d.tokens.data(), ckpt.tokens.data(), ckpt.tokens.size() * sizeof(int32_t)) != 0) continue;
+            if (d.has_end_state >= ckpt.has_end_state && d.is_boundary >= ckpt.is_boundary) {
+                d.lru_tick = std::max(d.lru_tick, ckpt.lru_tick);
+                d.hit_count = std::max(d.hit_count, ckpt.hit_count);
+                ckpt.disk_backed   = true;
+                ckpt.disk_filename = d.filename;
+                return true;
+            }
+            // Existing disk entry lacks end_state or boundary flag -> remove old and write upgraded version
+            remove_disk_entry_at(i, /*unlink_file=*/true);
+            break;
+        }
+    }
+
+    DiskCkptParsedHeader hdr{};
+    hdr.flags = 0u;
+    if (ckpt.is_boundary)               hdr.flags |= kCkptFlagBoundary;
+    if (ckpt.has_end_state)             hdr.flags |= kCkptFlagEndState;
+    if (weights_.cfg.kv_int8)           hdr.flags |= kCkptFlagKvInt8;
+    if (opts_.use_bf16_deltanet_state)  hdr.flags |= kCkptFlagBf16Gdn;
+    if (hadamard_attn_)                 hdr.flags |= kCkptFlagHadamardAttn;
+    if (hadamard_moe_in_)               hdr.flags |= kCkptFlagHadamardMoeIn;
+    if (weights_.cfg.strix_hadamard_moe_down) hdr.flags |= kCkptFlagHadamardMoeDn;
+    if (!ckpt.host_spill.dflash2_blob.empty()) hdr.flags |= kCkptFlagHasDflash2;
+    hdr.steer_tag          = ckpt.steer_tag;
+    hdr.compat_hash        = compat_hash_;
+    hdr.n_tokens           = static_cast<uint32_t>(ckpt.tokens.size());
+    hdr.mtp_kv_pos         = ckpt.mtp_kv_pos;
+    hdr.argmax_tok         = ckpt.argmax_tok;
+    hdr.ple_prev_window    = ckpt.ple_prev_window;
+    hdr.lru_tick           = ckpt.lru_tick;
+    hdr.hit_count          = ckpt.hit_count;
+    hdr.final_hidden_bytes = static_cast<uint32_t>(ckpt.final_hidden_0.size() * sizeof(float));
+    hdr.mtp_h_in_bytes     = static_cast<uint32_t>(ckpt.mtp_h_in_0.size() * sizeof(float));
+    hdr.gdn_ple_bytes      = static_cast<uint64_t>(ckpt.host_spill.gdn_ple_blob.size());
+    hdr.qsa_bytes          = static_cast<uint64_t>(ckpt.host_spill.qsa_blob.size());
+    hdr.dflash2_bytes      = static_cast<uint64_t>(ckpt.host_spill.dflash2_blob.size());
+    hdr.created_ns         = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+
+    uint64_t need_bytes = 0;
+    if (!ckpt_expected_file_size(hdr, need_bytes)) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        if (!evict_disk_for_bytes(static_cast<size_t>(need_bytes), ckpt.tokens, ckpt.is_boundary, ckpt.steer_tag)) {
+            return false;
+        }
+    }
+
+    const std::string compat16 = hex_encode(compat_hash_.data(), 8);
+    const uint64_t tok_h64 = ckpt_token_hash64(ckpt.tokens, ckpt.steer_tag);
+    uint8_t tok_h_be[8];
+    write_u64_le(tok_h_be, tok_h64);
+    const std::string id16 = hex_encode(tok_h_be, 8);
+    const std::string fname = compat16 + "_" + id16 + ".ckpt";
+    const uint64_t wseq = ++disk_write_seq_;
+
+    const std::filesystem::path root(cache_disk_dir_);
+    const std::filesystem::path v1_dir     = root / "v1";
+    const std::filesystem::path tmp_path   = root / "tmp" / (compat16 + "_" + id16 + "_" + std::to_string(wseq) + ".tmp");
+    const std::filesystem::path final_path = v1_dir / fname;
+
+    uint64_t written_bytes = 0;
+    if (!write_ckpt_file_atomic(tmp_path, final_path, v1_dir, hdr, ckpt.tokens,
+                                ckpt.final_hidden_0, ckpt.mtp_h_in_0,
+                                ckpt.host_spill.gdn_ple_blob, ckpt.host_spill.qsa_blob,
+                                ckpt.host_spill.dflash2_blob, &written_bytes)) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        DiskCkptIndex idx;
+        idx.valid           = true;
+        idx.is_boundary     = ckpt.is_boundary;
+        idx.has_end_state   = ckpt.has_end_state;
+        idx.steer_tag       = ckpt.steer_tag;
+        idx.vram_slot       = -1;
+        idx.flags           = hdr.flags;
+        idx.lru_tick        = ckpt.lru_tick;
+        idx.hit_count       = ckpt.hit_count;
+        idx.mtp_kv_pos      = ckpt.mtp_kv_pos;
+        idx.argmax_tok      = ckpt.argmax_tok;
+        idx.ple_prev_window = ckpt.ple_prev_window;
+        idx.file_bytes      = written_bytes;
+        idx.created_ns      = hdr.created_ns;
+        idx.filename        = fname;
+        idx.tokens          = ckpt.tokens;
+        disk_used_bytes_   += static_cast<size_t>(written_bytes);
+        disk_index_.push_back(std::move(idx));
+        ckpt.disk_backed    = true;
+        ckpt.disk_filename  = fname;
+    }
+    return true;
+}
+
 bool Qwen4Runner::spill_vram_slot_to_host(int32_t vram_slot) {
     if (vram_slot < 0 || vram_slot >= prefix_max_slots_) return false;
     auto& vs = vram_slots_[vram_slot];
@@ -696,11 +1786,13 @@ bool Qwen4Runner::spill_vram_slot_to_host(int32_t vram_slot) {
     }
     auto& ckpt = prefix_ckpts_[vs.ckpt_idx];
     if (!ckpt.valid || ckpt.tokens.empty()) {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
         ckpt.vram_slot = -1;
         vs.ckpt_idx = -1;
         return true;
     }
     if (ckpt.host_spill.valid) {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
         ckpt.vram_slot = -1;
         vs.ckpt_idx = -1;
         return true;
@@ -716,21 +1808,63 @@ bool Qwen4Runner::spill_vram_slot_to_host(int32_t vram_slot) {
     const size_t df_need    = (dflash2_.valid() && vs.dflash2_kv_buf.valid()) ? dflash2_.kv_backup_bytes() : 0;
     const size_t need_bytes = prefix_slot_bytes_ + qsa_need + df_need;
 
-    if (host_ram_budget_bytes_ == 0 || need_bytes > host_ram_budget_bytes_) {
+    const bool can_host = (host_ram_budget_bytes_ > 0 && need_bytes <= host_ram_budget_bytes_);
+    if (!can_host && !disk_cache_enabled()) {
         return false;
     }
 
+    // If Host RAM cannot hold this checkpoint, handle disk-only spill (or skip write if already disk_backed!)
+    if (!can_host && ckpt.disk_backed) {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        for (auto& d : disk_index_) {
+            if (d.valid && d.filename == ckpt.disk_filename) {
+                d.lru_tick = std::max(d.lru_tick, ckpt.lru_tick);
+                d.hit_count = std::max(d.hit_count, ckpt.hit_count);
+                break;
+            }
+        }
+        ckpt.valid = false;
+        ckpt.is_boundary = false;
+        ckpt.has_end_state = false;
+        ckpt.disk_backed = false;
+        ckpt.steer_tag = 0;
+        ckpt.vram_slot = -1;
+        ckpt.tokens.clear();
+        ckpt.final_hidden_0.clear();
+        ckpt.mtp_h_in_0.clear();
+        ckpt.disk_filename.clear();
+        vs.ckpt_idx = -1;
+        return true;
+    }
+
     // Evict lowest-priority already-spilled checkpoints if needed to stay within host RAM budget
-    while (host_ram_used_bytes_ + need_bytes > host_ram_budget_bytes_) {
-        const int32_t hv = select_host_victim_ckpt(prefix_ckpts_, kMaxPrefixCheckpoints,
-                                                   ckpt.tokens, ckpt.is_boundary, ckpt.steer_tag);
-        if (hv < 0) return false;
-        free_host_spill(prefix_ckpts_[hv]);
-        prefix_ckpts_[hv].valid     = false;
-        prefix_ckpts_[hv].steer_tag = 0;
-        prefix_ckpts_[hv].tokens.clear();
-        prefix_ckpts_[hv].final_hidden_0.clear();
-        prefix_ckpts_[hv].mtp_h_in_0.clear();
+    if (can_host) {
+        while (host_ram_used_bytes_ + need_bytes > host_ram_budget_bytes_) {
+            int32_t hv = -1;
+            {
+                std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+                hv = select_host_victim_ckpt(prefix_ckpts_, kMaxPrefixCheckpoints,
+                                             ckpt.tokens, ckpt.is_boundary, ckpt.steer_tag);
+            }
+            if (hv < 0) {
+                if (!disk_cache_enabled()) return false;
+                break;
+            }
+            if (disk_cache_enabled() && prefix_ckpts_[hv].host_spill.valid && !prefix_ckpts_[hv].disk_backed) {
+                (void)spill_ckpt_to_disk(prefix_ckpts_[hv]);
+            }
+            std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+            free_host_spill(prefix_ckpts_[hv]);
+            prefix_ckpts_[hv].valid         = false;
+            prefix_ckpts_[hv].is_boundary   = false;
+            prefix_ckpts_[hv].has_end_state = false;
+            prefix_ckpts_[hv].disk_backed   = false;
+            prefix_ckpts_[hv].steer_tag     = 0;
+            prefix_ckpts_[hv].tokens.clear();
+            prefix_ckpts_[hv].final_hidden_0.clear();
+            prefix_ckpts_[hv].mtp_h_in_0.clear();
+            prefix_ckpts_[hv].disk_filename.clear();
+        }
     }
 
     // Copy GDN + PLE state slice
@@ -775,9 +1909,32 @@ bool Qwen4Runner::spill_vram_slot_to_host(int32_t vram_slot) {
 
     ckpt.host_spill.valid      = true;
     ckpt.host_spill.qsa_kv_len = L;
-    host_ram_used_bytes_ += ckpt.host_spill.total_bytes();
-    ckpt.vram_slot = -1;
-    vs.ckpt_idx    = -1;
+
+    if (!can_host || (host_ram_used_bytes_ + ckpt.host_spill.total_bytes() > host_ram_budget_bytes_)) {
+        const bool disk_ok = disk_cache_enabled() && spill_ckpt_to_disk(ckpt);
+        free_host_spill(ckpt);
+        if (!disk_ok) return false;
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        ckpt.valid         = false;
+        ckpt.is_boundary   = false;
+        ckpt.has_end_state = false;
+        ckpt.disk_backed   = false;
+        ckpt.steer_tag     = 0;
+        ckpt.vram_slot     = -1;
+        ckpt.tokens.clear();
+        ckpt.final_hidden_0.clear();
+        ckpt.mtp_h_in_0.clear();
+        ckpt.disk_filename.clear();
+        vs.ckpt_idx = -1;
+        return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        host_ram_used_bytes_ += ckpt.host_spill.total_bytes();
+        ckpt.vram_slot = -1;
+        vs.ckpt_idx    = -1;
+    }
     return true;
 }
 
@@ -815,8 +1972,7 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
         if (c.valid && c.steer_tag == tag && static_cast<int32_t>(c.tokens.size()) == cur_pos_ &&
             std::memcmp(c.tokens.data(), active_kv_tokens_.data(),
                         static_cast<size_t>(cur_pos_) * sizeof(int32_t)) == 0) {
-            c.lru_tick     = ++prefix_lru_tick_;
-            c.is_boundary  = c.is_boundary || is_boundary;
+            bool upgraded_end = false;
             if (has_end_state && !c.has_end_state) {
                 if (!end_state_read_buf_.valid()) {
                     end_state_read_buf_ = rt_.alloc_buffer(static_cast<size_t>(cfg.hc_dim()) * sizeof(float),
@@ -832,6 +1988,16 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
                     rt_.submit_and_wait(work_cb_);
                 }
                 capture_end_state_host(c);
+                upgraded_end = true;
+            }
+            {
+                std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+                c.lru_tick    = ++prefix_lru_tick_;
+                c.is_boundary = c.is_boundary || is_boundary;
+                if (upgraded_end) {
+                    c.disk_backed = false; // Allow upgraded end-state to persist on next spill
+                    c.disk_filename.clear();
+                }
             }
             return;
         }
@@ -839,14 +2005,22 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
 
     // Inherit hit_count from strict-prefix lineage (matching steer_tag) so multi-turn chats keep priority
     uint32_t inherited_hits = 0;
-    for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
-        const auto& c = prefix_ckpts_[i];
-        if (c.valid && c.steer_tag == tag && is_strict_prefix(c.tokens, active_kv_tokens_)) {
-            if (c.hit_count > inherited_hits) inherited_hits = c.hit_count;
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
+            const auto& c = prefix_ckpts_[i];
+            if (c.valid && c.steer_tag == tag && is_strict_prefix(c.tokens, active_kv_tokens_)) {
+                if (c.hit_count > inherited_hits) inherited_hits = c.hit_count;
+            }
+        }
+        for (const auto& d : disk_index_) {
+            if (d.valid && d.steer_tag == tag && is_strict_prefix(d.tokens, active_kv_tokens_)) {
+                if (d.hit_count > inherited_hits) inherited_hits = d.hit_count;
+            }
         }
     }
 
-    // 2. Pick a hot VRAM slot (free slot first, else spill victim slot to Host RAM!)
+    // 2. Pick a hot VRAM slot (free slot first, else spill victim slot to Host RAM / Disk!)
     int32_t vram_slot = -1;
     for (int32_t v = 0; v < prefix_max_slots_; ++v) {
         if (vram_slots_[v].ckpt_idx < 0) {
@@ -858,7 +2032,7 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
         vram_slot = select_vram_victim_slot(prefix_ckpts_, vram_slots_, prefix_max_slots_, active_kv_tokens_, tag);
         const int32_t victim_cidx = vram_slots_[vram_slot].ckpt_idx;
         if (!spill_vram_slot_to_host(vram_slot)) {
-            // Host RAM unavailable/full: never allow a non-boundary L_turn_end to evict a boundary checkpoint from its own lineage!
+            // Host RAM & Disk unavailable/full: never allow a non-boundary L_turn_end to evict a boundary checkpoint from its own lineage!
             if (victim_cidx >= 0 && !is_boundary &&
                 prefix_ckpts_[victim_cidx].is_boundary &&
                 prefix_ckpts_[victim_cidx].steer_tag == tag &&
@@ -866,15 +2040,18 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
                 return;
             }
             if (victim_cidx >= 0) {
+                std::lock_guard<std::mutex> lk(prefix_meta_mu_);
                 auto& vc = prefix_ckpts_[victim_cidx];
                 vc.valid         = false;
                 vc.is_boundary   = false;
                 vc.has_end_state = false;
+                vc.disk_backed   = false;
                 vc.steer_tag     = 0;
                 vc.vram_slot     = -1;
                 vc.tokens.clear();
                 vc.final_hidden_0.clear();
                 vc.mtp_h_in_0.clear();
+                vc.disk_filename.clear();
                 free_host_spill(vc);
             }
             vram_slots_[vram_slot].ckpt_idx = -1;
@@ -894,6 +2071,10 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
             is_strict_prefix(prefix_ckpts_[cidx].tokens, active_kv_tokens_)) {
             return;
         }
+        if (disk_cache_enabled() && prefix_ckpts_[cidx].host_spill.valid && !prefix_ckpts_[cidx].disk_backed) {
+            (void)spill_ckpt_to_disk(prefix_ckpts_[cidx]);
+        }
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
         free_host_spill(prefix_ckpts_[cidx]);
         prefix_ckpts_[cidx] = {};
     }
@@ -986,74 +2167,346 @@ void Qwen4Runner::save_prefix_checkpoint(bool is_boundary, bool has_end_state, i
     rt_.end_cmd(work_cb_);
     rt_.submit_and_wait(work_cb_);
 
-    free_host_spill(dst);
-    dst.tokens          = active_kv_tokens_;
-    dst.ple_prev_window = ple_.save_prev_window();
-    dst.mtp_kv_pos      = mtp_kv_pos_;
-    dst.hit_count       = inherited_hits;
-    dst.lru_tick        = ++prefix_lru_tick_;
-    dst.is_boundary     = is_boundary;
-    dst.has_end_state   = false;
-    dst.steer_tag       = tag;
-    dst.vram_slot       = vram_slot;
-    dst.valid           = true;
-    vs.ckpt_idx         = cidx;
-    if (has_end_state) {
-        capture_end_state_host(dst);
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        free_host_spill(dst);
+        dst.tokens          = active_kv_tokens_;
+        dst.ple_prev_window = ple_.save_prev_window();
+        dst.mtp_kv_pos      = mtp_kv_pos_;
+        dst.hit_count       = inherited_hits;
+        dst.lru_tick        = ++prefix_lru_tick_;
+        dst.is_boundary     = is_boundary;
+        dst.has_end_state   = false;
+        dst.disk_backed     = false;
+        dst.disk_filename.clear();
+        dst.steer_tag       = tag;
+        dst.vram_slot       = vram_slot;
+        dst.valid           = true;
+        vs.ckpt_idx         = cidx;
+        if (has_end_state) {
+            capture_end_state_host(dst);
+        }
+        // Check if an identical (and equally rich) entry is already persisted on disk
+        for (const auto& d : disk_index_) {
+            if (d.valid && d.steer_tag == tag && d.tokens.size() == dst.tokens.size() &&
+                d.has_end_state >= dst.has_end_state && d.is_boundary >= dst.is_boundary &&
+                std::memcmp(d.tokens.data(), dst.tokens.data(), dst.tokens.size() * sizeof(int32_t)) == 0) {
+                dst.disk_backed   = true;
+                dst.disk_filename = d.filename;
+                break;
+            }
+        }
     }
+}
+
+int32_t Qwen4Runner::estimate_cached_prefix_len(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag) const {
+    if (!initialized_ || !prefix_state_pool_.valid() || !prompt_tokens || n_prompt <= 1) return 0;
+    const uint8_t tag = (steer_tag >= 0) ? static_cast<uint8_t>(steer_tag) : prefix_steer_tag_;
+    std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+    int32_t best_len = 0;
+    for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
+        const auto& c = prefix_ckpts_[i];
+        if (!c.valid || c.steer_tag != tag || c.tokens.empty()) continue;
+        const int32_t L = static_cast<int32_t>(c.tokens.size());
+        const bool len_ok = c.has_end_state ? (L <= n_prompt) : (L < n_prompt);
+        if (!len_ok || L <= best_len) continue;
+        if (c.vram_slot < 0 && !c.host_spill.valid) continue;
+        if (std::memcmp(c.tokens.data(), prompt_tokens, static_cast<size_t>(L) * sizeof(int32_t)) == 0) {
+            best_len = L;
+        }
+    }
+    for (const auto& d : disk_index_) {
+        if (!d.valid || d.steer_tag != tag || d.tokens.empty()) continue;
+        const int32_t L = static_cast<int32_t>(d.tokens.size());
+        const bool len_ok = d.has_end_state ? (L <= n_prompt) : (L < n_prompt);
+        if (!len_ok || L <= best_len) continue;
+        if (std::memcmp(d.tokens.data(), prompt_tokens, static_cast<size_t>(L) * sizeof(int32_t)) == 0) {
+            best_len = L;
+        }
+    }
+    return best_len;
+}
+
+bool Qwen4Runner::align_to_live_frontier(std::vector<int32_t>& prompt_tokens, int32_t steer_tag) const {
+    if (!initialized_ || prompt_tokens.size() < 32) return false;
+    const uint8_t tag = (steer_tag >= 0) ? static_cast<uint8_t>(steer_tag) : prefix_steer_tag_;
+
+    // Snapshot candidate token lists under prefix_meta_mu_ that share >= 16 prefix tokens and diverge before end
+    std::vector<std::vector<int32_t>> cands;
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        auto maybe_add = [&](const std::vector<int32_t>& toks) {
+            if (toks.size() < 32) return;
+            const size_t lim = std::min(toks.size(), prompt_tokens.size());
+            size_t common = 0;
+            while (common < lim && toks[common] == prompt_tokens[common]) ++common;
+            if (common >= 16 && common < toks.size() && common < prompt_tokens.size()) {
+                cands.push_back(toks);
+            }
+        };
+        for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
+            const auto& c = prefix_ckpts_[i];
+            if (c.valid && c.steer_tag == tag) maybe_add(c.tokens);
+        }
+        for (const auto& d : disk_index_) {
+            if (d.valid && d.steer_tag == tag) maybe_add(d.tokens);
+        }
+    }
+
+    if (cands.empty()) return false;
+    // Prefer longest candidate first
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.size() > b.size(); });
+    for (const auto& cand : cands) {
+        if (align_tokens_to_candidate(tokenizer_, prompt_tokens, cand, weights_.cfg.max_seq_len - 8)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag) {
     if (!initialized_ || !prefix_state_pool_.valid() || !prompt_tokens || n_prompt <= 1) return 0;
     const uint8_t tag = (steer_tag >= 0) ? static_cast<uint8_t>(steer_tag) : prefix_steer_tag_;
 
+    const auto& cfg = weights_.cfg;
+    auto& sc  = scratch_;
+    const int32_t n_gdn = weights_.n_gdn_layers;
+    const size_t n_qsa_total = sc.k_cache.size();
+    const size_t kv_stride_b  = cfg.qsa_kv_stride_bytes();
+    const size_t raw_stride_b = static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t);
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+
     int32_t best_idx = -1;
     int32_t best_len = 0;
     bool    best_live_kv_intact = false;
+    bool    promoted_from_host  = false;
+    bool    promoted_from_disk  = false;
+    const auto t0 = std::chrono::steady_clock::now();
 
-    for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
-        const auto& c = prefix_ckpts_[i];
-        if (!c.valid || c.steer_tag != tag || c.tokens.empty()) continue;
-        const int32_t L = static_cast<int32_t>(c.tokens.size());
-        // Allow L <= n_prompt when end-state (final_hidden_0 + mtp_h_in_0 + argmax_tok) is saved; else L < n_prompt
-        const bool len_ok = c.has_end_state ? (L <= n_prompt) : (L < n_prompt);
-        if (!len_ok) continue;
-        if (L < best_len) continue;
-        if (L == best_len && (best_idx >= 0 && (prefix_ckpts_[best_idx].vram_slot >= 0 || c.vram_slot < 0))) continue;
-        if (std::memcmp(c.tokens.data(), prompt_tokens,
-                        static_cast<size_t>(L) * sizeof(int32_t)) != 0) continue;
+    // Retry loop allows clean fallback if a disk checkpoint fails CRC64 verification
+    while (true) {
+        best_idx            = -1;
+        best_len            = 0;
+        best_live_kv_intact = false;
+        int32_t best_disk_idx = -1;
+        int32_t best_disk_len = 0;
+        std::string best_disk_fname;
 
-        const bool live_ok = (active_kv_steer_tag_ == tag &&
-                              L <= static_cast<int32_t>(active_kv_tokens_.size()) &&
-                              std::memcmp(c.tokens.data(), active_kv_tokens_.data(),
-                                          static_cast<size_t>(L) * sizeof(int32_t)) == 0);
-        const bool has_vram_backup = (c.vram_slot >= 0 && vram_slots_[c.vram_slot].qsa_buf.valid());
-        const bool has_host_backup = c.host_spill.valid;
-        if (c.vram_slot < 0 && !has_host_backup) continue;
-        if (!live_ok && !has_vram_backup && !has_host_backup) continue;
+        {
+            std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+            for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
+                const auto& c = prefix_ckpts_[i];
+                if (!c.valid || c.steer_tag != tag || c.tokens.empty()) continue;
+                const int32_t L = static_cast<int32_t>(c.tokens.size());
+                const bool len_ok = c.has_end_state ? (L <= n_prompt) : (L < n_prompt);
+                if (!len_ok) continue;
+                if (L < best_len) continue;
+                if (L == best_len && (best_idx >= 0 && (prefix_ckpts_[best_idx].vram_slot >= 0 || c.vram_slot < 0))) continue;
+                if (std::memcmp(c.tokens.data(), prompt_tokens,
+                                static_cast<size_t>(L) * sizeof(int32_t)) != 0) continue;
 
-        best_idx            = i;
-        best_len            = L;
-        best_live_kv_intact = live_ok;
+                const bool live_ok = (active_kv_steer_tag_ == tag &&
+                                      L <= static_cast<int32_t>(active_kv_tokens_.size()) &&
+                                      std::memcmp(c.tokens.data(), active_kv_tokens_.data(),
+                                                  static_cast<size_t>(L) * sizeof(int32_t)) == 0);
+                const bool has_vram_backup = (c.vram_slot >= 0 && vram_slots_[c.vram_slot].qsa_buf.valid());
+                const bool has_host_backup = c.host_spill.valid;
+                if (c.vram_slot < 0 && !has_host_backup) continue;
+                if (!live_ok && !has_vram_backup && !has_host_backup) continue;
+
+                best_idx            = i;
+                best_len            = L;
+                best_live_kv_intact = live_ok;
+            }
+
+            for (size_t di = 0; di < disk_index_.size(); ++di) {
+                const auto& d = disk_index_[di];
+                if (!d.valid || d.steer_tag != tag || d.tokens.empty()) continue;
+                const int32_t L = static_cast<int32_t>(d.tokens.size());
+                const bool len_ok = d.has_end_state ? (L <= n_prompt) : (L < n_prompt);
+                if (!len_ok || L <= best_disk_len) continue;
+                if (std::memcmp(d.tokens.data(), prompt_tokens,
+                                static_cast<size_t>(L) * sizeof(int32_t)) != 0) continue;
+                best_disk_idx   = static_cast<int32_t>(di);
+                best_disk_len   = L;
+                best_disk_fname = d.filename;
+            }
+        }
+
+        if (best_idx < 0 && best_disk_idx < 0) return 0;
+
+        // Prefer RAM/VRAM whenever it is at least as long as disk!
+        if (best_idx >= 0 && best_len >= best_disk_len) {
+            break;
+        }
+
+        // Load disk checkpoint outside prefix_meta_mu_ and verify CRC64
+        const std::filesystem::path fpath = std::filesystem::path(cache_disk_dir_) / "v1" / best_disk_fname;
+        DiskCkptParsedHeader hdr{};
+        std::vector<int32_t> tmp_tokens;
+        std::vector<float>   tmp_final_hidden;
+        std::vector<float>   tmp_mtp_h_in;
+        std::vector<uint8_t> tmp_gdn_ple;
+        std::vector<uint8_t> tmp_qsa;
+        std::vector<uint8_t> tmp_dflash2;
+        std::string read_err;
+        bool disk_ok = read_ckpt_full_verified(fpath, compat_hash_, hdr, tmp_tokens,
+                                               tmp_final_hidden, tmp_mtp_h_in,
+                                               tmp_gdn_ple, tmp_qsa, tmp_dflash2, &read_err);
+        if (disk_ok) {
+            const size_t Ld = tmp_tokens.size();
+            const size_t exp_kv   = Ld * kv_stride_b;
+            const size_t exp_raw  = Ld * raw_stride_b;
+            const size_t exp_pool = (Ld / static_cast<size_t>(cfg.idx_kpool)) * raw_stride_b;
+            const size_t exp_qsa  = n_qsa_total * (2 * exp_kv + exp_raw + exp_pool);
+            if (tmp_gdn_ple.size() != prefix_slot_bytes_ ||
+                (prefix_qsa_bytes_ > 0 && tmp_qsa.size() != exp_qsa) ||
+                static_cast<int32_t>(Ld) != best_disk_len) {
+                disk_ok = false;
+                read_err = "blob geometry mismatch";
+            }
+        }
+        if (!disk_ok) {
+            std::fprintf(stderr, "[strix-cache] WARN: rejecting corrupt/incompatible disk ckpt '%s': %s\n",
+                         best_disk_fname.c_str(), read_err.c_str());
+            std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+            for (size_t di = 0; di < disk_index_.size(); ++di) {
+                if (disk_index_[di].filename == best_disk_fname) {
+                    remove_disk_entry_at(di, /*unlink_file=*/true);
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Acquire a VRAM slot + PrefixCheckpoint slot for the disk-restored entry
+        int32_t target_vs = -1;
+        for (int32_t v = 0; v < prefix_max_slots_; ++v) {
+            if (vram_slots_[v].ckpt_idx < 0) { target_vs = v; break; }
+        }
+        if (target_vs < 0) {
+            std::vector<int32_t> incoming(prompt_tokens, prompt_tokens + n_prompt);
+            target_vs = select_vram_victim_slot(prefix_ckpts_, vram_slots_, prefix_max_slots_, incoming, tag);
+            const int32_t victim_cidx = vram_slots_[target_vs].ckpt_idx;
+            if (!spill_vram_slot_to_host(target_vs)) {
+                if (victim_cidx >= 0) {
+                    std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+                    auto& vc = prefix_ckpts_[victim_cidx];
+                    vc.valid = false;
+                    vc.disk_backed = false;
+                    vc.steer_tag = 0;
+                    vc.vram_slot = -1;
+                    vc.tokens.clear();
+                    vc.disk_filename.clear();
+                    free_host_spill(vc);
+                }
+                vram_slots_[target_vs].ckpt_idx = -1;
+            }
+        }
+
+        int32_t cidx = -1;
+        for (int32_t i = 0; i < kMaxPrefixCheckpoints; ++i) {
+            if (!prefix_ckpts_[i].valid) { cidx = i; break; }
+        }
+        if (cidx < 0) {
+            std::vector<int32_t> incoming(prompt_tokens, prompt_tokens + n_prompt);
+            const bool inc_b = (hdr.flags & kCkptFlagBoundary) != 0;
+            cidx = select_host_victim_ckpt(prefix_ckpts_, kMaxPrefixCheckpoints, incoming, inc_b, tag);
+            if (cidx < 0) return 0;
+            if (disk_cache_enabled() && prefix_ckpts_[cidx].host_spill.valid && !prefix_ckpts_[cidx].disk_backed) {
+                (void)spill_ckpt_to_disk(prefix_ckpts_[cidx]);
+            }
+            std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+            free_host_spill(prefix_ckpts_[cidx]);
+            prefix_ckpts_[cidx] = {};
+        }
+
+        auto& vs = vram_slots_[target_vs];
+        if (!vs.qsa_buf.valid() && prefix_qsa_bytes_ > 0) {
+            vs.qsa_buf = rt_.alloc_buffer(prefix_qsa_bytes_, /*host_cached=*/false, /*device_only=*/true);
+        }
+        if (dflash2_.valid() && !vs.dflash2_kv_buf.valid() && dflash2_.kv_backup_bytes() > 0) {
+            vs.dflash2_kv_buf = rt_.alloc_buffer(dflash2_.kv_backup_bytes(), /*host_cached=*/false, /*device_only=*/true);
+        }
+
+        const size_t Ld = tmp_tokens.size();
+        const size_t kv_b   = Ld * kv_stride_b;
+        const size_t raw_b  = Ld * raw_stride_b;
+        const size_t pool_b = (Ld / static_cast<size_t>(cfg.idx_kpool)) * raw_stride_b;
+
+        std::vector<GpuCopySeg> gdn_segs{
+            {prefix_state_pool_.buffer,
+             prefix_state_pool_.offset + static_cast<size_t>(target_vs) * prefix_slot_bytes_,
+             prefix_slot_bytes_}
+        };
+        if (!copy_host_to_gpu_segs(rt_, work_cb_, spill_staging_buf_, tmp_gdn_ple, gdn_segs)) {
+            return 0;
+        }
+        if (!tmp_qsa.empty() && vs.qsa_buf.valid()) {
+            std::vector<GpuCopySeg> qsa_segs;
+            qsa_segs.reserve(n_qsa_total * 4);
+            for (size_t q = 0; q < n_qsa_total; ++q) {
+                qsa_segs.push_back({vs.qsa_buf.buffer, vs.qsa_buf.offset + qsa_k_off_[q], kv_b});
+                qsa_segs.push_back({vs.qsa_buf.buffer, vs.qsa_buf.offset + qsa_v_off_[q], kv_b});
+                qsa_segs.push_back({vs.qsa_buf.buffer, vs.qsa_buf.offset + qsa_raw_off_[q], raw_b});
+                if (pool_b > 0) {
+                    qsa_segs.push_back({vs.qsa_buf.buffer, vs.qsa_buf.offset + qsa_pool_off_[q], pool_b});
+                }
+            }
+            if (!copy_host_to_gpu_segs(rt_, work_cb_, spill_staging_buf_, tmp_qsa, qsa_segs)) {
+                return 0;
+            }
+        }
+        if (!tmp_dflash2.empty() && vs.dflash2_kv_buf.valid()) {
+            std::vector<GpuCopySeg> df_segs{
+                {vs.dflash2_kv_buf.buffer, vs.dflash2_kv_buf.offset, tmp_dflash2.size()}
+            };
+            if (!copy_host_to_gpu_segs(rt_, work_cb_, spill_staging_buf_, tmp_dflash2, df_segs)) {
+                return 0;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+            auto& dst = prefix_ckpts_[cidx];
+            dst.valid           = true;
+            dst.is_boundary     = (hdr.flags & kCkptFlagBoundary) != 0;
+            dst.has_end_state   = (hdr.flags & kCkptFlagEndState) != 0;
+            dst.disk_backed     = true;
+            dst.disk_filename   = best_disk_fname;
+            dst.steer_tag       = tag;
+            dst.vram_slot       = target_vs;
+            dst.lru_tick        = ++prefix_lru_tick_;
+            dst.hit_count       = hdr.hit_count;
+            dst.tokens          = std::move(tmp_tokens);
+            dst.ple_prev_window = hdr.ple_prev_window;
+            dst.mtp_kv_pos      = hdr.mtp_kv_pos;
+            dst.argmax_tok      = hdr.argmax_tok;
+            dst.final_hidden_0  = std::move(tmp_final_hidden);
+            dst.mtp_h_in_0      = std::move(tmp_mtp_h_in);
+            vs.ckpt_idx         = cidx;
+            for (auto& d : disk_index_) {
+                if (d.valid && d.filename == best_disk_fname) {
+                    d.hit_count += 1;
+                    d.lru_tick   = dst.lru_tick;
+                    break;
+                }
+            }
+        }
+
+        best_idx            = cidx;
+        best_len            = best_disk_len;
+        best_live_kv_intact = false;
+        promoted_from_disk  = true;
+        break;
     }
-    if (best_idx < 0) return 0;
 
     auto& src = prefix_ckpts_[best_idx];
-    auto& sc  = scratch_;
-    const auto& cfg = weights_.cfg;
-    const int32_t n_gdn = weights_.n_gdn_layers;
-    const size_t n_qsa_total = sc.k_cache.size();
     const size_t L = static_cast<size_t>(best_len);
-    const size_t kv_stride_b  = cfg.qsa_kv_stride_bytes();
-    const size_t raw_stride_b = static_cast<size_t>(cfg.idx_head_dim) * sizeof(uint16_t);
     const size_t kv_bytes     = L * kv_stride_b;
     const size_t raw_bytes    = L * raw_stride_b;
     const size_t pool_blks    = L / static_cast<size_t>(cfg.idx_kpool);
     const size_t pool_bytes   = pool_blks * raw_stride_b;
-    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
-
-    const auto t0 = std::chrono::steady_clock::now();
-    bool promoted_from_host = false;
 
     // If checkpoint was spilled to Host RAM, promote it back into a hot VRAM slot first!
     if (src.vram_slot < 0) {
@@ -1068,11 +2521,14 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
             const int32_t victim_cidx = vram_slots_[target_vs].ckpt_idx;
             if (!spill_vram_slot_to_host(target_vs)) {
                 if (victim_cidx >= 0) {
+                    std::lock_guard<std::mutex> lk(prefix_meta_mu_);
                     auto& vc = prefix_ckpts_[victim_cidx];
                     vc.valid = false;
+                    vc.disk_backed = false;
                     vc.steer_tag = 0;
                     vc.vram_slot = -1;
                     vc.tokens.clear();
+                    vc.disk_filename.clear();
                     free_host_spill(vc);
                 }
                 vram_slots_[target_vs].ckpt_idx = -1;
@@ -1118,9 +2574,12 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
                 return 0;
             }
         }
-        free_host_spill(src);
-        src.vram_slot  = target_vs;
-        vs.ckpt_idx    = best_idx;
+        {
+            std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+            free_host_spill(src);
+            src.vram_slot  = target_vs;
+            vs.ckpt_idx    = best_idx;
+        }
         promoted_from_host = true;
     }
 
@@ -1230,9 +2689,11 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
             shortlist_.ensure_tokens(src.tokens.data(), best_len, weights_.output);
         }
         const double copied_mb = static_cast<double>(n_qsa_total * (2 * kv_bytes + raw_bytes + pool_bytes) + prefix_slot_bytes_) / (1024.0 * 1024.0);
+        const char* tier_label = promoted_from_disk
+            ? "Disk->GPU"
+            : (promoted_from_host ? "Host-RAM->GPU" : "Cross-session GPU");
         std::printf("[strix-cache] %s restore: ckpt=%d vram=%d len=%d (%.1f MiB) in %.2f ms\n",
-                    promoted_from_host ? "Host-RAM->GPU" : "Cross-session GPU",
-                    best_idx, src.vram_slot, best_len, copied_mb, restore_ms);
+                    tier_label, best_idx, src.vram_slot, best_len, copied_mb, restore_ms);
         std::fflush(stdout);
     }
 
@@ -1240,8 +2701,11 @@ int32_t Qwen4Runner::try_restore_prefix(const int32_t* prompt_tokens, int32_t n_
     mtp_kv_pos_          = src.mtp_kv_pos;
     high_water_pos_      = std::max(high_water_pos_, best_len);
     active_kv_steer_tag_ = tag;
-    src.hit_count       += 1;
-    src.lru_tick         = ++prefix_lru_tick_;
+    {
+        std::lock_guard<std::mutex> lk(prefix_meta_mu_);
+        src.hit_count += 1;
+        src.lru_tick   = ++prefix_lru_tick_;
+    }
     return best_len;
 }
 
@@ -1529,7 +2993,7 @@ void Qwen4Runner::record_prerecorded_single_cb() {
 }
 
 bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits,
-                          bool compute_logits) {
+                          bool compute_logits, PrefillCoordHook* coord_hook) {
     if (!initialized_ || !tokens || n_tokens <= 0) return false;
     const auto& cfg = weights_.cfg;
     auto& sc = scratch_;
@@ -1547,7 +3011,14 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
 
     int32_t offset = 0;
     while (offset < n_tokens) {
-        const int32_t chunk = std::min<int32_t>(cfg.max_batch, n_tokens - offset);
+        int32_t chunk = std::min<int32_t>(cfg.max_batch, n_tokens - offset);
+        if (coord_hook && coord_hook->next_share_target) {
+            const int32_t cur_abs = start_pos + offset;
+            const int32_t target = coord_hook->next_share_target(cur_abs);
+            if (target > cur_abs && target < cur_abs + chunk) {
+                chunk = target - cur_abs;
+            }
+        }
         const bool is_last_chunk = (offset + chunk == n_tokens);
         const uint32_t chunk_pos = static_cast<uint32_t>(start_pos + offset);
 
@@ -1709,16 +3180,83 @@ bool Qwen4Runner::prefill(const int32_t* tokens, int32_t n_tokens, int32_t start
         rt_.end_cmd(work_cb_);
         rt_.submit_and_wait(work_cb_);
 
+        const int32_t chunk_start_pos = start_pos + offset;
         offset += chunk;
+        cur_pos_ = start_pos + offset;
+        mtp_kv_pos_ = cur_pos_;
+        high_water_pos_ = std::max(high_water_pos_, cur_pos_);
+        if (static_cast<int32_t>(active_kv_tokens_.size()) > chunk_start_pos) {
+            active_kv_tokens_.resize(static_cast<size_t>(chunk_start_pos));
+        }
+        active_kv_tokens_.insert(active_kv_tokens_.end(),
+                                 tokens + (offset - chunk),
+                                 tokens + offset);
+
+        if (coord_hook) {
+            bool saved_here = false;
+            const bool at_final_end = (offset == n_tokens && compute_logits);
+            const bool hit_share_target = coord_hook->next_share_target &&
+                                          (coord_hook->next_share_target(cur_pos_ - 1) == cur_pos_);
+            if (hit_share_target && !at_final_end && prefix_cache_ready()) {
+                save_prefix_checkpoint(/*is_boundary=*/true, /*has_end_state=*/false,
+                                       static_cast<int32_t>(coord_hook->steer_tag));
+                saved_here = true;
+            }
+            if (coord_hook->on_chunk_progress && !at_final_end) {
+                coord_hook->on_chunk_progress(cur_pos_, saved_here);
+            }
+
+            const int32_t rem_tokens = n_tokens - offset;
+            if (rem_tokens > cfg.max_batch && coord_hook->should_yield &&
+                coord_hook->yield_and_wait_resume && prefix_cache_ready() &&
+                coord_hook->should_yield(cur_pos_, rem_tokens)) {
+                const int32_t resume_pos = cur_pos_;
+                if (!saved_here) {
+                    save_prefix_checkpoint(/*is_boundary=*/true, /*has_end_state=*/false,
+                                           static_cast<int32_t>(coord_hook->steer_tag));
+                }
+                std::vector<int32_t> restore_toks;
+                if (coord_hook->full_prompt_tokens &&
+                    static_cast<int32_t>(coord_hook->full_prompt_tokens->size()) > resume_pos) {
+                    restore_toks.assign(coord_hook->full_prompt_tokens->begin(),
+                                        coord_hook->full_prompt_tokens->begin() + resume_pos + 1);
+                } else {
+                    restore_toks = active_kv_tokens_;
+                    restore_toks.push_back(tokens[offset]);
+                }
+
+                coord_hook->yield_and_wait_resume();
+
+                static_cast<StepControlBlock*>(sc.step_ctrl.host_ptr)->flags = 0u;
+                const int32_t restored = try_restore_prefix(
+                    restore_toks.data(), static_cast<int32_t>(restore_toks.size()),
+                    static_cast<int32_t>(coord_hook->steer_tag));
+                if (restored != resume_pos) {
+                    if (restored == 0) {
+                        reset();
+                    }
+                    if (restored >= start_pos) {
+                        offset = restored - start_pos;
+                    } else if (coord_hook->full_prompt_tokens &&
+                               static_cast<int32_t>(coord_hook->full_prompt_tokens->size()) >= start_pos) {
+                        if (start_pos > restored) {
+                            if (!prefill(coord_hook->full_prompt_tokens->data() + restored,
+                                         start_pos - restored, restored, nullptr, false, nullptr)) {
+                                return false;
+                            }
+                        }
+                        offset = 0;
+                    } else {
+                        return false;
+                    }
+                }
+                if (shortlist_.valid()) {
+                    shortlist_.ensure_tokens(tokens + offset, n_tokens - offset, weights_.output);
+                }
+            }
+        }
     }
 
-    cur_pos_ = start_pos + n_tokens;
-    mtp_kv_pos_ = cur_pos_;
-    high_water_pos_ = std::max(high_water_pos_, cur_pos_);
-    if (static_cast<int32_t>(active_kv_tokens_.size()) > start_pos) {
-        active_kv_tokens_.resize(static_cast<size_t>(start_pos));
-    }
-    active_kv_tokens_.insert(active_kv_tokens_.end(), tokens, tokens + n_tokens);
     if (out_logits && compute_logits) {
         std::memcpy(out_logits, sc.logits.host_ptr, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
     }
@@ -2435,11 +3973,305 @@ bool run_prefix_cache_selftest(std::string* report) {
     const int32_t steer_exact_1   = restore(shared_sys, nullptr, 1);
     const int32_t steer_cross_off = restore(low_t2, nullptr, 0); // matches shared_sys (400, steer_tag=0), NOT low_end (steer_tag=1)
 
-    const bool ok = (hit_len == 1000) && (hit_pct > 90.0) && spilled &&
-                    (exact_hit == 1000) && (no_spill_hit == 500) &&
-                    (steer_off_hit == 401) && (steer_low_hit == 400) &&
-                    (steer_exact_0 == 400) && (steer_exact_1 == 400) &&
-                    (steer_cross_off == 400);
+    const bool ram_ok = (hit_len == 1000) && (hit_pct > 90.0) && spilled &&
+                        (exact_hit == 1000) && (no_spill_hit == 500) &&
+                        (steer_off_hit == 401) && (steer_low_hit == 400) &&
+                        (steer_exact_0 == 400) && (steer_exact_1 == 400) &&
+                        (steer_cross_off == 400);
+
+    // ------------------------------------------------------------------------
+    // 8. NVMe Disk Tier Tests (--cache-disk STRXCKP1, CRC64, compat_hash, LRU)
+    // ------------------------------------------------------------------------
+    const auto test_pid = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path disk_root =
+        std::filesystem::temp_directory_path() / ("strix_ckpt_selftest_" + std::to_string(test_pid));
+    struct DiskDirGuard {
+        std::filesystem::path p;
+        ~DiskDirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } disk_guard{disk_root};
+
+    std::error_code fs_ec;
+    std::filesystem::create_directories(disk_root / "tmp", fs_ec);
+    std::filesystem::create_directories(disk_root / "v1", fs_ec);
+
+    // Create an orphan .tmp file to verify startup purge removes it
+    const std::filesystem::path orphan_tmp = disk_root / "tmp" / "orphan_crash_leftover.tmp";
+    {
+        FILE* tf = std::fopen(orphan_tmp.string().c_str(), "wb");
+        if (tf) {
+            const char junk[] = "partial";
+            std::fwrite(junk, 1, sizeof(junk), tf);
+            std::fclose(tf);
+        }
+    }
+
+    Sha256Stream sh_a;
+    sh_a.update("TEST_COMPAT_A", 13);
+    const std::array<uint8_t, 32> compat_a = sh_a.finish();
+    Sha256Stream sh_b;
+    sh_b.update("TEST_COMPAT_B", 13);
+    const std::array<uint8_t, 32> compat_b = sh_b.finish();
+    const std::string compat16_a = hex_encode(compat_a.data(), 8);
+
+    struct DiskTestCkpt {
+        bool                   valid           = false;
+        bool                   is_boundary     = false;
+        bool                   has_end_state   = false;
+        bool                   disk_backed     = false;
+        uint8_t                steer_tag       = 0;
+        int32_t                vram_slot       = -1;
+        uint64_t               lru_tick        = 0;
+        uint32_t               hit_count       = 0;
+        int32_t                mtp_kv_pos      = 0;
+        int32_t                argmax_tok      = 0;
+        std::array<int32_t, 2> ple_prev_window = {-1, -1};
+        std::vector<int32_t>   tokens;
+        std::vector<float>     final_hidden_0;
+        std::vector<float>     mtp_h_in_0;
+        std::vector<uint8_t>   gdn_ple_blob;
+        std::vector<uint8_t>   qsa_blob;
+        std::vector<uint8_t>   dflash2_blob;
+        std::string            filename;
+        uint64_t               file_bytes      = 0;
+    };
+
+    auto make_payload_ckpt = [&](int32_t seed, int32_t n_toks, size_t blob_bytes,
+                                 bool is_b, bool has_end, uint8_t tag, uint64_t tick, uint32_t hits) {
+        DiskTestCkpt c;
+        c.valid           = true;
+        c.is_boundary     = is_b;
+        c.has_end_state   = has_end;
+        c.steer_tag       = tag;
+        c.lru_tick        = tick;
+        c.hit_count       = hits;
+        c.mtp_kv_pos      = n_toks;
+        c.argmax_tok      = 12345 + seed;
+        c.ple_prev_window = {seed * 10 + 1, seed * 10 + 2};
+        c.tokens          = make_seq(seed, n_toks);
+        if (has_end) {
+            c.final_hidden_0.resize(64);
+            c.mtp_h_in_0.resize(128);
+            for (size_t i = 0; i < 64; ++i) c.final_hidden_0[i] = static_cast<float>(seed) + 0.01f * static_cast<float>(i);
+            for (size_t i = 0; i < 128; ++i) c.mtp_h_in_0[i]  = static_cast<float>(seed) - 0.02f * static_cast<float>(i);
+        }
+        c.gdn_ple_blob.resize(blob_bytes);
+        c.qsa_blob.resize(blob_bytes);
+        c.dflash2_blob.resize(1024);
+        for (size_t i = 0; i < c.gdn_ple_blob.size(); ++i) c.gdn_ple_blob[i] = static_cast<uint8_t>((seed * 31 + i) & 0xFF);
+        for (size_t i = 0; i < c.qsa_blob.size(); ++i)     c.qsa_blob[i]     = static_cast<uint8_t>((seed * 17 + i) & 0xFF);
+        for (size_t i = 0; i < c.dflash2_blob.size(); ++i) c.dflash2_blob[i] = static_cast<uint8_t>((seed * 7 + i) & 0xFF);
+        return c;
+    };
+
+    uint64_t test_seq = 0;
+    auto write_test_disk = [&](DiskTestCkpt& c, const std::array<uint8_t, 32>& comp,
+                               std::vector<DiskTestCkpt>& d_idx, size_t& d_used, size_t d_budget) -> bool {
+        if (c.disk_backed) return true; // Never re-demote disk-restored entries
+        DiskCkptParsedHeader hdr{};
+        hdr.flags = kCkptFlagKvInt8 | kCkptFlagHasDflash2;
+        if (c.is_boundary)   hdr.flags |= kCkptFlagBoundary;
+        if (c.has_end_state) hdr.flags |= kCkptFlagEndState;
+        hdr.steer_tag          = c.steer_tag;
+        hdr.compat_hash        = comp;
+        hdr.n_tokens           = static_cast<uint32_t>(c.tokens.size());
+        hdr.mtp_kv_pos         = c.mtp_kv_pos;
+        hdr.argmax_tok         = c.argmax_tok;
+        hdr.ple_prev_window    = c.ple_prev_window;
+        hdr.lru_tick           = c.lru_tick;
+        hdr.hit_count          = c.hit_count;
+        hdr.final_hidden_bytes = static_cast<uint32_t>(c.final_hidden_0.size() * sizeof(float));
+        hdr.mtp_h_in_bytes     = static_cast<uint32_t>(c.mtp_h_in_0.size() * sizeof(float));
+        hdr.gdn_ple_bytes      = c.gdn_ple_blob.size();
+        hdr.qsa_bytes          = c.qsa_blob.size();
+        hdr.dflash2_bytes      = c.dflash2_blob.size();
+        hdr.created_ns         = ++test_seq;
+        uint64_t need = 0;
+        if (!ckpt_expected_file_size(hdr, need) || need > d_budget) return false;
+        while (d_used + need > d_budget) {
+            const int32_t dv = select_host_victim_ckpt(d_idx, static_cast<int32_t>(d_idx.size()),
+                                                       c.tokens, c.is_boundary, c.steer_tag);
+            if (dv < 0) return false;
+            std::error_code rec;
+            std::filesystem::remove(disk_root / "v1" / d_idx[dv].filename, rec);
+            d_used -= static_cast<size_t>(d_idx[dv].file_bytes);
+            d_idx.erase(d_idx.begin() + dv);
+        }
+        const uint64_t th = ckpt_token_hash64(c.tokens, c.steer_tag);
+        uint8_t thb[8];
+        write_u64_le(thb, th);
+        const std::string c16 = hex_encode(comp.data(), 8);
+        const std::string fname = c16 + "_" + hex_encode(thb, 8) + ".ckpt";
+        const auto tmp_p = disk_root / "tmp" / (fname + "." + std::to_string(++test_seq) + ".tmp");
+        const auto dst_p = disk_root / "v1" / fname;
+        uint64_t wbytes = 0;
+        if (!write_ckpt_file_atomic(tmp_p, dst_p, disk_root / "v1", hdr, c.tokens,
+                                    c.final_hidden_0, c.mtp_h_in_0,
+                                    c.gdn_ple_blob, c.qsa_blob, c.dflash2_blob, &wbytes)) {
+            return false;
+        }
+        c.filename    = fname;
+        c.file_bytes  = wbytes;
+        c.disk_backed = true;
+        d_idx.push_back(c);
+        d_used += static_cast<size_t>(wbytes);
+        return true;
+    };
+
+    auto reload_test_disk = [&](const std::array<uint8_t, 32>& comp,
+                                std::vector<DiskTestCkpt>& d_idx, size_t& d_used) {
+        d_idx.clear();
+        d_used = 0;
+        std::error_code rec;
+        if (std::filesystem::exists(disk_root / "tmp", rec)) {
+            for (const auto& de : std::filesystem::directory_iterator(disk_root / "tmp", rec)) {
+                if (de.is_regular_file(rec)) std::filesystem::remove(de.path(), rec);
+            }
+        }
+        for (const auto& de : std::filesystem::directory_iterator(disk_root / "v1", rec)) {
+            if (!de.is_regular_file(rec) || de.path().extension() != ".ckpt") continue;
+            DiskCkptParsedHeader hdr{};
+            std::vector<int32_t> toks;
+            uint64_t fsz = 0;
+            if (!read_ckpt_header_and_tokens(de.path(), comp, hdr, toks, fsz)) continue;
+            DiskTestCkpt e;
+            e.valid           = true;
+            e.is_boundary     = (hdr.flags & kCkptFlagBoundary) != 0;
+            e.has_end_state   = (hdr.flags & kCkptFlagEndState) != 0;
+            e.disk_backed     = true;
+            e.steer_tag       = hdr.steer_tag;
+            e.lru_tick        = hdr.lru_tick;
+            e.hit_count       = hdr.hit_count;
+            e.mtp_kv_pos      = hdr.mtp_kv_pos;
+            e.argmax_tok      = hdr.argmax_tok;
+            e.ple_prev_window = hdr.ple_prev_window;
+            e.tokens          = std::move(toks);
+            e.filename        = de.path().filename().string();
+            e.file_bytes      = fsz;
+            d_used += static_cast<size_t>(fsz);
+            d_idx.push_back(std::move(e));
+        }
+    };
+
+    // (i) Write to disk -> simulated restart (clear RAM + reload) -> CRC64 verify -> exact restore + no re-demote
+    std::vector<DiskTestCkpt> disk_idx;
+    size_t disk_used = 0;
+    const size_t big_budget = 64ULL << 20;
+    auto orig_c1 = make_payload_ckpt(101, 256, 32768, true, true, 0, 10, 2);
+    auto orig_c2 = make_payload_ckpt(102, 192, 16384, false, false, 0, 11, 0);
+    const bool w_ok = write_test_disk(orig_c1, compat_a, disk_idx, disk_used, big_budget)
+                   && write_test_disk(orig_c2, compat_a, disk_idx, disk_used, big_budget);
+    // Simulate restart: wipe in-memory index, reload from disk
+    disk_idx.clear();
+    disk_used = 0;
+    reload_test_disk(compat_a, disk_idx, disk_used);
+    const bool orphan_purged = !std::filesystem::exists(orphan_tmp, fs_ec);
+    const bool reload_ok     = (disk_idx.size() == 2) && orphan_purged;
+
+    // Verify full CRC64 read & exact byte-for-byte restoration
+    bool disk_restore_exact = false;
+    bool no_redemote_ok = false;
+    {
+        std::string rerr;
+        DiskCkptParsedHeader rhdr{};
+        std::vector<int32_t> rtoks;
+        std::vector<float> rfh, rmtp;
+        std::vector<uint8_t> rgdn, rqsa, rdf;
+        if (read_ckpt_full_verified(disk_root / "v1" / orig_c1.filename, compat_a,
+                                    rhdr, rtoks, rfh, rmtp, rgdn, rqsa, rdf, &rerr)) {
+            disk_restore_exact = (rtoks == orig_c1.tokens)
+                              && (rfh == orig_c1.final_hidden_0)
+                              && (rmtp == orig_c1.mtp_h_in_0)
+                              && (rgdn == orig_c1.gdn_ple_blob)
+                              && (rqsa == orig_c1.qsa_blob)
+                              && (rdf == orig_c1.dflash2_blob)
+                              && (rhdr.ple_prev_window == orig_c1.ple_prev_window)
+                              && (rhdr.argmax_tok == orig_c1.argmax_tok)
+                              && (rhdr.mtp_kv_pos == orig_c1.mtp_kv_pos);
+            // Restored entry carries disk_backed=true and must NOT re-demote to disk
+            DiskTestCkpt restored_c = orig_c1;
+            restored_c.disk_backed = true;
+            const size_t used_before = disk_used;
+            const bool skip_write = write_test_disk(restored_c, compat_a, disk_idx, disk_used, big_budget);
+            no_redemote_ok = skip_write && (disk_used == used_before) && (disk_idx.size() == 2);
+        }
+    }
+
+    // (ii) CRC64 corruption rejection: flip 1 byte inside payload of orig_c2, verify rejection!
+    bool crc_reject_ok = false;
+    {
+        const auto corrupt_path = disk_root / "v1" / orig_c2.filename;
+        FILE* cf = std::fopen(corrupt_path.string().c_str(), "r+b");
+        if (cf) {
+            std::fseek(cf, 200, SEEK_SET);
+            uint8_t byte_val = 0;
+            if (std::fread(&byte_val, 1, 1, cf) == 1) {
+                byte_val ^= 0x5Au;
+                std::fseek(cf, 200, SEEK_SET);
+                std::fwrite(&byte_val, 1, 1, cf);
+            }
+            std::fclose(cf);
+        }
+        std::string rerr;
+        DiskCkptParsedHeader rhdr{};
+        std::vector<int32_t> rtoks;
+        std::vector<float> rfh, rmtp;
+        std::vector<uint8_t> rgdn, rqsa, rdf;
+        crc_reject_ok = !read_ckpt_full_verified(corrupt_path, compat_a,
+                                                 rhdr, rtoks, rfh, rmtp, rgdn, rqsa, rdf, &rerr)
+                     && (rerr.find("CRC64") != std::string::npos);
+    }
+
+    // (iii) compat_hash mismatch rejection (both index reload & direct read!)
+    bool compat_reject_ok = false;
+    {
+        std::vector<DiskTestCkpt> wrong_idx;
+        size_t wrong_used = 0;
+        reload_test_disk(compat_b, wrong_idx, wrong_used);
+        std::string rerr;
+        DiskCkptParsedHeader rhdr{};
+        std::vector<int32_t> rtoks;
+        std::vector<float> rfh, rmtp;
+        std::vector<uint8_t> rgdn, rqsa, rdf;
+        const bool direct_rejected = !read_ckpt_full_verified(disk_root / "v1" / orig_c1.filename, compat_b,
+                                                              rhdr, rtoks, rfh, rmtp, rgdn, rqsa, rdf, &rerr);
+        compat_reject_ok = wrong_idx.empty() && direct_rejected && (rerr.find("compat_hash") != std::string::npos);
+    }
+
+    // (iv) Disk LRU eviction respecting select_host_victim_ckpt priority
+    bool disk_lru_ok = false;
+    {
+        // Clear v1/ and run tight budget (~200 KiB, each ckpt ~70 KiB -> holds at most 2)
+        for (const auto& de : std::filesystem::directory_iterator(disk_root / "v1", fs_ec)) {
+            std::filesystem::remove(de.path(), fs_ec);
+        }
+        disk_idx.clear();
+        disk_used = 0;
+        const size_t tight_budget = 160ULL * 1024ULL;
+        auto lru_a = make_payload_ckpt(201, 128, 32768, false, false, 0, 1, 0); // non-boundary, hit=0, old -> evict 1st!
+        auto lru_b = make_payload_ckpt(202, 128, 32768, true,  true,  0, 2, 3); // boundary, hit=3 -> survives!
+        auto lru_c = make_payload_ckpt(203, 128, 32768, false, false, 0, 3, 0); // non-boundary, hit=0, newer -> evict 2nd!
+        auto lru_d = make_payload_ckpt(204, 128, 32768, true,  true,  0, 4, 1); // boundary, hit=1 -> survives!
+        const bool ok_all = write_test_disk(lru_a, compat_a, disk_idx, disk_used, tight_budget)
+                         && write_test_disk(lru_b, compat_a, disk_idx, disk_used, tight_budget)
+                         && write_test_disk(lru_c, compat_a, disk_idx, disk_used, tight_budget)
+                         && write_test_disk(lru_d, compat_a, disk_idx, disk_used, tight_budget);
+        bool has_b = false, has_d = false, has_a = false;
+        for (const auto& e : disk_idx) {
+            if (e.tokens == lru_b.tokens) has_b = true;
+            if (e.tokens == lru_d.tokens) has_d = true;
+            if (e.tokens == lru_a.tokens) has_a = true;
+        }
+        disk_lru_ok = ok_all && (disk_used <= tight_budget) && (disk_idx.size() == 2)
+                   && has_b && has_d && !has_a
+                   && !std::filesystem::exists(disk_root / "v1" / lru_a.filename, fs_ec);
+    }
+
+    const bool disk_ok = w_ok && reload_ok && disk_restore_exact && no_redemote_ok &&
+                         crc_reject_ok && compat_reject_ok && disk_lru_ok;
+    const bool ok = ram_ok && disk_ok;
     if (report) {
         std::ostringstream oss;
         oss << "turn2_stripped_hit=" << hit_len << "/" << d2_turn2.size()
@@ -2447,7 +4279,11 @@ bool run_prefix_cache_selftest(std::string* report) {
             << ", exact_len_hit=" << exact_hit << "/" << d2_prompt.size()
             << ", vram_only_lineage_hit=" << no_spill_hit << "/" << sess_t2.size()
             << ", steer_toggle_off=" << steer_off_hit << "/" << off_t2.size()
-            << ", steer_toggle_low=" << steer_low_hit << "/" << low_t2.size();
+            << ", steer_toggle_low=" << steer_low_hit << "/" << low_t2.size()
+            << ", disk_reload_crc_exact=" << (disk_restore_exact && reload_ok && no_redemote_ok ? "PASS" : "FAIL")
+            << ", disk_crc_corrupt_reject=" << (crc_reject_ok ? "PASS" : "FAIL")
+            << ", disk_compat_reject=" << (compat_reject_ok ? "PASS" : "FAIL")
+            << ", disk_lru_evict=" << (disk_lru_ok ? "PASS" : "FAIL");
         *report = oss.str();
     }
     return ok;
@@ -2473,6 +4309,8 @@ void Qwen4Runner::set_steering_clamp(float clamp_frac) {
         }
     }
     clear_prefix_cache();
+    compute_compat_hash();
+    reload_disk_index();
 }
 
 void Qwen4Runner::set_steering_paused(bool paused) {
@@ -2493,6 +4331,8 @@ void Qwen4Runner::clear_steering() {
         std::memset(steer_buf_.host_ptr, 0, static_cast<size_t>(kMaxSteerLayers * 2) * kSteerSlotBytes);
     }
     clear_prefix_cache();
+    compute_compat_hash();
+    reload_disk_index();
     if (opts_.use_prerecorded_cb) {
         record_prerecorded_single_cb();
     }
@@ -2530,6 +4370,8 @@ int Qwen4Runner::load_steering_file(const std::string& path) {
     std::fclose(f);
     steer_enabled_ = (count > 0);
     clear_prefix_cache();
+    compute_compat_hash();
+    reload_disk_index();
     if (opts_.use_prerecorded_cb) {
         record_prerecorded_single_cb();
     }

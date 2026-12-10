@@ -1,0 +1,351 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Two-Stage Radix + Bitonic Top-K (K <= 128) over logits[batch, V] with <= 10 KiB LDS (< 32 KiB RDNA2):
+//   MODE == 0 (Stage 1): gx = n_chunks (<= 32), gy = batch.
+//     Each WG scans one contiguous slice of row b, performs 8-bit radix selection until <= 1024 survivors
+//     remain (with deterministic smallest-index tie-breaking), bitonic-sorts, and emits K pairs to
+//     scratch_vals[b, chunk * K + 0..K-1], scratch_ids[b, chunk * K + 0..K-1].
+//   MODE == 1 (Stage 2): gx = batch, gy = 1.
+//     One WG per row merges n_chunks * K <= 2048 candidates using the same radix select + bitonic sort
+//     and writes sorted exact Top-K to out_ids[b, 0..K-1] and out_vals[b, 0..K-1].
+// Total LDS: (1024 + 1024 + 256 + 8 + 8) * 4 B = 9,280 B (~9.06 KiB).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint  d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DFlashCtrlBuf {
+    uint start_pos;
+    uint kv_len;
+    uint min_pos;
+    uint max_pos;
+    uint n_draft;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;
+    uint64_t scratch_vals_addr;
+    uint64_t scratch_ids_addr;
+    uint64_t out_ids_addr;
+    uint64_t out_vals_addr;
+    uint64_t ctrl_addr;
+    uint     V;
+    uint     K;
+    uint     n_chunks;
+    uint     batch;
+} pc;
+
+shared uint s_ord[1024];
+shared uint s_idx[1024];
+shared uint s_hist[256];
+shared uint s_warp[8];
+shared uint s_meta[8];
+
+uint floatToOrderedUint(float f) {
+    if (isnan(f)) return 0u;
+    uint u = floatBitsToUint(f);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+float orderedUintToFloat(uint o) {
+    if (o == 0u) return -3.402823466e+38;
+    uint mask = ((o & 0x80000000u) != 0u) ? 0x80000000u : 0xFFFFFFFFu;
+    return uintBitsToFloat(o ^ mask);
+}
+
+bool first_better(uint ordA, uint idxA, uint ordB, uint idxB) {
+    return (ordA > ordB) || (ordA == ordB && idxA < idxB);
+}
+
+uint wg_prefix_sum_add(uint my_val, uint tid, out uint total_all) {
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    uint sg_inc = subgroupInclusiveAdd(my_val);
+    if (lane == 31u) s_warp[warp] = sg_inc;
+    barrier();
+    if (warp == 0u) {
+        uint wv = (lane < 8u) ? s_warp[lane] : 0u;
+        uint wp = subgroupExclusiveAdd(wv);
+        uint tot = subgroupAdd(wv);
+        if (lane < 8u) s_warp[lane] = wp;
+        if (lane == 0u) s_meta[6] = tot;
+    }
+    barrier();
+    total_all = s_meta[6];
+    return (sg_inc - my_val) + s_warp[warp];
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+
+    uint K = min(pc.K, 128u);
+    if (K == 0u || pc.V == 0u) return;
+
+    uint b = (MODE == 0u) ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint active_b = (pc.ctrl_addr != 0ul) ? min(pc.batch, DFlashCtrlBuf(pc.ctrl_addr).n_draft) : pc.batch;
+    if (b >= active_b) return;
+
+    uint n_chunks = max(1u, pc.n_chunks);
+    uint start_i = 0u;
+    uint n_items = 0u;
+    F32Buf SRC_F = F32Buf((MODE == 0u) ? (pc.logits_addr + uint64_t(b) * uint64_t(pc.V) * 4ul)
+                                       : (pc.scratch_vals_addr + uint64_t(b) * uint64_t(n_chunks * K) * 4ul));
+    U32Buf SRC_I = U32Buf(pc.scratch_ids_addr + uint64_t(b) * uint64_t(n_chunks * K) * 4ul);
+
+    if (MODE == 0u) {
+        uint chunk = gl_WorkGroupID.x;
+        if (chunk >= n_chunks) return;
+        uint chunk_sz = (pc.V + n_chunks - 1u) / n_chunks;
+        start_i = chunk * chunk_sz;
+        uint end_i = min(pc.V, start_i + chunk_sz);
+        n_items = (end_i > start_i) ? (end_i - start_i) : 0u;
+    } else {
+        start_i = 0u;
+        n_items = n_chunks * K;
+    }
+
+    if (n_items == 0u) {
+        if (MODE == 0u && tid < K) {
+            uint dst_off = (b * n_chunks + gl_WorkGroupID.x) * K + tid;
+            F32Buf(pc.scratch_vals_addr).d[dst_off] = -3.402823466e+38;
+            U32Buf(pc.scratch_ids_addr).d[dst_off]  = 0xFFFFFFFFu;
+        }
+        return;
+    }
+
+    // 1. Multi-pass 8-bit MSB radix selection until <= 1024 candidates remain (or all 32 bits resolved)
+    uint prefix      = 0u;
+    uint prefix_mask = 0u;
+    uint gt_count    = 0u;
+    uint rem_K       = K;
+    uint collect_prefix = 0u;
+    uint collect_mask   = 0u;
+    bool exact_ties     = false;
+    uint need_ties      = 0u;
+
+    if (n_items <= 1024u) {
+        collect_prefix = 0u;
+        collect_mask   = 0u;
+        exact_ties     = false;
+    } else {
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint shift = 24u - pass * 8u;
+            s_hist[tid] = 0u;
+            if (tid == 0u) s_meta[3] = 0u;
+            barrier();
+
+            for (uint i = tid; i < n_items; i += 256u) {
+                if (MODE == 0u || SRC_I.d[i] != 0xFFFFFFFFu) {
+                    uint ord = floatToOrderedUint(SRC_F.d[start_i + i]);
+                    if (pass == 0u || (ord & prefix_mask) == prefix) {
+                        atomicAdd(s_hist[(ord >> shift) & 0xFFu], 1u);
+                    }
+                }
+            }
+            barrier();
+
+            // Descending prefix sum over bins 255..0
+            uint my_bin = 255u - tid;
+            uint c = s_hist[my_bin];
+            uint sg_inc = subgroupInclusiveAdd(c);
+            if (lane == 31u) s_warp[warp] = sg_inc;
+            barrier();
+            if (warp == 0u) {
+                uint wv = (lane < 8u) ? s_warp[lane] : 0u;
+                uint wp = subgroupExclusiveAdd(wv);
+                if (lane < 8u) s_warp[lane] = wp;
+            }
+            barrier();
+            uint total_ge = sg_inc + s_warp[warp];
+            uint total_gt = total_ge - c;
+
+            if (total_gt < rem_K && total_ge >= rem_K) {
+                s_meta[0] = my_bin;
+                s_meta[1] = total_gt;
+                s_meta[2] = c;
+                s_meta[3] = 1u;
+            }
+            barrier();
+            if (s_meta[3] == 0u && tid == 255u) {
+                s_meta[0] = 0u;
+                s_meta[1] = total_ge;
+                s_meta[2] = 0u;
+            }
+            barrier();
+
+            uint bin_cut  = s_meta[0];
+            uint cnt_gt   = s_meta[1];
+            uint cnt_eq   = s_meta[2];
+            uint new_mask = prefix_mask | (0xFFu << shift);
+            uint new_pref = prefix | (bin_cut << shift);
+            uint tot_gt   = gt_count + cnt_gt;
+
+            if (tot_gt + cnt_eq <= 1024u) {
+                collect_prefix = new_pref;
+                collect_mask   = new_mask;
+                exact_ties     = false;
+                break;
+            } else if (pass == 3u) {
+                collect_prefix = new_pref;
+                collect_mask   = 0xFFFFFFFFu;
+                exact_ties     = true;
+                need_ties      = (K > tot_gt) ? (K - tot_gt) : 0u;
+                break;
+            } else {
+                gt_count    = tot_gt;
+                rem_K       = (rem_K > cnt_gt) ? (rem_K - cnt_gt) : 0u;
+                prefix      = new_pref;
+                prefix_mask = new_mask;
+            }
+            barrier();
+        }
+    }
+
+    // 2. Collect <= 1024 surviving (ord, idx) items into LDS
+    if (tid == 0u) s_meta[4] = 0u;
+    barrier();
+
+    if (!exact_ties) {
+        for (uint base = 0u; base < n_items; base += 256u) {
+            uint i = base + tid;
+            bool keep = false;
+            uint ord = 0u;
+            uint idx = 0xFFFFFFFFu;
+            if (i < n_items) {
+                ord = floatToOrderedUint(SRC_F.d[start_i + i]);
+                idx = (MODE == 0u) ? (start_i + i) : SRC_I.d[i];
+                if (idx != 0xFFFFFFFFu) {
+                    keep = (collect_mask == 0u) || ((ord & collect_mask) >= collect_prefix);
+                }
+            }
+            uint step_tot = 0u;
+            uint off = wg_prefix_sum_add(keep ? 1u : 0u, tid, step_tot);
+            uint cur = s_meta[4];
+            if (keep && (cur + off) < 1024u) {
+                s_ord[cur + off] = ord;
+                s_idx[cur + off] = idx;
+            }
+            barrier();
+            if (tid == 0u) s_meta[4] = min(1024u, cur + step_tot);
+            barrier();
+        }
+    } else {
+        // First pass: collect strictly > collect_prefix (< K items)
+        for (uint base = 0u; base < n_items; base += 256u) {
+            uint i = base + tid;
+            bool keep = false;
+            uint ord = 0u;
+            uint idx = 0xFFFFFFFFu;
+            if (i < n_items) {
+                ord = floatToOrderedUint(SRC_F.d[start_i + i]);
+                idx = (MODE == 0u) ? (start_i + i) : SRC_I.d[i];
+                if (idx != 0xFFFFFFFFu) {
+                    keep = (ord > collect_prefix);
+                }
+            }
+            uint step_tot = 0u;
+            uint off = wg_prefix_sum_add(keep ? 1u : 0u, tid, step_tot);
+            uint cur = s_meta[4];
+            if (keep && (cur + off) < 1024u) {
+                s_ord[cur + off] = ord;
+                s_idx[cur + off] = idx;
+            }
+            barrier();
+            if (tid == 0u) s_meta[4] = min(1024u, cur + step_tot);
+            barrier();
+        }
+        // Second pass: collect exact ties (ord == collect_prefix) in ascending index order up to need_ties
+        if (tid == 0u) s_meta[5] = 0u;
+        barrier();
+        for (uint base = 0u; base < n_items; base += 256u) {
+            if (s_meta[5] >= need_ties) break;
+            uint i = base + tid;
+            bool keep = false;
+            uint ord = 0u;
+            uint idx = 0xFFFFFFFFu;
+            if (i < n_items) {
+                ord = floatToOrderedUint(SRC_F.d[start_i + i]);
+                idx = (MODE == 0u) ? (start_i + i) : SRC_I.d[i];
+                if (idx != 0xFFFFFFFFu) {
+                    keep = (ord == collect_prefix);
+                }
+            }
+            uint step_tot = 0u;
+            uint off = wg_prefix_sum_add(keep ? 1u : 0u, tid, step_tot);
+            uint cur_cand = s_meta[4];
+            uint cur_tie  = s_meta[5];
+            if (keep && (cur_tie + off) < need_ties && (cur_cand + off) < 1024u) {
+                s_ord[cur_cand + off] = ord;
+                s_idx[cur_cand + off] = idx;
+            }
+            barrier();
+            if (tid == 0u) {
+                uint add_t = min(step_tot, need_ties - cur_tie);
+                s_meta[4] = min(1024u, cur_cand + add_t);
+                s_meta[5] = cur_tie + add_t;
+            }
+            barrier();
+        }
+    }
+
+    uint n_cand = s_meta[4];
+    uint P = 128u;
+    if (n_cand > 128u) P = 256u;
+    if (n_cand > 256u) P = 512u;
+    if (n_cand > 512u) P = 1024u;
+
+    for (uint i = n_cand + tid; i < P; i += 256u) {
+        s_ord[i] = 0u;
+        s_idx[i] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    // 3. Bitonic sort descending by ord, ascending by idx
+    for (uint k_sz = 2u; k_sz <= P; k_sz <<= 1u) {
+        for (uint j = k_sz >> 1u; j > 0u; j >>= 1u) {
+            for (uint p = tid; p < (P >> 1u); p += 256u) {
+                uint low_mask = j - 1u;
+                uint lo = p & low_mask;
+                uint hi = (p - lo) << 1u;
+                uint i0 = hi + lo;
+                uint i1 = i0 + j;
+                bool dir_desc = ((i0 & k_sz) == 0u);
+                uint o0 = s_ord[i0], id0 = s_idx[i0];
+                uint o1 = s_ord[i1], id1 = s_idx[i1];
+                bool b0 = first_better(o0, id0, o1, id1);
+                bool do_swap = (o0 != o1 || id0 != id1) && (dir_desc ? (!b0) : b0);
+                if (do_swap) {
+                    s_ord[i0] = o1; s_idx[i0] = id1;
+                    s_ord[i1] = o0; s_idx[i1] = id0;
+                }
+            }
+            barrier();
+        }
+    }
+
+    // 4. Emit Top-K
+    if (tid < K) {
+        float out_v = orderedUintToFloat(s_ord[tid]);
+        uint  out_i = s_idx[tid];
+        if (MODE == 0u) {
+            uint dst_off = (b * n_chunks + gl_WorkGroupID.x) * K + tid;
+            F32Buf(pc.scratch_vals_addr).d[dst_off] = out_v;
+            U32Buf(pc.scratch_ids_addr).d[dst_off]  = out_i;
+        } else {
+            uint dst_off = b * K + tid;
+            U32Buf(pc.out_ids_addr).d[dst_off]  = out_i;
+            F32Buf(pc.out_vals_addr).d[dst_off] = out_v;
+        }
+    }
+}

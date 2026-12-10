@@ -9,7 +9,10 @@
 #include "strix/tokenizer.h"
 #include "strix/vk_runtime.h"
 
+#include <array>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -109,6 +112,23 @@ private:
     avx512::CsvSvdSidecarView view_{};
 };
 
+// Coordinator hook for shared-prefix coalescing and chunk-boundary short-request yield inside prefill().
+struct PrefillCoordHook {
+    const std::vector<int32_t>* full_prompt_tokens = nullptr;
+    uint8_t                     steer_tag          = 0;
+    std::function<int32_t(int32_t cur_pos)>                    next_share_target;
+    std::function<void(int32_t cur_pos, bool saved_ckpt)>      on_chunk_progress;
+    std::function<bool(int32_t cur_pos, int32_t rem_tokens)>   should_yield;
+    std::function<void()>                                      yield_and_wait_resume;
+};
+
+// Align `prompt_tokens` across BPE seam mismatches against `candidate` using exact UTF-8 token decoding.
+// Returns true if `prompt_tokens` was spliced to extend the token-level common prefix.
+bool align_tokens_to_candidate(const Qwen4Tokenizer& tok,
+                               std::vector<int32_t>& prompt_tokens,
+                               const std::vector<int32_t>& candidate,
+                               int32_t max_ctx_limit = 0);
+
 // ============================================================================
 // Core Qwen4-35B-A3B Forward-Pass Runner (Prefill, Single-Token Pre-Recorded CB,
 // and K=1..8 Chain/Tree Speculative Verify)
@@ -129,7 +149,7 @@ public:
     // Batched prompt prefill (chunks by cfg.max_batch). Writes final token logits if out_logits != nullptr.
     // Also leaves sc.mtp_h_in[0] populated with the final prompt token's trunk res_hc for immediate MTP!
     bool prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos, float* out_logits = nullptr,
-                 bool compute_logits = true);
+                 bool compute_logits = true, PrefillCoordHook* coord_hook = nullptr);
 
     // Single-token decode step at `pos` (uses pre-recorded BDA CB when enabled!).
     // Writes logits into sc.logits (and copies to out_logits if non-null), returns greedy argmax token.
@@ -200,6 +220,12 @@ public:
     int32_t try_restore_prefix(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag = -1);
     void    clear_prefix_cache();
     size_t  prefix_cache_allocated_bytes() const;
+    bool    prefix_cache_ready() const { return initialized_ && prefix_state_pool_.valid() && prefix_max_slots_ > 0; }
+    int32_t estimate_cached_prefix_len(const int32_t* prompt_tokens, int32_t n_prompt, int32_t steer_tag = -1) const;
+    bool    align_to_live_frontier(std::vector<int32_t>& prompt_tokens, int32_t steer_tag = -1) const;
+    size_t  disk_cache_budget_bytes() const { return disk_budget_bytes_; }
+    size_t  disk_cache_used_bytes() const { return disk_used_bytes_; }
+    size_t  disk_cache_count() const { return disk_index_.size(); }
 
     // Evaluate full LM head + argmax directly from sc.final_hidden[0] (for exact L == n_prompt cache hit sampling).
     bool    eval_lm_head_from_final_hidden(float* out_logits = nullptr);
@@ -300,6 +326,7 @@ private:
         bool                   valid           = false;
         bool                   is_boundary     = false;
         bool                   has_end_state   = false;
+        bool                   disk_backed     = false;
         uint8_t                steer_tag       = 0;
         int32_t                vram_slot       = -1;
         uint64_t               lru_tick        = 0;
@@ -310,13 +337,48 @@ private:
         int32_t                argmax_tok      = 0;
         std::vector<float>     final_hidden_0;
         std::vector<float>     mtp_h_in_0;
+        std::string            disk_filename;
         HostSpillData          host_spill{};
+    };
+    struct DiskCkptIndex {
+        bool                   valid           = false;
+        bool                   is_boundary     = false;
+        bool                   has_end_state   = false;
+        uint8_t                steer_tag       = 0;
+        int32_t                vram_slot       = -1; // always -1 (enables shared select_host_victim_ckpt)
+        uint32_t               flags           = 0;
+        uint64_t               lru_tick        = 0;
+        uint32_t               hit_count       = 0;
+        int32_t                mtp_kv_pos      = 0;
+        int32_t                argmax_tok      = 0;
+        std::array<int32_t, 2> ple_prev_window = {-1, -1};
+        uint64_t               file_bytes      = 0;
+        uint64_t               created_ns      = 0;
+        std::string            filename;
+        std::vector<int32_t>   tokens;
     };
     bool spill_vram_slot_to_host(int32_t vram_slot);
     void free_host_spill(PrefixCheckpoint& ckpt);
+    bool disk_cache_enabled() const { return !cache_disk_dir_.empty() && disk_budget_bytes_ > 0; }
+    void compute_compat_hash();
+    void init_disk_cache();
+    void reload_disk_index();
+    bool spill_ckpt_to_disk(PrefixCheckpoint& ckpt);
+    bool evict_disk_for_bytes(size_t need_bytes,
+                              const std::vector<int32_t>& incoming_tokens,
+                              bool incoming_is_boundary,
+                              uint8_t incoming_steer_tag);
+    void remove_disk_entry_at(size_t idx, bool unlink_file);
 
     uint8_t              prefix_steer_tag_      = 0;
     uint8_t              active_kv_steer_tag_   = 0;
+    std::string          cache_disk_dir_;
+    std::array<uint8_t, 32> compat_hash_{};
+    size_t               disk_budget_bytes_     = 0;
+    size_t               disk_used_bytes_       = 0;
+    uint64_t             disk_write_seq_        = 0;
+    std::vector<DiskCkptIndex> disk_index_;
+    mutable std::mutex   prefix_meta_mu_;
 
     VkBufferRef          prefix_state_pool_{};
     VkBufferRef          spill_staging_buf_{};
@@ -697,8 +759,9 @@ struct StrixEngineImpl {
     uint64_t      rng_state           = 0x9E3779B97F4A7C15ULL;
     bool          enable_prefix_cache = false;
     int32_t       last_cache_n        = 0;
-    RoundFlushCb  round_flush_cb      = nullptr;
-    void*         round_flush_ud      = nullptr;
+    RoundFlushCb      round_flush_cb      = nullptr;
+    void*             round_flush_ud      = nullptr;
+    PrefillCoordHook* prefill_coord_hook  = nullptr;
 
     int32_t generate(const int32_t* prompt_tokens,
                      int32_t n_prompt,

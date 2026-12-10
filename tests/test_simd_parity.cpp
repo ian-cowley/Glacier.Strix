@@ -173,6 +173,7 @@ struct TEST_PACKED RefQ3_K   { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales
 struct TEST_PACKED RefQ4_K   { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; };
 struct TEST_PACKED RefQ5_K   { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
 struct TEST_PACKED RefQ6_K   { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
+struct TEST_PACKED RefQ2_K   { uint8_t scales[16]; uint8_t qs[64]; uint16_t d; uint16_t dmin; };
 
 #ifdef _MSC_VER
 #pragma pack(pop)
@@ -1002,6 +1003,46 @@ struct TestPcMoeDn   {
     uint64_t wd, xq, xds, out, idx_a, idx_b, idx_c, idx_d, sh_gate, d_str, moe_xds, sh_xds;
     uint32_t K, N, B, pad;
 };
+struct TestPcQ6KToQ2K  { uint64_t src, dst; uint32_t K, N; };
+struct TestPcTopkRadix {
+    uint64_t logits, s_vals, s_ids, out_ids, out_vals, ctrl;
+    uint32_t V, K, n_chunks, batch;
+};
+struct TestPcLmIndexed {
+    uint64_t w, x, _unused, cand_ids, out;
+    uint32_t K, n_cands, batch, pad;
+};
+
+void dequant_q2k_row_ref(const uint8_t* w_base, uint32_t row, uint32_t K, std::vector<float>& out) {
+    out.assign(K, 0.0f);
+    const uint32_t nb = K >> 8;
+    const auto* blks = reinterpret_cast<const RefQ2_K*>(w_base) + size_t(row) * nb;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d   = f16_to_f32_ref(blks[b].d);
+        const float min = f16_to_f32_ref(blks[b].dmin);
+        const uint8_t* q = blks[b].qs;
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = blks[b].scales[is++];
+                float dl = d * float(sc & 0x0F);
+                float ml = min * float(sc >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    out[b * 256 + n + j * 32 + l] = dl * float((q[l] >> shift) & 3) - ml;
+                }
+                sc = blks[b].scales[is++];
+                dl = d * float(sc & 0x0F);
+                ml = min * float(sc >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    out[b * 256 + n + j * 32 + 16 + l] = dl * float((q[l + 16] >> shift) & 3) - ml;
+                }
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+}
 
 void fill_q4_k_mat(TestRng& rng, std::vector<RefQ4_K>& out, uint32_t N, uint32_t K) {
     const uint32_t nb = K >> 8;
@@ -1656,6 +1697,245 @@ void test_vk_round2_parity() {
 
         EXPECT_TRUE(std::memcmp(b_q0.host_ptr, b_q1.host_ptr, BS * H * 128 * 4) == 0, "dflash_ops Mode 2 ctrl_bda exact");
         EXPECT_TRUE(std::memcmp(b_o0.host_ptr, b_o1.host_ptr, BS * H * 128 * 4) == 0, "dflash_gqa_attn ctrl_bda exact");
+    }
+
+    // 9f. DFlash2 Q2_K Rescore Pipeline Parity (q6k_to_q2k, gemv_q2_k, dflash_topk_radix, lm_head_indexed)
+    if (caps.has_dp4a) {
+        auto p_q6toq2 = rt.create_pipeline_from_file(sdir + "/q6k_to_q2k.spv", sizeof(TestPcQ6KToQ2K), sg, {}, &err);
+        auto p_gemvq2 = rt.create_pipeline_from_file(sdir + "/gemv_q2_k.spv", sizeof(TestPcGemmQ), sg, {{0u, 8u}}, &err);
+        auto p_gemvq6 = rt.create_pipeline_from_file(sdir + "/gemv_q6_k.spv", sizeof(TestPcGemmQ), sg, {{0u, 8u}, {1u, 0u}}, &err);
+        auto p_tk_s1  = rt.create_pipeline_from_file(sdir + "/dflash_topk_radix.spv", sizeof(TestPcTopkRadix), sg, {{0u, 0u}}, &err);
+        auto p_tk_s2  = rt.create_pipeline_from_file(sdir + "/dflash_topk_radix.spv", sizeof(TestPcTopkRadix), sg, {{0u, 1u}}, &err);
+        auto p_lm_idx = rt.create_pipeline_from_file(sdir + "/lm_head_indexed.spv", sizeof(TestPcLmIndexed), sg, {{0u, 2u}}, &err);
+        EXPECT_TRUE(p_q6toq2.valid() && p_gemvq2.valid() && p_gemvq6.valid() &&
+                    p_tk_s1.valid() && p_tk_s2.valid() && p_lm_idx.valid(),
+                    "DFlash2 Q2_K rescore shader pipelines load");
+
+        // (i) q6k_to_q2k + gemv_q2_k vs CPU reference dequant+dot (K=2048 AND K=512 nb<8, B=7, prefix slice)
+        for (uint32_t K : {2048u, 512u}) {
+            const uint32_t N = 256u, N_slice = 192u, B = 7u;
+            const uint32_t nb = K >> 8;
+            std::vector<RefQ6_K> w_q6;
+            fill_q6_k_mat(rng, w_q6, N, K);
+
+            auto b_w6   = arena.alloc(size_t(N) * nb * 210u);
+            auto b_w2   = arena.alloc(size_t(N) * nb * 84u);
+            auto b_x    = arena.alloc(size_t(B) * K * 4u);
+            auto b_xq   = arena.alloc(size_t(B) * K);
+            auto b_xds  = arena.alloc(size_t(B) * (K >> 5) * 8u);
+            auto b_y    = arena.alloc(size_t(B) * N_slice * 4u);
+            std::memcpy(b_w6.host_ptr, w_q6.data(), b_w6.size);
+            for (size_t i = 0; i < size_t(B) * K; ++i) {
+                static_cast<float*>(b_x.host_ptr)[i] = rng.next_f32(-1.5f, 1.5f);
+            }
+
+            rt.begin_cmd(cb, true);
+            const uint32_t q_wg = (N * nb + 3u) >> 2u;
+            TestPcQ6KToQ2K pc_q62{b_w6.bda, b_w2.bda, K, N};
+            rt.cmd_dispatch(cb, p_q6toq2, &pc_q62, sizeof(pc_q62), std::min(q_wg, 32768u), (q_wg + 32767u) / 32768u, 1u);
+            TestPcQuantQ8 pq{b_x.bda, b_xq.bda, b_xds.bda, K, B};
+            rt.cmd_dispatch(cb, p_q8, &pq, sizeof(pq), ((B * (K >> 5)) + 31u) >> 5);
+            rt.cmd_barrier_compute(cb);
+
+            const uint32_t g_wg = (N_slice + 3u) >> 2u;
+            TestPcGemmQ pg2{b_w2.bda, b_xq.bda, b_xds.bda, b_y.bda, K, N_slice, B, 0u};
+            rt.cmd_dispatch(cb, p_gemvq2, &pg2, sizeof(pg2), std::min(g_wg, 32768u), (g_wg + 32767u) / 32768u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            // Check Q2_K dequant error vs original Q6_K AND exact Q2_K x Q8_1 dot parity
+            std::vector<float> row_q6, row_q2;
+            const int8_t* xq_ptr   = static_cast<const int8_t*>(b_xq.host_ptr);
+            const float*  xds_ptr  = static_cast<const float*>(b_xds.host_ptr);
+            const float*  y_ptr    = static_cast<const float*>(b_y.host_ptr);
+            float max_dot_rel = 0.0f;
+            double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+            for (uint32_t r = 0; r < N_slice; ++r) {
+                dequant_row_ref(2u, static_cast<const uint8_t*>(b_w6.host_ptr), r, K, row_q6);
+                dequant_q2k_row_ref(static_cast<const uint8_t*>(b_w2.host_ptr), r, K, row_q2);
+                for (uint32_t k = 0; k < K; ++k) {
+                    const double diff = double(row_q2[k]) - double(row_q6[k]);
+                    sum_sq_err += diff * diff;
+                    sum_sq_ref += double(row_q6[k]) * double(row_q6[k]);
+                }
+                for (uint32_t b = 0; b < B; ++b) {
+                    double ref = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        const float dx = xds_ptr[(b * (K >> 5) + (k >> 5)) * 2u];
+                        const float x_deq = dx * float(xq_ptr[b * K + k]);
+                        ref += double(row_q2[k]) * double(x_deq);
+                    }
+                    const float got_v = y_ptr[b * N_slice + r];
+                    const float err_v = std::fabs(got_v - float(ref));
+                    const float rel   = err_v / std::max(1.0f, std::fabs(float(ref)));
+                    max_dot_rel = std::max(max_dot_rel, rel);
+                    EXPECT_TRUE(rel <= 1e-4f, "gemv_q2_k vs CPU dequant_q2k x Q8_1 parity");
+                }
+            }
+            const double rmse_ratio = std::sqrt(sum_sq_err / std::max(1e-12, sum_sq_ref));
+            std::printf("       q6k_to_q2k + gemv_q2_k (K=%u, N=%u, B=%u): rel_rmse=%.4f max_dot_rel=%.2e\n",
+                        K, N_slice, B, rmse_ratio, max_dot_rel);
+            EXPECT_TRUE(rmse_ratio < 0.35, "q6k_to_q2k quantization RMSE reasonable");
+        }
+
+        // (ii) dflash_topk_radix Top-64 (V=248320, B=7) & Top-128 (V=98304, B=7 + all-ties/neg/NaN row)
+        for (uint32_t K_top : {64u, 128u}) {
+            const uint32_t B = 7u;
+            const uint32_t V = (K_top == 64u) ? 248320u : 98304u;
+            const uint32_t n_chunks = std::min<uint32_t>(2048u / K_top, std::max<uint32_t>(1u, V / 1024u));
+            auto b_logits = arena.alloc(size_t(B) * V * 4u);
+            auto b_svals  = arena.alloc(size_t(B) * 2048u * 4u);
+            auto b_sids   = arena.alloc(size_t(B) * 2048u * 4u);
+            auto b_oids   = arena.alloc(size_t(B) * K_top * 4u);
+            auto b_ovals  = arena.alloc(size_t(B) * K_top * 4u);
+
+            float* lp = static_cast<float*>(b_logits.host_ptr);
+            for (size_t i = 0; i < size_t(B) * V; ++i) lp[i] = rng.next_f32(-30.0f, 30.0f);
+            // Row 0: exact ties at high values + NaN sentinel check
+            lp[42] = 75.0f; lp[1000] = 75.0f; lp[V - 5] = 75.0f;
+            lp[1234] = std::numeric_limits<float>::quiet_NaN();
+            // Row 1: all equal values (tests 32-bit exact-tie fallback across chunks!)
+            for (uint32_t v = 0; v < V; ++v) lp[size_t(1) * V + v] = -3.25f;
+            lp[size_t(1) * V + 7777] = 1.0f;
+
+            rt.begin_cmd(cb, true);
+            TestPcTopkRadix pc_tk{b_logits.bda, b_svals.bda, b_sids.bda, b_oids.bda, b_ovals.bda, 0ul, V, K_top, n_chunks, B};
+            rt.cmd_dispatch(cb, p_tk_s1, &pc_tk, sizeof(pc_tk), n_chunks, B, 1u);
+            rt.cmd_barrier_compute(cb);
+            rt.cmd_dispatch(cb, p_tk_s2, &pc_tk, sizeof(pc_tk), B, 1u, 1u);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            double tk_ms = rt.submit_and_wait(cb);
+            std::printf("       dflash_topk_radix Top-%u [%ux%u, chunks=%u]: %.3f ms\n", K_top, B, V, n_chunks, tk_ms);
+
+            for (uint32_t b = 0; b < B; ++b) {
+                std::vector<std::pair<float, uint32_t>> items(V);
+                for (uint32_t v = 0; v < V; ++v) {
+                    float val = lp[size_t(b) * V + v];
+                    if (std::isnan(val)) val = -std::numeric_limits<float>::infinity();
+                    items[v] = {val, v};
+                }
+                std::partial_sort(items.begin(), items.begin() + K_top, items.end(),
+                                  [](const auto& x, const auto& y) {
+                                      return (x.first > y.first) || (x.first == y.first && x.second < y.second);
+                                  });
+                for (uint32_t k = 0; k < K_top; ++k) {
+                    const uint32_t gid = static_cast<const uint32_t*>(b_oids.host_ptr)[b * K_top + k];
+                    const float gval   = static_cast<const float*>(b_ovals.host_ptr)[b * K_top + k];
+                    EXPECT_TRUE(gid == items[k].second && gval == items[k].first, "dflash_topk_radix exact sorted parity");
+                }
+            }
+        }
+
+        // (iii) End-to-end Q6_K -> Q2_K -> Top-64 -> lm_head_indexed Q6_K -> Top-16 vs direct Q6_K Top-16
+        {
+            const uint32_t N = 4096u, K = 2048u, B = 7u, K_coarse = 64u, K_top = 16u;
+            const uint32_t nb = K >> 8;
+            std::vector<RefQ6_K> w_q6;
+            fill_q6_k_mat(rng, w_q6, N, K);
+
+            auto b_w6   = arena.alloc(size_t(N) * nb * 210u);
+            auto b_w2   = arena.alloc(size_t(N) * nb * 84u);
+            auto b_x    = arena.alloc(size_t(B) * K * 4u);
+            auto b_xq   = arena.alloc(size_t(B) * K);
+            auto b_xds  = arena.alloc(size_t(B) * (K >> 5) * 8u);
+            auto b_log2 = arena.alloc(size_t(B) * N * 4u);
+            auto b_log6 = arena.alloc(size_t(B) * N * 4u);
+            auto b_sv   = arena.alloc(size_t(B) * 2048u * 4u);
+            auto b_si   = arena.alloc(size_t(B) * 2048u * 4u);
+            auto b_cids = arena.alloc(size_t(B) * K_coarse * 4u);
+            auto b_cval = arena.alloc(size_t(B) * K_coarse * 4u);
+            auto b_rlog = arena.alloc(size_t(B) * K_coarse * 4u);
+            auto b_tids = arena.alloc(size_t(B) * K_top * 4u);
+            auto b_tval = arena.alloc(size_t(B) * K_top * 4u);
+            auto b_rids = arena.alloc(size_t(B) * K_top * 4u);
+            auto b_rval = arena.alloc(size_t(B) * K_top * 4u);
+
+            std::memcpy(b_w6.host_ptr, w_q6.data(), b_w6.size);
+            float* xp = static_cast<float*>(b_x.host_ptr);
+            for (size_t i = 0; i < size_t(B) * K; ++i) xp[i] = rng.next_f32(-0.8f, 0.8f);
+
+            // Plant 20 high-signal rows per batch item with realistic Q6_K correlation
+            // (by constructing x[b] slightly aligned to distinct weight rows so Top-1..16 span clear margin)
+            std::vector<float> tmp_row;
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t peak_row = 17u + b * 431u;
+                dequant_row_ref(2u, static_cast<const uint8_t*>(b_w6.host_ptr), peak_row, K, tmp_row);
+                for (uint32_t k = 0; k < K; ++k) {
+                    xp[b * K + k] = 0.25f * xp[b * K + k] + 25.0f * tmp_row[k];
+                }
+            }
+
+            const uint32_t n_chunks = std::min<uint32_t>(2048u / K_coarse, std::max<uint32_t>(1u, N / 1024u));
+            rt.begin_cmd(cb, true);
+            const uint32_t q_wg = (N * nb + 3u) >> 2u;
+            TestPcQ6KToQ2K pc_q62{b_w6.bda, b_w2.bda, K, N};
+            rt.cmd_dispatch(cb, p_q6toq2, &pc_q62, sizeof(pc_q62), std::min(q_wg, 32768u), (q_wg + 32767u) / 32768u, 1u);
+            TestPcQuantQ8 pq{b_x.bda, b_xq.bda, b_xds.bda, K, B};
+            rt.cmd_dispatch(cb, p_q8, &pq, sizeof(pq), ((B * (K >> 5)) + 31u) >> 5);
+            rt.cmd_barrier_compute(cb);
+
+            const uint32_t g_wg = (N + 3u) >> 2u;
+            TestPcGemmQ pg2{b_w2.bda, b_xq.bda, b_xds.bda, b_log2.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, p_gemvq2, &pg2, sizeof(pg2), std::min(g_wg, 32768u), (g_wg + 32767u) / 32768u, 1u);
+            TestPcGemmQ pg6{b_w6.bda, b_x.bda, 0ul, b_log6.bda, K, N, B, 0u};
+            rt.cmd_dispatch(cb, p_gemvq6, &pg6, sizeof(pg6), std::min(g_wg, 32768u), (g_wg + 32767u) / 32768u, 1u);
+            rt.cmd_barrier_compute(cb);
+
+            TestPcTopkRadix pc_tk{b_log2.bda, b_sv.bda, b_si.bda, b_cids.bda, b_cval.bda, 0ul, N, K_coarse, n_chunks, B};
+            rt.cmd_dispatch(cb, p_tk_s1, &pc_tk, sizeof(pc_tk), n_chunks, B, 1u);
+            rt.cmd_barrier_compute(cb);
+            rt.cmd_dispatch(cb, p_tk_s2, &pc_tk, sizeof(pc_tk), B, 1u, 1u);
+            rt.cmd_barrier_compute(cb);
+
+            TestPcLmIndexed pc_idx{b_w6.bda, b_x.bda, 0ul, b_cids.bda, b_rlog.bda, K, K_coarse, B, 0u};
+            rt.cmd_dispatch(cb, p_lm_idx, &pc_idx, sizeof(pc_idx), (K_coarse + 3u) >> 2u, B, 1u);
+            rt.cmd_barrier_compute(cb);
+
+            strix::DFlashOpsPushConstants pc_res{b_rlog.bda, b_tids.bda, b_tval.bda, 0ul, 0ul, 0ul, 6u, K_coarse, K_top, 0u, 0.0f, 0u};
+            rt.cmd_dispatch(cb, p_dfop, &pc_res, sizeof(pc_res), B);
+            strix::DFlashOpsPushConstants pc_ref{b_log6.bda, b_rids.bda, b_rval.bda, 0ul, 0ul, 0ul, 6u, N, K_top, 0u, 0.0f, 0u};
+            rt.cmd_dispatch(cb, p_dfop, &pc_ref, sizeof(pc_ref), B);
+            rt.cmd_barrier_host_read(cb);
+            rt.end_cmd(cb);
+            rt.submit_and_wait(cb);
+
+            const uint32_t* cids = static_cast<const uint32_t*>(b_cids.host_ptr);
+            const float*    rlog = static_cast<const float*>(b_rlog.host_ptr);
+            const float*    log6 = static_cast<const float*>(b_log6.host_ptr);
+            const uint32_t* tids = static_cast<const uint32_t*>(b_tids.host_ptr);
+            const float*    tval = static_cast<const float*>(b_tval.host_ptr);
+            const uint32_t* rids = static_cast<const uint32_t*>(b_rids.host_ptr);
+            const float*    rval = static_cast<const float*>(b_rval.host_ptr);
+
+            uint32_t top1_hits = 0;
+            float max_rescore_diff = 0.0f;
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t c = 0; c < K_coarse; ++c) {
+                    const uint32_t cid = cids[b * K_coarse + c];
+                    const float diff = std::fabs(rlog[b * K_coarse + c] - log6[b * N + cid]);
+                    max_rescore_diff = std::max(max_rescore_diff, diff);
+                    EXPECT_TRUE(diff <= 1e-4f * std::max(1.0f, std::fabs(log6[b * N + cid])),
+                                "lm_head_indexed Q6_K rescore matches direct Q6_K GEMV");
+                }
+                const uint32_t got_top1 = cids[b * K_coarse + tids[b * K_top]];
+                const uint32_t ref_top1 = rids[b * K_top];
+                if (got_top1 == ref_top1) ++top1_hits;
+                EXPECT_NEAR(tval[b * K_top], rval[b * K_top], 1e-4f * std::max(1.0f, std::fabs(rval[b * K_top])),
+                            "Q2_K -> Top-64 -> Q6_K rescore Top-1 matches direct Q6_K");
+            }
+            std::printf("       E2E Q2_K->Top64->Q6_K rescore vs direct Q6_K: top1=%u/%u max_rescore_diff=%.2e\n",
+                        top1_hits, B, max_rescore_diff);
+            EXPECT_TRUE(top1_hits == B, "E2E Q2_K->Top64->Q6_K rescore Top-1 exact parity");
+        }
+
+        rt.destroy_pipeline(p_q6toq2);
+        rt.destroy_pipeline(p_gemvq2);
+        rt.destroy_pipeline(p_gemvq6);
+        rt.destroy_pipeline(p_tk_s1);
+        rt.destroy_pipeline(p_tk_s2);
+        rt.destroy_pipeline(p_lm_idx);
     }
 
     rt.destroy_pipeline(p_q8);

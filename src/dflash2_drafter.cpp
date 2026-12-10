@@ -2,8 +2,10 @@
 #include "engine_internal.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <limits>
@@ -253,6 +255,53 @@ inline float dot_f32_bf16_simd(const float* a, const uint16_t* b, int32_t n) {
 #endif
 }
 
+struct PcQ6KToQ2K {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint32_t K;
+    uint32_t N;
+};
+static_assert(sizeof(PcQ6KToQ2K) == 24, "PcQ6KToQ2K must match GLSL std430 PC");
+
+struct PcGemvQ2K {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t xds_addr;
+    uint64_t y_addr;
+    uint32_t K;
+    uint32_t N;
+    uint32_t B;
+    uint32_t flags;
+};
+static_assert(sizeof(PcGemvQ2K) == 48, "PcGemvQ2K must match GLSL std430 PC");
+
+struct PcTopkRadix {
+    uint64_t logits_addr;
+    uint64_t scratch_vals_addr;
+    uint64_t scratch_ids_addr;
+    uint64_t out_ids_addr;
+    uint64_t out_vals_addr;
+    uint64_t ctrl_addr;
+    uint32_t V;
+    uint32_t K;
+    uint32_t n_chunks;
+    uint32_t batch;
+};
+static_assert(sizeof(PcTopkRadix) == 64, "PcTopkRadix must match GLSL std430 PC");
+
+int32_t parse_rescore_env() {
+    const char* env = std::getenv("STRIX_DFLASH2_RESCORE");
+    if (!env || env[0] == '\0') return 1; // auto
+    std::string s;
+    for (const char* p = env; *p; ++p) {
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    if (s == "0" || s == "off" || s == "false" || s == "no" || s == "16k" || s == "shortlist") return 0;
+    if (s == "98k" || s == "98304") return 2;
+    if (s == "248k" || s == "248320" || s == "full") return 3;
+    return 1; // auto
+}
+
 } // namespace
 
 DFlash2Drafter::~DFlash2Drafter() {
@@ -262,19 +311,32 @@ DFlash2Drafter::~DFlash2Drafter() {
 void DFlash2Drafter::destroy() {
     if (rt_) {
         if (rt_->device() != VK_NULL_HANDLE) {
-            for (auto& s : draft_cb_cache_) {
-                if (s.cb != VK_NULL_HANDLE) {
-                    rt_->free_command_buffer(s.cb);
+            for (auto& row : draft_cb_cache_) {
+                for (auto& s : row) {
+                    if (s.cb != VK_NULL_HANDLE) {
+                        rt_->free_command_buffer(s.cb);
+                    }
+                    s = {};
                 }
-                s = {};
             }
         } else {
-            for (auto& s : draft_cb_cache_) s = {};
+            for (auto& row : draft_cb_cache_) {
+                for (auto& s : row) s = {};
+            }
         }
         rt_->destroy_pipeline(p_ops_);
         rt_->destroy_pipeline(p_attn_);
+        rt_->destroy_pipeline(p_q6k_to_q2k_);
+        for (auto& p : p_gemv_q2k_) rt_->destroy_pipeline(p);
+        rt_->destroy_pipeline(p_topk_s1_);
+        rt_->destroy_pipeline(p_topk_s2_);
+        if (q2k_head_.valid()) {
+            rt_->free_buffer(q2k_head_);
+        }
     } else {
-        for (auto& s : draft_cb_cache_) s = {};
+        for (auto& row : draft_cb_cache_) {
+            for (auto& s : row) s = {};
+        }
     }
     arena_.destroy();
     archive_.close();
@@ -282,7 +344,20 @@ void DFlash2Drafter::destroy() {
     kv_k_.clear();
     kv_v_.clear();
     target_layers_.clear();
-    ctrl_buf_        = {};
+    ctrl_buf_             = {};
+    q2k_head_             = {};
+    topk_scratch_vals_    = {};
+    topk_scratch_ids_     = {};
+    coarse_ids_           = {};
+    coarse_vals_          = {};
+    rescore_logits_       = {};
+    q2k_ready_            = false;
+    q2k_src_bda_          = 0;
+    q2k_src_rows_         = 0;
+    q2k_src_cols_         = 0;
+    rescore_248k_window_  = 0;
+    last_draft_start_pos_ = -1;
+    last_target_out_bda_  = 0;
     sel_hidden_bf16_ = nullptr;
     sel_prev_bf16_   = nullptr;
     sel_next_bf16_   = nullptr;
@@ -418,10 +493,34 @@ bool DFlash2Drafter::init(VkRuntime* rt,
     }
 
     const std::string sdir = shader_dir.empty() ? std::string(STRIX_DEFAULT_SHADER_DIR) : shader_dir;
-    p_ops_ = rt_->create_pipeline_from_file(sdir + "/dflash_ops.spv", sizeof(DFlashOpsPushConstants), 32, {}, err);
+    const uint32_t sg32 = rt_->caps().has_subgroup_size_ctrl ? 32u : 0u;
+    p_ops_ = rt_->create_pipeline_from_file(sdir + "/dflash_ops.spv", sizeof(DFlashOpsPushConstants), sg32, {}, err);
     if (!p_ops_.valid()) return false;
-    p_attn_ = rt_->create_pipeline_from_file(sdir + "/dflash_gqa_attn.spv", sizeof(DFlashAttnPushConstants), 32, {}, err);
+    p_attn_ = rt_->create_pipeline_from_file(sdir + "/dflash_gqa_attn.spv", sizeof(DFlashAttnPushConstants), sg32, {}, err);
     if (!p_attn_.valid()) return false;
+
+    rescore_mode_ = parse_rescore_env();
+    if (rescore_mode_ != 0 && rt_->caps().has_dp4a) {
+        std::string r_err;
+        p_q6k_to_q2k_ = rt_->create_pipeline_from_file(sdir + "/q6k_to_q2k.spv", sizeof(PcQ6KToQ2K), sg32, {}, &r_err);
+        const uint32_t max_b_buckets[4] = {1u, 3u, 5u, 8u};
+        bool gemv_ok = p_q6k_to_q2k_.valid();
+        for (int bi = 0; bi < 4 && gemv_ok; ++bi) {
+            p_gemv_q2k_[bi] = rt_->create_pipeline_from_file(
+                sdir + "/gemv_q2_k.spv", sizeof(PcGemvQ2K), sg32, {{0u, max_b_buckets[bi]}}, &r_err);
+            if (!p_gemv_q2k_[bi].valid()) gemv_ok = false;
+        }
+        p_topk_s1_ = rt_->create_pipeline_from_file(sdir + "/dflash_topk_radix.spv", sizeof(PcTopkRadix), sg32, {{0u, 0u}}, &r_err);
+        p_topk_s2_ = rt_->create_pipeline_from_file(sdir + "/dflash_topk_radix.spv", sizeof(PcTopkRadix), sg32, {{0u, 1u}}, &r_err);
+        if (!gemv_ok || !p_topk_s1_.valid() || !p_topk_s2_.valid()) {
+            std::fprintf(stderr, "[strix] DFlash2 Q2_K rescore shaders unavailable (%s); falling back to shortlist\n",
+                         r_err.c_str());
+            rt_->destroy_pipeline(p_q6k_to_q2k_);
+            for (auto& p : p_gemv_q2k_) rt_->destroy_pipeline(p);
+            rt_->destroy_pipeline(p_topk_s1_);
+            rt_->destroy_pipeline(p_topk_s2_);
+        }
+    }
 
     arena_.init(rt_, 256ULL * 1024ULL * 1024ULL, /*host_cached=*/false, /*device_only=*/true);
     ctrl_buf_ = arena_.alloc_host_zeroed(sizeof(DFlashControlBlock), 256);
@@ -504,6 +603,13 @@ bool DFlash2Drafter::init(VkRuntime* rt,
     topk_vals_ = arena_.alloc_host(static_cast<size_t>(block_size_ - 1) * 32u * sizeof(float));
     q8_q_      = arena_.alloc(static_cast<size_t>(max_target_batch_) * enc_dim);
     q8_ds_     = arena_.alloc(static_cast<size_t>(max_target_batch_) * (enc_dim / 32u) * 2u * sizeof(float));
+
+    const size_t max_d = static_cast<size_t>(std::max<int32_t>(1, block_size_ - 1));
+    topk_scratch_vals_ = arena_.alloc(max_d * 2048u * sizeof(float));
+    topk_scratch_ids_  = arena_.alloc(max_d * 2048u * sizeof(uint32_t));
+    coarse_ids_        = arena_.alloc_host(max_d * kRescoreK * sizeof(uint32_t));
+    coarse_vals_       = arena_.alloc(max_d * kRescoreK * sizeof(float));
+    rescore_logits_    = arena_.alloc(max_d * kRescoreK * sizeof(float));
 
     kv_k_.resize(n_layers_);
     kv_v_.resize(n_layers_);
@@ -632,10 +738,106 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
         std::memcpy(h_host + b * D, mask_emb_f32_.data(), static_cast<size_t>(D) * sizeof(float));
     }
 
-    const bool use_shortlist = (!use_full_lmhead && shortlist && shortlist->valid());
-    const uint32_t lm_vocab = use_shortlist ? shortlist->active_count()
-                                            : static_cast<uint32_t>(target_w.cfg.vocab_size);
-    const uint64_t target_out_bda = use_shortlist ? shortlist->weights_bda() : target_w.output.bda;
+    const uint32_t full_vocab = target_w.output.valid() ? target_w.output.out_dim()
+                                                      : static_cast<uint32_t>(target_w.cfg.vocab_size);
+    const bool rescore_pipes_ready = p_q6k_to_q2k_.valid() && p_gemv_q2k_[0].valid() &&
+                                     p_gemv_q2k_[1].valid() && p_gemv_q2k_[2].valid() &&
+                                     p_gemv_q2k_[3].valid() && p_topk_s1_.valid() &&
+                                     p_topk_s2_.valid() && topk_scratch_vals_.valid() &&
+                                     topk_scratch_ids_.valid() && coarse_ids_.valid() &&
+                                     coarse_ids_.host_ptr != nullptr && coarse_vals_.valid() &&
+                                     rescore_logits_.valid();
+    bool use_rescore = (!use_full_lmhead &&
+                        rescore_mode_ != 0 &&
+                        rescore_pipes_ready &&
+                        target_w.output.valid() &&
+                        target_w.output.type == GgmlType::Q6_K &&
+                        (target_w.output.in_dim() == D) &&
+                        (D % 256u == 0u) &&
+                        full_vocab >= kRescoreK &&
+                        target_sc.logits.valid() &&
+                        target_sc.logits.size >= static_cast<size_t>(n_draft) * full_vocab * sizeof(float));
+
+    // Lazy on-GPU Q6_K -> canonical GGML Q2_K quantization (0 host staging, non-ReBAR safe!)
+    if (use_rescore &&
+        (!q2k_ready_ || q2k_src_bda_ != target_w.output.bda ||
+         q2k_src_rows_ != full_vocab || q2k_src_cols_ != D)) {
+        const uint32_t nb = D >> 8;
+        const size_t q2k_bytes = static_cast<size_t>(full_vocab) * nb * 84ull;
+        const uint64_t prev_q2k_bda = q2k_head_.bda;
+        if (q2k_head_.valid() && q2k_head_.size < q2k_bytes) {
+            rt_->free_buffer(q2k_head_);
+        }
+        if (!q2k_head_.valid()) {
+            q2k_head_ = rt_->alloc_buffer(q2k_bytes, /*host_cached=*/false, /*device_only=*/true);
+        }
+        if (q2k_head_.bda != prev_q2k_bda) {
+            for (auto& row : draft_cb_cache_) {
+                for (auto& s : row) s.valid = false;
+            }
+        }
+        if (!q2k_head_.valid()) {
+            use_rescore = false;
+        } else {
+            VkCommandBuffer qcb = rt_->alloc_command_buffer();
+            if (qcb == VK_NULL_HANDLE) {
+                use_rescore = false;
+            } else {
+                const uint32_t total_blks = full_vocab * nb;
+                const uint32_t n_wg = (total_blks + 3u) >> 2u;
+                const uint32_t gx = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy = (n_wg + 32767u) / 32768u;
+                PcQ6KToQ2K pc_q{target_w.output.bda, q2k_head_.bda, D, full_vocab};
+                rt_->begin_cmd(qcb, /*one_time_submit=*/true);
+                rt_->cmd_dispatch(qcb, p_q6k_to_q2k_, &pc_q, sizeof(pc_q), gx, gy, 1u);
+                rt_->cmd_barrier_compute(qcb);
+                rt_->end_cmd(qcb);
+                const double q_ms = rt_->submit_and_wait(qcb);
+                rt_->free_command_buffer(qcb);
+
+                q2k_ready_    = true;
+                q2k_src_bda_  = target_w.output.bda;
+                q2k_src_rows_ = full_vocab;
+                q2k_src_cols_ = D;
+                std::fprintf(stderr,
+                             "[strix] DFlash2 Q2_K rescore head quantized on-GPU: %ux%u Q6_K -> Q2_K (%.1f MiB) in %.2f ms\n",
+                             full_vocab, D,
+                             static_cast<double>(q2k_bytes) / (1024.0 * 1024.0),
+                             q_ms);
+            }
+        }
+    }
+
+    // Adaptive 98K vs 248K DraftVocab gate (window=32 steps on non-special token >= 98304)
+    if (last_target_out_bda_ != target_w.output.bda || start_pos <= last_draft_start_pos_) {
+        rescore_248k_window_ = 0;
+        last_target_out_bda_ = target_w.output.bda;
+    }
+    last_draft_start_pos_ = start_pos;
+
+    const bool anchor_is_high_non_special =
+        (anchor_tok >= static_cast<int32_t>(kDraftPrefixVocab)) &&
+        !(anchor_tok >= 248000 && anchor_tok <= 248319);
+    if (anchor_is_high_non_special) {
+        rescore_248k_window_ = kRescoreWindowSteps;
+    }
+
+    bool use_248k = false;
+    if (use_rescore) {
+        use_248k = (rescore_mode_ == 3) || (rescore_mode_ == 1 && rescore_248k_window_ > 0);
+        if (rescore_mode_ == 1 && rescore_248k_window_ > 0 && !anchor_is_high_non_special) {
+            --rescore_248k_window_;
+        }
+    }
+
+    const bool use_shortlist = (!use_full_lmhead && !use_rescore && shortlist && shortlist->valid());
+    // vocab_mode: 0=16K shortlist, 1=98K Q2_K->Q6_K, 2=248K Q2_K->Q6_K, 3=full lmhead
+    const uint32_t vocab_mode = use_rescore ? (use_248k ? 2u : 1u) : (use_shortlist ? 0u : 3u);
+    const uint32_t lm_vocab = use_rescore
+        ? (use_248k ? full_vocab : std::min<uint32_t>(kDraftPrefixVocab, full_vocab))
+        : (use_shortlist ? shortlist->active_count() : static_cast<uint32_t>(target_w.cfg.vocab_size));
+    const uint64_t target_out_bda = use_rescore ? target_w.output.bda
+                                                : (use_shortlist ? shortlist->weights_bda() : target_w.output.bda);
 
     // 2. Update host-visible DFlashControlBlock for pre-recorded CB execution
     const bool use_prerecorded = ctrl_buf_.valid() && ctrl_buf_.host_ptr != nullptr &&
@@ -871,30 +1073,73 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
 
         // 4. Draft LM head on masked positions 1..n_draft + parallel GPU Top-K
         const uint64_t masked_h_bda = blk_norm_.bda + static_cast<uint64_t>(D) * sizeof(float);
-        uint64_t lm_logits_bda = 0;
-        if (use_shortlist) {
-            TensorRef sl_w{};
-            sl_w.bda   = target_out_bda;
-            sl_w.type  = GgmlType::Q4_K;
-            sl_w.ne[0] = D;
-            sl_w.ne[1] = lm_vocab;
-            linear_q8(sl_w, masked_h_bda, blk_logits_.bda, n_draft);
-            lm_logits_bda = blk_logits_.bda;
-        } else {
-            linear_q8(target_w.output, masked_h_bda, target_sc.logits.bda, n_draft);
-            lm_logits_bda = target_sc.logits.bda;
-        }
-        rt_->cmd_barrier_compute(rec_cb);
-        {
+        if (use_rescore) {
+            // 4a. Quantize masked_h [n_draft, D] -> Q8_1 once
+            vk_->cmd_quantize_q8_1(rec_cb, masked_h_bda, q8_q_.bda, q8_ds_.bda, D, n_draft);
+            rt_->cmd_barrier_compute(rec_cb);
+
+            // 4b. Coarse Q2_K GEMV over prefix 98K (98,304) or full 248K (248,320)
+            const int b_idx = (n_draft <= 1u) ? 0 : ((n_draft <= 3u) ? 1 : ((n_draft <= 5u) ? 2 : 3));
+            const uint32_t n_wg = (lm_vocab + 3u) >> 2u;
+            const uint32_t gx = std::min<uint32_t>(n_wg, 32768u);
+            const uint32_t gy = (n_wg + 32767u) / 32768u;
+            PcGemvQ2K pc_q2{q2k_head_.bda, q8_q_.bda, q8_ds_.bda, target_sc.logits.bda, D, lm_vocab, n_draft, 0u};
+            rt_->cmd_dispatch(rec_cb, p_gemv_q2k_[b_idx], &pc_q2, sizeof(pc_q2), gx, gy, 1u);
+            rt_->cmd_barrier_compute(rec_cb);
+
+            // 4c. 2-Stage Radix Top-64 -> coarse_ids_ [n_draft, 64]
+            const uint32_t n_chunks = std::min<uint32_t>(2048u / kRescoreK, std::max<uint32_t>(1u, lm_vocab / 1024u));
+            PcTopkRadix pc_tk{
+                target_sc.logits.bda, topk_scratch_vals_.bda, topk_scratch_ids_.bda,
+                coarse_ids_.bda, coarse_vals_.bda, ctrl_bda,
+                lm_vocab, kRescoreK, n_chunks, n_draft
+            };
+            rt_->cmd_dispatch(rec_cb, p_topk_s1_, &pc_tk, sizeof(pc_tk), n_chunks, n_draft, 1u);
+            rt_->cmd_barrier_compute(rec_cb);
+            rt_->cmd_dispatch(rec_cb, p_topk_s2_, &pc_tk, sizeof(pc_tk), n_draft, 1u, 1u);
+            rt_->cmd_barrier_compute(rec_cb);
+
+            // 4d. Exact Q6_K Direct-FP32 rescore on ONLY the 64 candidate rows per draft token
+            vk_->cmd_lm_head_indexed(rec_cb, target_w.output, masked_h_bda, 0ul, 0ul,
+                                     coarse_ids_.bda, kRescoreK, rescore_logits_.bda, D, n_draft);
+            rt_->cmd_barrier_compute(rec_cb);
+
+            // 4e. Final Top-K (K <= 16) over rescored Q6_K logits
             DFlashOpsPushConstants pc{};
-            pc.a_addr    = lm_logits_bda;
+            pc.a_addr    = rescore_logits_.bda;
             pc.b_addr    = topk_ids_.bda;
             pc.c_addr    = topk_vals_.bda;
             pc.ctrl_addr = ctrl_bda;
             pc.mode      = 6u;
-            pc.p0        = lm_vocab;
+            pc.p0        = kRescoreK;
             pc.p1        = static_cast<uint32_t>(K);
             rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), n_draft);
+        } else {
+            uint64_t lm_logits_bda = 0;
+            if (use_shortlist) {
+                TensorRef sl_w{};
+                sl_w.bda   = target_out_bda;
+                sl_w.type  = GgmlType::Q4_K;
+                sl_w.ne[0] = D;
+                sl_w.ne[1] = lm_vocab;
+                linear_q8(sl_w, masked_h_bda, blk_logits_.bda, n_draft);
+                lm_logits_bda = blk_logits_.bda;
+            } else {
+                linear_q8(target_w.output, masked_h_bda, target_sc.logits.bda, n_draft);
+                lm_logits_bda = target_sc.logits.bda;
+            }
+            rt_->cmd_barrier_compute(rec_cb);
+            {
+                DFlashOpsPushConstants pc{};
+                pc.a_addr    = lm_logits_bda;
+                pc.b_addr    = topk_ids_.bda;
+                pc.c_addr    = topk_vals_.bda;
+                pc.ctrl_addr = ctrl_bda;
+                pc.mode      = 6u;
+                pc.p0        = lm_vocab;
+                pc.p1        = static_cast<uint32_t>(K);
+                rt_->cmd_dispatch(rec_cb, p_ops_, &pc, sizeof(pc), n_draft);
+            }
         }
 
         rt_->cmd_barrier_host_read(rec_cb);
@@ -902,8 +1147,8 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
     };
 
     if (use_prerecorded) {
-        auto& slot = draft_cb_cache_[n_draft];
-        if (!slot.valid || slot.n_draft != n_draft || slot.use_shortlist != use_shortlist ||
+        auto& slot = draft_cb_cache_[n_draft][vocab_mode];
+        if (!slot.valid || slot.n_draft != n_draft || slot.vocab_mode != vocab_mode ||
             slot.lm_vocab != lm_vocab || slot.target_out_bda != target_out_bda) {
             if (slot.cb == VK_NULL_HANDLE) {
                 slot.cb = rt_->alloc_command_buffer();
@@ -911,7 +1156,7 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
             record_draft_cb(slot.cb, /*one_time=*/false, ctrl_buf_.bda);
             slot.valid          = true;
             slot.n_draft        = n_draft;
-            slot.use_shortlist  = use_shortlist;
+            slot.vocab_mode     = vocab_mode;
             slot.lm_vocab       = lm_vocab;
             slot.target_out_bda = target_out_bda;
         }
@@ -928,15 +1173,27 @@ bool DFlash2Drafter::draft_block(VkCommandBuffer cb,
                 static_cast<size_t>(n_draft) * D * sizeof(float));
     uint32_t topk_ids_local[8 * 32];
     float    topk_vals_local[8 * 32];
+    uint32_t coarse_ids_local[8 * kRescoreK];
     std::memcpy(topk_ids_local, topk_ids_.host_ptr, static_cast<size_t>(n_draft) * K * sizeof(uint32_t));
     std::memcpy(topk_vals_local, topk_vals_.host_ptr, static_cast<size_t>(n_draft) * K * sizeof(float));
+    if (use_rescore) {
+        std::memcpy(coarse_ids_local, coarse_ids_.host_ptr, static_cast<size_t>(n_draft) * kRescoreK * sizeof(uint32_t));
+    }
 
     int32_t cand_ids[8 * 32];
     float   cand_unary[8 * 32];
     for (uint32_t i = 0; i < n_draft; ++i) {
         for (int32_t j = 0; j < K; ++j) {
             const int32_t raw_idx = static_cast<int32_t>(topk_ids_local[i * K + j]);
-            cand_ids[i * K + j]   = use_shortlist ? shortlist->slot_to_token(raw_idx) : raw_idx;
+            if (use_rescore) {
+                cand_ids[i * K + j] = (raw_idx >= 0 && raw_idx < static_cast<int32_t>(kRescoreK))
+                                      ? static_cast<int32_t>(coarse_ids_local[i * kRescoreK + raw_idx])
+                                      : -1;
+            } else if (use_shortlist) {
+                cand_ids[i * K + j] = shortlist->slot_to_token(raw_idx);
+            } else {
+                cand_ids[i * K + j] = raw_idx;
+            }
             cand_unary[i * K + j] = topk_vals_local[i * K + j];
         }
     }
