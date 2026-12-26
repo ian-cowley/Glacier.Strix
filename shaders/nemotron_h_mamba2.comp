@@ -1,0 +1,207 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Nemotron-H Mamba-2 SSM Multi-Mode BDA Compute Shader (Wave32, 128 threads/WG).
+// Modes (via specialization constant MODE):
+//   0: conv1d_silu    (causal k=4 depthwise conv1d + bias + SiLU + rolling conv_state update)
+//   1: ssm_scan_gate  (Mamba-2 scalar-dA recurrent scan + D*x skip + * silu(z), 1 WG per (h, hd), 128 threads = d_state)
+//   2: group_rmsnorm  (grouped RMSNorm over n_group groups of group_size floats, 1 WG per (b, g))
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;
+    uint64_t b_addr;
+    uint64_t c_addr;
+    uint64_t d_addr;
+    uint64_t e_addr;
+    uint64_t f_addr;
+    uint64_t g_addr;
+    uint     batch;
+    uint     p0;
+    uint     p1;
+    uint     p2;
+    uint     p3;
+    uint     p4;
+    float    eps;
+    uint     _pad;
+} pc;
+
+shared float s_wave[4];
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float softplus(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint warp = lid >> 5;
+    uint lane = lid & 31u;
+
+    if (MODE == 0u) {
+        // conv1d_silu:
+        //   a = zxBCdt [batch, in_proj_dim]
+        //   b = conv_state [3, conv_dim] (row 0 = oldest t-3, row 2 = newest t-1)
+        //   c = ssm_conv1d.weight [conv_dim, 4] (GGML ne[0]=4, ne[1]=conv_dim -> w[ch*4 + k])
+        //   d = ssm_conv1d.bias [conv_dim]
+        //   e = conv_out [batch, conv_dim]
+        //   p0 = conv_dim (6144), p1 = in_proj_dim (10304), p2 = d_inner (4096 = xBC offset)
+        uint conv_dim    = pc.p0;
+        uint in_proj_dim = pc.p1;
+        uint xbc_off     = pc.p2;
+        uint ch = gl_WorkGroupID.x * 128u + lid;
+        if (ch >= conv_dim) return;
+
+        F32ROBuf ZX   = F32ROBuf(pc.a_addr);
+        F32Buf   CS   = F32Buf(pc.b_addr);
+        F32ROBuf CW   = F32ROBuf(pc.c_addr);
+        F32ROBuf CB   = F32ROBuf(pc.d_addr);
+        F32Buf   COUT = F32Buf(pc.e_addr);
+
+        float h0 = CS.d[0u * conv_dim + ch];
+        float h1 = CS.d[1u * conv_dim + ch];
+        float h2 = CS.d[2u * conv_dim + ch];
+
+        uint woff = ch * 4u;
+        float w0 = CW.d[woff + 0u];
+        float w1 = CW.d[woff + 1u];
+        float w2 = CW.d[woff + 2u];
+        float w3 = CW.d[woff + 3u];
+        float bias = CB.d[ch];
+
+        for (uint b = 0u; b < pc.batch; ++b) {
+            float cur = ZX.d[b * in_proj_dim + xbc_off + ch];
+            float acc = fma(h0, w0, fma(h1, w1, fma(h2, w2, fma(cur, w3, bias))));
+            COUT.d[b * conv_dim + ch] = silu(acc);
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+        }
+
+        CS.d[0u * conv_dim + ch] = h0;
+        CS.d[1u * conv_dim + ch] = h1;
+        CS.d[2u * conv_dim + ch] = h2;
+        return;
+    }
+
+    if (MODE == 1u) {
+        // ssm_scan_gate:
+        //   gx = d_inner (4096), local_size_x = 128 (d_state == 128).
+        //   a = conv_out [batch, conv_dim]
+        //   b = zxBCdt   [batch, in_proj_dim]
+        //   c = ssm_state [d_inner, d_state]
+        //   d = ssm_a    [n_head]
+        //   e = ssm_d    [n_head]
+        //   f = ssm_dt_b [n_head]
+        //   g = y_buf    [batch, d_inner]
+        //   p0 = d_inner (4096), p1 = n_head (64), p2 = d_state (128), p3 = n_group (8), p4 = in_proj_dim (10304)
+        uint d_inner     = pc.p0;
+        uint n_head      = pc.p1;
+        uint d_state     = pc.p2;
+        uint n_group     = pc.p3;
+        uint in_proj_dim = pc.p4;
+        uint ii = gl_WorkGroupID.x;
+        if (ii >= d_inner) return;
+
+        uint head_dim = d_inner / n_head;
+        uint h        = ii / head_dim;
+        uint g        = h / (n_head / n_group);
+        uint conv_dim = d_inner + 2u * n_group * d_state;
+        uint dt_off   = 2u * d_inner + 2u * n_group * d_state;
+
+        F32ROBuf COUT = F32ROBuf(pc.a_addr);
+        F32ROBuf ZX   = F32ROBuf(pc.b_addr);
+        F32Buf   ST   = F32Buf(pc.c_addr);
+        F32ROBuf A    = F32ROBuf(pc.d_addr);
+        F32ROBuf D    = F32ROBuf(pc.e_addr);
+        F32ROBuf DTB  = F32ROBuf(pc.f_addr);
+        F32Buf   YBUF = F32Buf(pc.g_addr);
+
+        float a_h   = A.d[h];
+        float d_h   = D.d[h];
+        float dtb_h = DTB.d[h];
+        uint st_idx = ii * d_state + lid;
+        float s     = (lid < d_state) ? ST.d[st_idx] : 0.0;
+
+        for (uint b = 0u; b < pc.batch; ++b) {
+            float dt_in = ZX.d[b * in_proj_dim + dt_off + h] + dtb_h;
+            float dt_v  = softplus(dt_in);
+            float dA    = exp(dt_v * a_h);
+            uint  cb    = b * conv_dim;
+            float x_v   = COUT.d[cb + ii];
+
+            float y_part = 0.0;
+            if (lid < d_state) {
+                float B_v = COUT.d[cb + d_inner + g * d_state + lid];
+                float C_v = COUT.d[cb + d_inner + n_group * d_state + g * d_state + lid];
+                s = fma(x_v * dt_v, B_v, dA * s);
+                y_part = s * C_v;
+            }
+
+            float wsum = subgroupAdd(y_part);
+            if (lane == 0u) s_wave[warp] = wsum;
+            barrier();
+
+            if (lid == 0u) {
+                float y_val = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3] + x_v * d_h;
+                float z_v   = ZX.d[b * in_proj_dim + ii];
+                YBUF.d[b * d_inner + ii] = y_val * silu(z_v);
+            }
+            if (pc.batch > 1u) barrier();
+        }
+
+        if (lid < d_state) {
+            ST.d[st_idx] = s;
+        }
+        return;
+    }
+
+    if (MODE == 2u) {
+        // group_rmsnorm:
+        //   gx = batch * n_group, local_size_x = 128
+        //   a = y_in  [batch, n_group * group_size]
+        //   b = norm_w [n_group * group_size]
+        //   c = y_out [batch, n_group * group_size]
+        //   p0 = n_group (8), p1 = group_size (512)
+        uint n_group    = pc.p0;
+        uint group_size = pc.p1;
+        uint wg_idx     = gl_WorkGroupID.x;
+        uint b          = wg_idx / n_group;
+        uint g          = wg_idx - b * n_group;
+        if (b >= pc.batch) return;
+
+        F32ROBuf X = F32ROBuf(pc.a_addr);
+        F32ROBuf W = F32ROBuf(pc.b_addr);
+        F32Buf   Y = F32Buf(pc.c_addr);
+
+        uint g_off = g * group_size;
+        uint x_off = b * (n_group * group_size) + g_off;
+
+        float ss = 0.0;
+        for (uint i = lid; i < group_size; i += 128u) {
+            float v = X.d[x_off + i];
+            ss = fma(v, v, ss);
+        }
+        float wsum = subgroupAdd(ss);
+        if (lane == 0u) s_wave[warp] = wsum;
+        barrier();
+        float total_ss = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+        float inv_rms  = inversesqrt(total_ss / float(group_size) + pc.eps);
+
+        for (uint i = lid; i < group_size; i += 128u) {
+            Y.d[x_off + i] = X.d[x_off + i] * inv_rms * W.d[g_off + i];
+        }
+        return;
+    }
+}

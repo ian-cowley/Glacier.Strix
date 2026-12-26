@@ -1,0 +1,311 @@
+#pragma once
+
+#include "strix/gguf.h"
+#include "strix/qwen4_model.h"
+#include "strix/strix_api.h"
+#include "strix/tokenizer.h"
+#include "strix/vk_runtime.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strix {
+
+// ============================================================================
+// Nemotron-H / Nemotron-H-MoE Hybrid Architecture
+// (NVIDIA Nemotron-Labs Cascade-3-30B-A3B: 23 Mamba-2 + 23 ReLU^2 MoE + 6 NoPE Attention)
+// ============================================================================
+
+enum class NemotronHLayerKind : uint8_t {
+    Mamba2    = 0,
+    MoeFfn    = 1,
+    DenseFfn  = 2,
+    Attention = 3,
+};
+
+struct NemotronHConfig {
+    std::string arch_name = "nemotron_h_moe";
+    std::string model_name;
+
+    int32_t n_layers       = 0;
+    int32_t d_model        = 0;
+    int32_t vocab_size     = 0;
+    int32_t context_length = 1048576;
+    float   rms_eps        = 1e-5f;
+
+    // Attention (NoPE GQA)
+    int32_t n_heads        = 0;
+    int32_t head_dim       = 128;
+    std::vector<int32_t> n_kv_heads_per_layer;
+    std::vector<int32_t> ffn_len_per_layer;
+
+    // Mamba-2 SSM
+    int32_t ssm_d_conv     = 4;
+    int32_t ssm_d_state    = 128;
+    int32_t ssm_n_group    = 8;
+    int32_t ssm_d_inner    = 4096;
+    int32_t ssm_n_head     = 64; // ssm.time_step_rank
+
+    // MoE FFN (Sigmoid + exp_probs_b bias + top-K renorm * scale, ReLU^2 activation, + shared expert)
+    int32_t n_experts            = 0;
+    int32_t n_experts_used       = 0;
+    int32_t moe_ffn              = 0;
+    int32_t shared_ffn           = 0;
+    bool    expert_weights_norm  = true;
+    float   expert_weights_scale = 1.0f;
+
+    // Derived layer classification
+    std::vector<NemotronHLayerKind> layer_kind;
+    std::vector<int32_t>            mamba_slot; // -1 if not Mamba-2
+    std::vector<int32_t>            attn_slot;  // -1 if not Attention
+    int32_t n_mamba_layers = 0;
+    int32_t n_moe_layers   = 0;
+    int32_t n_dense_layers = 0;
+    int32_t n_attn_layers  = 0;
+
+    // Runtime sizing
+    int32_t max_seq_len = 8192;
+    int32_t max_batch   = 128;
+    bool    kv_int8     = false;
+
+    int32_t ssm_head_dim() const noexcept { return ssm_n_head > 0 ? (ssm_d_inner / ssm_n_head) : 0; }
+    int32_t ssm_conv_dim() const noexcept { return ssm_d_inner + 2 * ssm_n_group * ssm_d_state; }
+    int32_t ssm_in_proj_dim() const noexcept { return 2 * ssm_d_inner + 2 * ssm_n_group * ssm_d_state + ssm_n_head; }
+    int32_t attn_kv_heads() const noexcept {
+        for (int32_t h : n_kv_heads_per_layer) {
+            if (h > 0) return h;
+        }
+        return 0;
+    }
+
+    static bool from_archive(const GgufArchive& archive,
+                             int32_t max_seq_len,
+                             int32_t max_batch,
+                             bool kv_int8,
+                             NemotronHConfig& out_cfg,
+                             std::string* err = nullptr);
+};
+
+// Pure helpers (unit-testable without Vulkan ICD)
+void dequant_q5_0_row(const uint8_t* src, int32_t dim, float* dst) noexcept;
+void nemotron_h_router_topk_cpu(const float* logits,
+                                const float* bias,
+                                int32_t n_experts,
+                                int32_t top_k,
+                                bool norm_weights,
+                                float w_scale,
+                                uint32_t* out_ids,
+                                float* out_weights) noexcept;
+
+struct NemotronHLoadOptions {
+    int         device_ordinal = 0;
+    int32_t     max_seq_len    = 16384;
+    int32_t     max_batch      = 64;
+    bool        use_int8_kv    = false;
+    std::string shader_dir;
+};
+
+class NemotronHRunner {
+public:
+    NemotronHRunner() = default;
+    ~NemotronHRunner();
+
+    NemotronHRunner(const NemotronHRunner&) = delete;
+    NemotronHRunner& operator=(const NemotronHRunner&) = delete;
+
+    bool init(const NemotronHLoadOptions& opts,
+              const std::string& gguf_path,
+              std::string* err = nullptr);
+    void destroy();
+    void reset();
+
+    bool prefill(const int32_t* tokens, int32_t n_tokens, int32_t start_pos,
+                 float* out_logits = nullptr, bool compute_logits = true);
+
+    int32_t forward_single(int32_t token_id, int32_t pos, float* out_logits = nullptr);
+
+    int32_t generate(const int32_t* prompt_tokens,
+                     int32_t n_prompt,
+                     const strix_gen_params_t& gen,
+                     strix_token_cb_t callback,
+                     void* user_data,
+                     strix_metrics_t* out_metrics = nullptr);
+
+    const NemotronHConfig& config() const { return cfg_; }
+    const Qwen4Tokenizer&  tokenizer() const { return tokenizer_; }
+    int32_t                current_pos() const { return cur_pos_; }
+    bool                   is_device_lost() const { return rt_.is_device_lost(); }
+
+private:
+    struct LayerWeights {
+        int32_t            layer_idx  = 0;
+        NemotronHLayerKind kind       = NemotronHLayerKind::Mamba2;
+        int32_t            mamba_slot = -1;
+        int32_t            attn_slot  = -1;
+
+        TensorRef attn_norm;
+
+        // Mamba-2
+        TensorRef ssm_in;
+        TensorRef ssm_out;
+        TensorRef ssm_conv1d_w;
+        TensorRef ssm_conv1d_b;
+        TensorRef ssm_a;
+        TensorRef ssm_d;
+        TensorRef ssm_dt_b;
+        TensorRef ssm_norm;
+
+        // MoE / Dense FFN
+        TensorRef ffn_gate_inp;
+        TensorRef exp_probs_b;
+        TensorRef ffn_up_exps;
+        TensorRef ffn_down_exps;
+        uint64_t  up_exp_stride   = 0;
+        uint64_t  down_exp_stride = 0;
+        TensorRef ffn_up_shexp;
+        TensorRef ffn_down_shexp;
+        TensorRef ffn_up_dense;
+        TensorRef ffn_down_dense;
+
+        // Attention (NoPE GQA)
+        TensorRef attn_q;
+        TensorRef attn_k;
+        TensorRef attn_v;
+        TensorRef attn_output;
+    };
+
+    struct Pipelines {
+        VkComputePipeline quantize_q8_1;
+        VkComputePipeline argmax;
+
+        // [0]=B1, [1]=B3/B4, [2]=B8
+        VkComputePipeline gemv_q5_0_fp32[3];
+        VkComputePipeline gemv_q5_0_dp4a[3];
+        VkComputePipeline gemv_q8_0_fp32[3];
+        VkComputePipeline gemv_q8_0_dp4a[3];
+        VkComputePipeline gemv_q4_k_dp4a[3];
+        VkComputePipeline gemv_q5_k_dp4a[3];
+        VkComputePipeline gemv_q6_k_dp4a[3];
+        VkComputePipeline gemv_bf16[3];
+        VkComputePipeline gemv_f32[3];
+
+        VkComputePipeline gemm_wmma_q5_0;
+        VkComputePipeline gemm_wmma_q8_0;
+        VkComputePipeline gemm_wmma_q4_k;
+        VkComputePipeline gemm_wmma_q5_k;
+        VkComputePipeline gemm_wmma_q6_k;
+
+        VkComputePipeline mamba_conv1d;
+        VkComputePipeline mamba_ssm_scan;
+        VkComputePipeline mamba_group_norm;
+
+        VkComputePipeline moe_router;
+        VkComputePipeline moe_up_q5_0_fp32;
+        VkComputePipeline moe_up_q5_0_dp4a;
+        VkComputePipeline moe_down_q5_0_fp32;
+        VkComputePipeline moe_down_q5_0_dp4a;
+        VkComputePipeline moe_down_q8_0_fp32;
+        VkComputePipeline moe_down_q8_0_dp4a;
+        VkComputePipeline moe_group_sort;
+        VkComputePipeline moe_up_q5_0_grp;
+        VkComputePipeline moe_down_q5_0_grp;
+        VkComputePipeline moe_down_q8_0_grp;
+        VkComputePipeline moe_combine;
+
+        VkComputePipeline op_rmsnorm;
+        VkComputePipeline op_relu2;
+        VkComputePipeline op_add;
+        VkComputePipeline op_add2;
+        VkComputePipeline op_kv_write;
+        VkComputePipeline op_nope_attn;
+    };
+
+    struct Scratch {
+        VkMegaArena state_arena;
+
+        VkBufferRef step_ctrl;      // StepControlBlock (host-visible)
+        VkBufferRef x_res;          // [max_batch, d_model] F32 (host-visible for emb write)
+        VkBufferRef norm_out;       // [max_batch, d_model] F32
+        VkBufferRef q8_q;           // [max_batch * max_q8_k] int8
+        VkBufferRef q8_ds;          // [max_batch * max_q8_k / 32] vec2
+
+        // Mamba-2 scratch & persistent states
+        VkBufferRef zx_bc_dt;       // [max_batch, ssm_in_proj_dim] F32
+        VkBufferRef conv_out;       // [max_batch, ssm_conv_dim] F32
+        VkBufferRef mamba_y;        // [max_batch, ssm_d_inner] F32
+        VkBufferRef proj_out;       // [max_batch, d_model] F32
+        std::vector<VkBufferRef> conv_state; // [n_mamba] each [3, ssm_conv_dim] F32
+        std::vector<VkBufferRef> ssm_state;  // [n_mamba] each [ssm_d_inner, ssm_d_state] F32
+
+        // MoE scratch
+        VkBufferRef router_logits;  // [max_batch, n_experts] F32
+        VkBufferRef topk_ids;       // [max_batch, top_k] uint32
+        VkBufferRef topk_weights;   // [max_batch, top_k] F32
+        VkBufferRef moe_act;        // [max_batch * top_k, moe_ffn] F32
+        VkBufferRef moe_down_buf;   // [max_batch * top_k, d_model] F32 (for grouped prefill)
+        VkBufferRef moe_out;        // [max_batch, d_model] F32
+        VkBufferRef moe_group_exp;  // [n_experts] uint32
+        VkBufferRef moe_group_start;// [n_experts] uint32
+        VkBufferRef moe_group_count;// [n_experts] uint32
+        VkBufferRef moe_sorted_pairs;// [max_batch * top_k] uint32
+        VkBufferRef moe_sorted_toks; // [max_batch * top_k] uint32
+        VkBufferRef moe_indirect_cmd;// [8] uint32 (2x VkDispatchIndirectCommand)
+        VkBufferRef sh_act;         // [max_batch, shared_ffn] F32
+        VkBufferRef sh_q8_q;        // [max_batch, shared_ffn] int8 (overlaps with moe_act q8)
+        VkBufferRef sh_q8_ds;       // [max_batch, shared_ffn / 32] vec2
+        VkBufferRef sh_out;         // [max_batch, d_model] F32
+
+        // Attention scratch & KV cache
+        VkBufferRef attn_q;         // [max_batch, n_heads * head_dim] F32
+        VkBufferRef attn_k;         // [max_batch, n_kv_heads * head_dim] F32
+        VkBufferRef attn_v;         // [max_batch, n_kv_heads * head_dim] F32
+        VkBufferRef attn_out;       // [max_batch, n_heads * head_dim] F32
+        std::vector<VkBufferRef> k_cache;  // [n_attn] FP16 or INT8
+        std::vector<VkBufferRef> v_cache;  // [n_attn] FP16 or INT8
+        std::vector<VkBufferRef> k_scale;  // [n_attn] F32 (only when kv_int8)
+        std::vector<VkBufferRef> v_scale;  // [n_attn] F32 (only when kv_int8)
+
+        // Output logits & argmax
+        VkBufferRef logits;         // [vocab_size] F32 (host-visible)
+        VkBufferRef argmax_out;     // [1] uint32 (host-visible)
+        VkBufferRef argmax_val;     // [1] F32 (host-visible)
+    };
+
+    bool init_pipelines(const std::string& shader_dir, std::string* err);
+    void destroy_pipelines();
+    bool alloc_scratch(std::string* err);
+    bool record_single_cb(std::string* err);
+
+    void cmd_quant_q8(VkCommandBuffer cb, uint64_t x_f32, uint64_t q_bda, uint64_t ds_bda, uint32_t k, uint32_t batch);
+    void cmd_linear(VkCommandBuffer cb, const TensorRef& w,
+                    uint64_t x_f32, uint64_t x_q8_q, uint64_t x_q8_ds,
+                    uint64_t y_f32, uint32_t batch, bool prefer_dp4a = true, bool x_already_q8 = false);
+    void cmd_record_layer(VkCommandBuffer cb, const LayerWeights& lw, uint32_t start_pos, uint32_t batch, bool use_ctrl);
+
+    NemotronHConfig           cfg_{};
+    NemotronHLoadOptions      opts_{};
+    GgufArchive               archive_{};
+    Qwen4Tokenizer            tokenizer_{};
+    VkRuntime                 rt_{};
+    VkMegaArena               weight_arena_{};
+    Pipelines                 pipes_{};
+    Scratch                   sc_{};
+
+    const uint8_t*            tok_embd_host_ptr_ = nullptr;
+    GgmlType                  tok_embd_type_     = GgmlType::Q5_0;
+    TensorRef                 output_norm_{};
+    TensorRef                 output_{};
+    std::vector<LayerWeights> layers_;
+
+    VkCommandBuffer           work_cb_         = VK_NULL_HANDLE;
+    VkCommandBuffer           single_cb_       = VK_NULL_HANDLE;
+    bool                      single_cb_valid_ = false;
+    bool                      initialized_     = false;
+    int32_t                   cur_pos_         = 0;
+    uint64_t                  rng_state_       = 0x9E3779B97F4A7C15ULL;
+};
+
+} // namespace strix
