@@ -1,0 +1,265 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Nemotron-H Utility & Pure NoPE Causal GQA Attention Shader (Wave32, 128 threads/WG).
+// Modes (via specialization constant MODE):
+//   0: rmsnorm        (gx = batch, out = x * rsqrt(mean(x^2)+eps) * w)
+//   1: relu2_inplace  (gx = (total+127)/128, x[i] = max(x[i],0)^2)
+//   2: add_residual   (gx = (total+127)/128, a[i] += b[i])
+//   3: add2_residual  (gx = (total+127)/128, a[i] += b[i] + c[i])
+//   4: kv_write       (gx = batch * n_kv_heads, writes K/V to FP16 or INT8 KV cache at pos0 + b)
+//   5: nope_gqa_attn  (gx = n_heads, gy = batch, 4-wave split-K online softmax, head_dim = 128)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE    = 0u;
+layout(constant_id = 1) const uint KV_INT8 = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer I8Buf { int8_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+// Matches StepControlBlock[0] = pos
+layout(push_constant) uniform PC {
+    uint64_t a_addr;     // M0: x | M1: x | M2/3: res | M4: k_cur | M5: q
+    uint64_t b_addr;     // M0: w | M2/3: add1 | M4: v_cur | M5: k_cache
+    uint64_t c_addr;     // M0: out | M3: add2 | M4: k_cache | M5: v_cache
+    uint64_t d_addr;     // M4: v_cache | M5: k_scale (when KV_INT8)
+    uint64_t e_addr;     // M4: k_scale | M5: v_scale (when KV_INT8)
+    uint64_t f_addr;     // M4: v_scale | M5: attn_out
+    uint64_t ctrl_addr;  // optional StepControlBlock* BDA (0 = use start_pos)
+    uint     p0;         // M0: dim | M1/2/3: total | M4/5: n_kv_heads
+    uint     p1;         // M0: batch | M4: batch | M5: n_heads
+    uint     p2;         // M4/5: head_dim (128)
+    uint     p3;         // M4/5: start_pos
+    float    f0;         // M0: eps | M5: scale (1/sqrt(128))
+} pc;
+
+shared float s_wave[4];
+shared float s_m[4];
+shared float s_l[4];
+shared float s_acc[4][128];
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint warp = lid >> 5;
+    uint lane = lid & 31u;
+
+    if (MODE == 0u) {
+        // rmsnorm: gx = batch
+        uint b = gl_WorkGroupID.x;
+        uint dim = pc.p0;
+        if (b >= pc.p1) return;
+
+        F32ROBuf X = F32ROBuf(pc.a_addr);
+        F32ROBuf W = F32ROBuf(pc.b_addr);
+        F32Buf   Y = F32Buf(pc.c_addr);
+        uint base = b * dim;
+
+        float ss = 0.0;
+        for (uint i = lid; i < dim; i += 128u) {
+            float v = X.d[base + i];
+            ss = fma(v, v, ss);
+        }
+        float wsum = subgroupAdd(ss);
+        if (lane == 0u) s_wave[warp] = wsum;
+        barrier();
+        float inv_rms = inversesqrt((s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3]) / float(dim) + pc.f0);
+
+        for (uint i = lid; i < dim; i += 128u) {
+            Y.d[base + i] = X.d[base + i] * inv_rms * W.d[i];
+        }
+        return;
+    }
+
+    if (MODE == 1u) {
+        uint idx = gl_WorkGroupID.x * 128u + lid;
+        if (idx >= pc.p0) return;
+        F32Buf X = F32Buf(pc.a_addr);
+        float v = max(X.d[idx], 0.0);
+        X.d[idx] = v * v;
+        return;
+    }
+
+    if (MODE == 2u) {
+        uint idx = gl_WorkGroupID.x * 128u + lid;
+        if (idx >= pc.p0) return;
+        F32Buf   A = F32Buf(pc.a_addr);
+        F32ROBuf B = F32ROBuf(pc.b_addr);
+        A.d[idx] += B.d[idx];
+        return;
+    }
+
+    if (MODE == 3u) {
+        uint idx = gl_WorkGroupID.x * 128u + lid;
+        if (idx >= pc.p0) return;
+        F32Buf   A = F32Buf(pc.a_addr);
+        F32ROBuf B = F32ROBuf(pc.b_addr);
+        F32ROBuf C = F32ROBuf(pc.c_addr);
+        A.d[idx] += B.d[idx] + C.d[idx];
+        return;
+    }
+
+    if (MODE == 4u) {
+        // kv_write: gx = batch * n_kv_heads, local_size_x = 128 (= head_dim)
+        uint n_kv_heads = pc.p0;
+        uint batch      = pc.p1;
+        uint head_dim   = pc.p2;
+        uint wg_idx     = gl_WorkGroupID.x;
+        uint b          = wg_idx / n_kv_heads;
+        uint kvh        = wg_idx - b * n_kv_heads;
+        if (b >= batch || lid >= head_dim) return;
+
+        uint pos0 = (pc.ctrl_addr != 0ul) ? U32ROBuf(pc.ctrl_addr).d[0] : pc.p3;
+        uint pos  = pos0 + b;
+
+        F32ROBuf KCUR = F32ROBuf(pc.a_addr);
+        F32ROBuf VCUR = F32ROBuf(pc.b_addr);
+        uint src_idx  = (b * n_kv_heads + kvh) * head_dim + lid;
+        uint dst_idx  = (pos * n_kv_heads + kvh) * head_dim + lid;
+        float kv = KCUR.d[src_idx];
+        float vv = VCUR.d[src_idx];
+
+        if (KV_INT8 == 0u) {
+            U16Buf KC = U16Buf(pc.c_addr);
+            U16Buf VC = U16Buf(pc.d_addr);
+            KC.d[dst_idx] = uint16_t(packHalf2x16(vec2(kv, 0.0)) & 0xFFFFu);
+            VC.d[dst_idx] = uint16_t(packHalf2x16(vec2(vv, 0.0)) & 0xFFFFu);
+        } else {
+            float kmax = subgroupMax(abs(kv));
+            float vmax = subgroupMax(abs(vv));
+            if (lane == 0u) s_m[warp] = kmax;
+            if (lane == 0u) s_l[warp] = vmax;
+            barrier();
+            float k_sc = max(max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3])) / 127.0, 1e-8);
+            float v_sc = max(max(max(s_l[0], s_l[1]), max(s_l[2], s_l[3])) / 127.0, 1e-8);
+
+            I8Buf  KC = I8Buf(pc.c_addr);
+            I8Buf  VC = I8Buf(pc.d_addr);
+            F32Buf KS = F32Buf(pc.e_addr);
+            F32Buf VS = F32Buf(pc.f_addr);
+            KC.d[dst_idx] = int8_t(clamp(int(round(kv / k_sc)), -127, 127));
+            VC.d[dst_idx] = int8_t(clamp(int(round(vv / v_sc)), -127, 127));
+            if (lid == 0u) {
+                uint sc_idx = pos * n_kv_heads + kvh;
+                KS.d[sc_idx] = k_sc;
+                VS.d[sc_idx] = v_sc;
+            }
+        }
+        return;
+    }
+
+    if (MODE == 5u) {
+        // nope_gqa_attn: gx = n_heads, gy = batch, local_size_x = 128 (4 waves split KV positions, head_dim = 128)
+        uint n_kv_heads = pc.p0;
+        uint n_heads    = pc.p1;
+        uint head_dim   = pc.p2; // 128
+        uint h          = gl_WorkGroupID.x;
+        uint b          = gl_WorkGroupID.y;
+        if (h >= n_heads) return;
+
+        uint pos0   = (pc.ctrl_addr != 0ul) ? U32ROBuf(pc.ctrl_addr).d[0] : pc.p3;
+        uint kv_len = pos0 + b + 1u;
+        uint kvh    = h / (n_heads / n_kv_heads);
+
+        F32ROBuf Q   = F32ROBuf(pc.a_addr);
+        F32Buf   OUT = F32Buf(pc.f_addr);
+        uint q_base  = (b * n_heads + h) * head_dim;
+
+        // Each lane holds 4 elements: lane, lane+32, lane+64, lane+96
+        vec4 qv = vec4(
+            Q.d[q_base + lane + 0u],
+            Q.d[q_base + lane + 32u],
+            Q.d[q_base + lane + 64u],
+            Q.d[q_base + lane + 96u]
+        );
+        vec4 acc = vec4(0.0);
+        float m_cur = -3.4e38;
+        float l_cur = 0.0;
+
+        if (KV_INT8 == 0u) {
+            U16Buf KC = U16Buf(pc.b_addr);
+            U16Buf VC = U16Buf(pc.c_addr);
+            for (uint t = warp; t < kv_len; t += 4u) {
+                uint kv_base = (t * n_kv_heads + kvh) * head_dim;
+                vec4 kv = vec4(
+                    unpackHalf2x16(uint(KC.d[kv_base + lane + 0u])).x,
+                    unpackHalf2x16(uint(KC.d[kv_base + lane + 32u])).x,
+                    unpackHalf2x16(uint(KC.d[kv_base + lane + 64u])).x,
+                    unpackHalf2x16(uint(KC.d[kv_base + lane + 96u])).x
+                );
+                float score = subgroupAdd(dot(qv, kv)) * pc.f0;
+                float m_new = max(m_cur, score);
+                float alpha = exp(m_cur - m_new);
+                float p     = exp(score - m_new);
+                vec4 vv = vec4(
+                    unpackHalf2x16(uint(VC.d[kv_base + lane + 0u])).x,
+                    unpackHalf2x16(uint(VC.d[kv_base + lane + 32u])).x,
+                    unpackHalf2x16(uint(VC.d[kv_base + lane + 64u])).x,
+                    unpackHalf2x16(uint(VC.d[kv_base + lane + 96u])).x
+                );
+                acc   = acc * alpha + vv * p;
+                l_cur = l_cur * alpha + p;
+                m_cur = m_new;
+            }
+        } else {
+            I8Buf    KC = I8Buf(pc.b_addr);
+            I8Buf    VC = I8Buf(pc.c_addr);
+            F32ROBuf KS = F32ROBuf(pc.d_addr);
+            F32ROBuf VS = F32ROBuf(pc.e_addr);
+            for (uint t = warp; t < kv_len; t += 4u) {
+                uint sc_idx  = t * n_kv_heads + kvh;
+                uint kv_base = sc_idx * head_dim;
+                float k_sc   = KS.d[sc_idx];
+                vec4 kv = vec4(
+                    float(KC.d[kv_base + lane + 0u]),
+                    float(KC.d[kv_base + lane + 32u]),
+                    float(KC.d[kv_base + lane + 64u]),
+                    float(KC.d[kv_base + lane + 96u])
+                ) * k_sc;
+                float score = subgroupAdd(dot(qv, kv)) * pc.f0;
+                float m_new = max(m_cur, score);
+                float alpha = exp(m_cur - m_new);
+                float p     = exp(score - m_new);
+                float v_sc  = VS.d[sc_idx];
+                vec4 vv = vec4(
+                    float(VC.d[kv_base + lane + 0u]),
+                    float(VC.d[kv_base + lane + 32u]),
+                    float(VC.d[kv_base + lane + 64u]),
+                    float(VC.d[kv_base + lane + 96u])
+                ) * v_sc;
+                acc   = acc * alpha + vv * p;
+                l_cur = l_cur * alpha + p;
+                m_cur = m_new;
+            }
+        }
+
+        // Merge 4 warps in shared memory (zero barriers inside the t loop!)
+        if (lane == 0u) {
+            s_m[warp] = m_cur;
+            s_l[warp] = l_cur;
+        }
+        s_acc[warp][lane + 0u]  = acc.x;
+        s_acc[warp][lane + 32u] = acc.y;
+        s_acc[warp][lane + 64u] = acc.z;
+        s_acc[warp][lane + 96u] = acc.w;
+        barrier();
+
+        float m_all = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));
+        float w0 = (s_l[0] > 0.0) ? exp(s_m[0] - m_all) : 0.0;
+        float w1 = (s_l[1] > 0.0) ? exp(s_m[1] - m_all) : 0.0;
+        float w2 = (s_l[2] > 0.0) ? exp(s_m[2] - m_all) : 0.0;
+        float w3 = (s_l[3] > 0.0) ? exp(s_m[3] - m_all) : 0.0;
+        float inv_l = 1.0 / max(w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3], 1e-12);
+
+        float out_val = (w0 * s_acc[0][lid] + w1 * s_acc[1][lid]
+                       + w2 * s_acc[2][lid] + w3 * s_acc[3][lid]) * inv_l;
+        OUT.d[q_base + lid] = out_val;
+        return;
+    }
+}

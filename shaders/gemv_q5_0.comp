@@ -1,0 +1,174 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Vectorized Wave32 BDA Q5_0 GEMV (Direct FP32 or Q8_1 INT8 DP4A).
+// Block layout (22 bytes = 11 uint16 per 32 elements):
+//   u16[0]:     fp16 d
+//   u16[1..2]:  uint32 qh (bit j = 5th bit of elem j in 0..15; bit j+16 = 5th bit of elem j+16)
+//   u16[3..10]: uint8 qs[16] (low nibble = elem 0..15, high nibble = elem 16..31)
+// Dispatch: n_wg = (N + 3) / 4, gx = min(n_wg, 32768), gy = (n_wg + 32767) / 32768,
+//           local_size_x = 128 (requiredSubgroupSize = 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_B    = 1u;
+layout(constant_id = 1) const uint USE_DP4A = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x2Buf { u16vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t xds_addr;
+    uint64_t y_addr;
+    uint     K;
+    uint     N;
+    uint     B;
+    uint     flags; // bit 0: accumulate (+=)
+} pc;
+
+int packQ5s8Lo(uint qs4, uint qh4) {
+    uint q0 = ((qs4 & 0x0Fu) | ((qh4 & 1u) << 4u));
+    uint q1 = (((qs4 >> 8u) & 0x0Fu) | (((qh4 >> 1u) & 1u) << 4u));
+    uint q2 = (((qs4 >> 16u) & 0x0Fu) | (((qh4 >> 2u) & 1u) << 4u));
+    uint q3 = (((qs4 >> 24u) & 0x0Fu) | (((qh4 >> 3u) & 1u) << 4u));
+    return int(((q0 - 16u) & 0xFFu)
+             | (((q1 - 16u) & 0xFFu) << 8u)
+             | (((q2 - 16u) & 0xFFu) << 16u)
+             | (((q3 - 16u) & 0xFFu) << 24u));
+}
+
+int packQ5s8Hi(uint qs4, uint qh4) {
+    uint q0 = (((qs4 >> 4u) & 0x0Fu) | ((qh4 & 1u) << 4u));
+    uint q1 = (((qs4 >> 12u) & 0x0Fu) | (((qh4 >> 1u) & 1u) << 4u));
+    uint q2 = (((qs4 >> 20u) & 0x0Fu) | (((qh4 >> 2u) & 1u) << 4u));
+    uint q3 = (((qs4 >> 28u) & 0x0Fu) | (((qh4 >> 3u) & 1u) << 4u));
+    return int(((q0 - 16u) & 0xFFu)
+             | (((q1 - 16u) & 0xFFu) << 8u)
+             | (((q2 - 16u) & 0xFFu) << 16u)
+             | (((q3 - 16u) & 0xFFu) << 24u));
+}
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint row  = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 4u + warp;
+    if (row >= pc.N || pc.B == 0u) return;
+
+    uint nb32 = pc.K >> 5;
+    uint k4   = pc.K >> 2;
+    uint64_t rowAddr = pc.w_addr + uint64_t(row) * uint64_t(nb32) * 22ul;
+    U16Buf W = U16Buf(rowAddr);
+
+    float acc[MAX_B];
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) acc[bi] = 0.0;
+
+    if (USE_DP4A != 0u) {
+        U32Buf  XQ  = U32Buf(pc.x_addr);
+        Vec2Buf XDS = Vec2Buf(pc.xds_addr);
+
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 11u;
+            u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 0u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 4u) * 2ul).d[0];
+            u16vec2 v2 = U16x2Buf(rowAddr + uint64_t(bo + 8u) * 2ul).d[0];
+            uint qtail = uint(W.d[bo + 10u]);
+
+            float wd = unpackHalf2x16(uint(v0.x)).x;
+            uint qh  = uint(v0.y) | (uint(v0.z) << 16u);
+            uint qw0 = uint(v0.w) | (uint(v1.x) << 16u);
+            uint qw1 = uint(v1.y) | (uint(v1.z) << 16u);
+            uint qw2 = uint(v1.w) | (uint(v2.x) << 16u);
+            uint qw3 = uint(v2.y) | (qtail << 16u);
+
+            int plo0 = packQ5s8Lo(qw0, qh & 0xFu);
+            int plo1 = packQ5s8Lo(qw1, (qh >> 4u) & 0xFu);
+            int plo2 = packQ5s8Lo(qw2, (qh >> 8u) & 0xFu);
+            int plo3 = packQ5s8Lo(qw3, (qh >> 12u) & 0xFu);
+            int phi0 = packQ5s8Hi(qw0, (qh >> 16u) & 0xFu);
+            int phi1 = packQ5s8Hi(qw1, (qh >> 20u) & 0xFu);
+            int phi2 = packQ5s8Hi(qw2, (qh >> 24u) & 0xFu);
+            int phi3 = packQ5s8Hi(qw3, (qh >> 28u) & 0xFu);
+
+            uint xqOff = blk * 8u;
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                if (bi < pc.B) {
+                    uint xb = bi * k4 + xqOff;
+                    int isum = dotPacked4x8EXT(plo0, int(XQ.d[xb + 0u]))
+                             + dotPacked4x8EXT(plo1, int(XQ.d[xb + 1u]))
+                             + dotPacked4x8EXT(plo2, int(XQ.d[xb + 2u]))
+                             + dotPacked4x8EXT(plo3, int(XQ.d[xb + 3u]))
+                             + dotPacked4x8EXT(phi0, int(XQ.d[xb + 4u]))
+                             + dotPacked4x8EXT(phi1, int(XQ.d[xb + 5u]))
+                             + dotPacked4x8EXT(phi2, int(XQ.d[xb + 6u]))
+                             + dotPacked4x8EXT(phi3, int(XQ.d[xb + 7u]));
+                    acc[bi] += wd * XDS.d[bi * nb32 + blk].x * float(isum);
+                }
+            }
+        }
+    } else {
+        F32ROBuf X = F32ROBuf(pc.x_addr);
+
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 11u;
+            u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 0u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 4u) * 2ul).d[0];
+            u16vec2 v2 = U16x2Buf(rowAddr + uint64_t(bo + 8u) * 2ul).d[0];
+            uint16_t qtail = W.d[bo + 10u];
+
+            float d = unpackHalf2x16(uint(v0.x)).x;
+            uint qh = uint(v0.y) | (uint(v0.z) << 16u);
+            uint xBase = blk * 32u;
+            uint16_t qa[8] = {v0.w, v1.x, v1.y, v1.z, v1.w, v2.x, v2.y, qtail};
+
+            float bsum[MAX_B];
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) bsum[bi] = 0.0;
+
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                uint hw = uint(qa[j]);
+                uint b0 = hw & 0xFFu;
+                uint b1 = hw >> 8u;
+                uint el0 = j * 2u;
+                uint el1 = el0 + 1u;
+
+                float ql0 = float(int((b0 & 0x0Fu) | (((qh >> el0) & 1u) << 4u)) - 16);
+                float qh0 = float(int((b0 >> 4u)   | (((qh >> (el0 + 16u)) & 1u) << 4u)) - 16);
+                float ql1 = float(int((b1 & 0x0Fu) | (((qh >> el1) & 1u) << 4u)) - 16);
+                float qh1 = float(int((b1 >> 4u)   | (((qh >> (el1 + 16u)) & 1u) << 4u)) - 16);
+
+                [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                    if (bi < pc.B) {
+                        uint xb = bi * pc.K + xBase;
+                        bsum[bi] += ql0 * X.d[xb + el0] + qh0 * X.d[xb + el0 + 16u]
+                                  + ql1 * X.d[xb + el1] + qh1 * X.d[xb + el1 + 16u];
+                    }
+                }
+            }
+            [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+                if (bi < pc.B) acc[bi] += d * bsum[bi];
+            }
+        }
+    }
+
+    F32Buf Y = F32Buf(pc.y_addr);
+    [[unroll]] for (uint bi = 0u; bi < MAX_B; ++bi) {
+        if (bi < pc.B) {
+            float s = subgroupAdd(acc[bi]);
+            if (lane == 0u) {
+                uint yidx = bi * pc.N + row;
+                if ((pc.flags & 1u) != 0u) Y.d[yidx] += s;
+                else Y.d[yidx] = s;
+            }
+        }
+    }
+}

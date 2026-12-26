@@ -1,0 +1,511 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Nemotron-H MoE Multi-Mode BDA Compute Shader (Wave32, 128 threads/WG).
+// Modes (via specialization constant MODE):
+//   0: router_topk          (sigmoid + exp_probs_b bias top-K + unbiased renorm * expert_scale)
+//   1: up_relu2_q5_0        (batch==1 routed ffn_up_exps [Q5_0] + fused ReLU^2, gx=(F+3)/4, gy=top_k, gz=1)
+//   2: down_combine_q5_0    (batch==1 routed ffn_down_exps [Q5_0] weighted sum over top_k, gx=(D+3)/4)
+//   3: down_combine_q8_0    (batch==1 routed ffn_down_exps [Q8_0] weighted sum over top_k, gx=(D+3)/4)
+//   4: group_sort           (batch>1 GPU expert histogram + sorted_pairs/toks + VkDispatchIndirectCommand)
+//   5: up_relu2_q5_0_grp    (batch>1 token-grouped 8-tok/tile Q5_0 up + ReLU^2 via indirect dispatch)
+//   6: down_q5_0_grp        (batch>1 token-grouped 8-tok/tile Q5_0 down via indirect dispatch)
+//   7: down_q8_0_grp        (batch>1 token-grouped 8-tok/tile Q8_0 down via indirect dispatch)
+//   8: combine_weighted     (batch>1 weighted combine over top_k into moe_out)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE     = 0u;
+layout(constant_id = 1) const uint USE_DP4A = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x2Buf { u16vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16x4Buf { u16vec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ROBuf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf { vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ROBuf { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_addr;     // M0: logits | M1/2/3/5/6/7: weight_exps | M4: topk_ids | M8: moe_down_buf
+    uint64_t b_addr;     // M0: exp_probs_b | M1/2/3/5/6/7: x (f32 or q8_q) | M4: group_exp | M8: topk_weights
+    uint64_t c_addr;     // M0: topk_ids | M1/2/3/5/6/7: x_ds (q8_ds) | M4: group_start | M8: moe_out
+    uint64_t d_addr;     // M0: topk_weights | M1/2/3: topk_ids | M4: group_count | M5/6/7: group_exp
+    uint64_t e_addr;     // M1: out | M2/3: topk_weights | M4: sorted_pairs | M5/6/7: group_start_cnt (start=e, cnt=f) -> see below
+    uint64_t f_addr;     // M2/3: out | M4: sorted_toks | M5/6/7: sorted_idx (toks for M5, pairs for M6/7)
+    uint64_t g_addr;     // M4: indirect_cmd | M5/6/7: out | M1/2/3/5/6/7: see exp_stride
+    uint64_t h_addr;     // M5/6/7: sorted_pairs (for M5 out scatter) or group_count
+    uint64_t exp_stride; // byte stride between experts (M1/2/3/5/6/7)
+    uint     K;          // M4: F (up N) | M1/2/3/5/6/7: K | M8: D
+    uint     N;          // M4: D (down N) | M1/2/3/5/6/7: N
+    uint     batch;
+    uint     n_experts;
+    uint     top_k;
+    float    w_scale;
+    uint     flags;
+    uint     _pad;
+} pc; // 9*8 + 8*4 = 104 bytes <= 128!
+
+shared float s_prob[256];
+shared float s_sel[256];
+shared uint  s_cnt[256];
+shared uint  s_cursor[256];
+
+int packQ5s8Lo(uint qs4, uint qh4) {
+    uint q0 = ((qs4 & 0x0Fu) | ((qh4 & 1u) << 4u));
+    uint q1 = (((qs4 >> 8u) & 0x0Fu) | (((qh4 >> 1u) & 1u) << 4u));
+    uint q2 = (((qs4 >> 16u) & 0x0Fu) | (((qh4 >> 2u) & 1u) << 4u));
+    uint q3 = (((qs4 >> 24u) & 0x0Fu) | (((qh4 >> 3u) & 1u) << 4u));
+    return int(((q0 - 16u) & 0xFFu)
+             | (((q1 - 16u) & 0xFFu) << 8u)
+             | (((q2 - 16u) & 0xFFu) << 16u)
+             | (((q3 - 16u) & 0xFFu) << 24u));
+}
+
+int packQ5s8Hi(uint qs4, uint qh4) {
+    uint q0 = (((qs4 >> 4u) & 0x0Fu) | ((qh4 & 1u) << 4u));
+    uint q1 = (((qs4 >> 12u) & 0x0Fu) | (((qh4 >> 1u) & 1u) << 4u));
+    uint q2 = (((qs4 >> 20u) & 0x0Fu) | (((qh4 >> 2u) & 1u) << 4u));
+    uint q3 = (((qs4 >> 28u) & 0x0Fu) | (((qh4 >> 3u) & 1u) << 4u));
+    return int(((q0 - 16u) & 0xFFu)
+             | (((q1 - 16u) & 0xFFu) << 8u)
+             | (((q2 - 16u) & 0xFFu) << 16u)
+             | (((q3 - 16u) & 0xFFu) << 24u));
+}
+
+void loadI32x2(uint64_t rowAddr, uint off16, out int a, out int b) {
+    u16vec4 v = U16x4Buf(rowAddr + uint64_t(off16) * 2ul).d[0];
+    a = int(uint(v.x) | (uint(v.y) << 16u));
+    b = int(uint(v.z) | (uint(v.w) << 16u));
+}
+
+float dotRowQ5_0(uint64_t rowAddr, uint64_t xAddr, uint64_t xdsAddr, uint xElemOff, uint K, uint lane) {
+    uint nb32 = K >> 5;
+    U16Buf W = U16Buf(rowAddr);
+    float acc = 0.0;
+
+    if (USE_DP4A != 0u) {
+        U32ROBuf XQ  = U32ROBuf(xAddr);
+        Vec2Buf  XDS = Vec2Buf(xdsAddr);
+        uint xqBase  = xElemOff >> 2;
+        uint xdsBase = xElemOff >> 5;
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 11u;
+            u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 0u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 4u) * 2ul).d[0];
+            u16vec2 v2 = U16x2Buf(rowAddr + uint64_t(bo + 8u) * 2ul).d[0];
+            uint qtail = uint(W.d[bo + 10u]);
+
+            float wd = unpackHalf2x16(uint(v0.x)).x;
+            uint qh  = uint(v0.y) | (uint(v0.z) << 16u);
+            uint qw0 = uint(v0.w) | (uint(v1.x) << 16u);
+            uint qw1 = uint(v1.y) | (uint(v1.z) << 16u);
+            uint qw2 = uint(v1.w) | (uint(v2.x) << 16u);
+            uint qw3 = uint(v2.y) | (qtail << 16u);
+
+            uint xb = xqBase + blk * 8u;
+            int isum = dotPacked4x8EXT(packQ5s8Lo(qw0, qh & 0xFu),          int(XQ.d[xb + 0u]))
+                     + dotPacked4x8EXT(packQ5s8Lo(qw1, (qh >> 4u) & 0xFu),  int(XQ.d[xb + 1u]))
+                     + dotPacked4x8EXT(packQ5s8Lo(qw2, (qh >> 8u) & 0xFu),  int(XQ.d[xb + 2u]))
+                     + dotPacked4x8EXT(packQ5s8Lo(qw3, (qh >> 12u) & 0xFu), int(XQ.d[xb + 3u]))
+                     + dotPacked4x8EXT(packQ5s8Hi(qw0, (qh >> 16u) & 0xFu), int(XQ.d[xb + 4u]))
+                     + dotPacked4x8EXT(packQ5s8Hi(qw1, (qh >> 20u) & 0xFu), int(XQ.d[xb + 5u]))
+                     + dotPacked4x8EXT(packQ5s8Hi(qw2, (qh >> 24u) & 0xFu), int(XQ.d[xb + 6u]))
+                     + dotPacked4x8EXT(packQ5s8Hi(qw3, (qh >> 28u) & 0xFu), int(XQ.d[xb + 7u]));
+            acc += wd * XDS.d[xdsBase + blk].x * float(isum);
+        }
+    } else {
+        F32ROBuf X = F32ROBuf(xAddr);
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 11u;
+            u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 0u) * 2ul).d[0];
+            u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 4u) * 2ul).d[0];
+            u16vec2 v2 = U16x2Buf(rowAddr + uint64_t(bo + 8u) * 2ul).d[0];
+            uint16_t qtail = W.d[bo + 10u];
+            float d = unpackHalf2x16(uint(v0.x)).x;
+            uint qh = uint(v0.y) | (uint(v0.z) << 16u);
+            uint16_t qa[8] = {v0.w, v1.x, v1.y, v1.z, v1.w, v2.x, v2.y, qtail};
+            uint xb = xElemOff + blk * 32u;
+            float bs = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                uint hw = uint(qa[j]);
+                uint b0 = hw & 0xFFu;
+                uint b1 = hw >> 8u;
+                uint el0 = j * 2u;
+                uint el1 = el0 + 1u;
+                float ql0 = float(int((b0 & 0x0Fu) | (((qh >> el0) & 1u) << 4u)) - 16);
+                float qh0 = float(int((b0 >> 4u)   | (((qh >> (el0 + 16u)) & 1u) << 4u)) - 16);
+                float ql1 = float(int((b1 & 0x0Fu) | (((qh >> el1) & 1u) << 4u)) - 16);
+                float qh1 = float(int((b1 >> 4u)   | (((qh >> (el1 + 16u)) & 1u) << 4u)) - 16);
+                bs += ql0 * X.d[xb + el0] + qh0 * X.d[xb + el0 + 16u]
+                    + ql1 * X.d[xb + el1] + qh1 * X.d[xb + el1 + 16u];
+            }
+            acc += d * bs;
+        }
+    }
+    return subgroupAdd(acc);
+}
+
+float dotRowQ8_0(uint64_t rowAddr, uint64_t xAddr, uint64_t xdsAddr, uint xElemOff, uint K, uint lane) {
+    uint nb32 = K >> 5;
+    U16Buf W = U16Buf(rowAddr);
+    float acc = 0.0;
+
+    if (USE_DP4A != 0u) {
+        U32ROBuf XQ  = U32ROBuf(xAddr);
+        Vec2Buf  XDS = Vec2Buf(xdsAddr);
+        uint xqBase  = xElemOff >> 2;
+        uint xdsBase = xElemOff >> 5;
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 17u;
+            float wd = unpackHalf2x16(uint(W.d[bo])).x;
+            int w0, w1, w2, w3, w4, w5, w6, w7;
+            loadI32x2(rowAddr, bo + 1u,  w0, w1);
+            loadI32x2(rowAddr, bo + 5u,  w2, w3);
+            loadI32x2(rowAddr, bo + 9u,  w4, w5);
+            loadI32x2(rowAddr, bo + 13u, w6, w7);
+            uint xb = xqBase + blk * 8u;
+            int isum = dotPacked4x8EXT(w0, int(XQ.d[xb + 0u]))
+                     + dotPacked4x8EXT(w1, int(XQ.d[xb + 1u]))
+                     + dotPacked4x8EXT(w2, int(XQ.d[xb + 2u]))
+                     + dotPacked4x8EXT(w3, int(XQ.d[xb + 3u]))
+                     + dotPacked4x8EXT(w4, int(XQ.d[xb + 4u]))
+                     + dotPacked4x8EXT(w5, int(XQ.d[xb + 5u]))
+                     + dotPacked4x8EXT(w6, int(XQ.d[xb + 6u]))
+                     + dotPacked4x8EXT(w7, int(XQ.d[xb + 7u]));
+            acc += wd * XDS.d[xdsBase + blk].x * float(isum);
+        }
+    } else {
+        F32ROBuf X = F32ROBuf(xAddr);
+        for (uint blk = lane; blk < nb32; blk += 32u) {
+            uint bo = blk * 17u;
+            float d = unpackHalf2x16(uint(W.d[bo])).x;
+            uint xb = xElemOff + blk * 32u;
+            float bs = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                int w4 = int(uint(W.d[bo + 1u + j * 2u]) | (uint(W.d[bo + 2u + j * 2u]) << 16u));
+                uint xo = xb + j * 4u;
+                bs += float(bitfieldExtract(w4, 0,  8)) * X.d[xo + 0u]
+                    + float(bitfieldExtract(w4, 8,  8)) * X.d[xo + 1u]
+                    + float(bitfieldExtract(w4, 16, 8)) * X.d[xo + 2u]
+                    + float(bitfieldExtract(w4, 24, 8)) * X.d[xo + 3u];
+            }
+            acc += d * bs;
+        }
+    }
+    return subgroupAdd(acc);
+}
+
+void main() {
+    uint lid  = gl_LocalInvocationID.x;
+    uint warp = lid >> 5;
+    uint lane = lid & 31u;
+
+    if (MODE == 0u) {
+        // router_topk: gx = batch, local_size_x = 128
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.batch) return;
+
+        F32ROBuf LOGITS = F32ROBuf(pc.a_addr);
+        F32ROBuf BIAS   = F32ROBuf(pc.b_addr);
+        U32Buf   IDS    = U32Buf(pc.c_addr);
+        F32Buf   WTS    = F32Buf(pc.d_addr);
+
+        for (uint e = lid; e < pc.n_experts; e += 128u) {
+            float lg = LOGITS.d[b * pc.n_experts + e];
+            float p  = 1.0 / (1.0 + exp(-lg));
+            float bi = (pc.b_addr != 0ul) ? BIAS.d[e] : 0.0;
+            s_prob[e] = p;
+            s_sel[e]  = p + bi;
+        }
+        barrier();
+
+        if (lid == 0u) {
+            uint chosen[16];
+            float wsum = 0.0;
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                uint best_e = 0u;
+                float best_v = -3.4e38;
+                for (uint e = 0u; e < pc.n_experts; ++e) {
+                    float v = s_sel[e];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_e = e;
+                    }
+                }
+                chosen[k] = best_e;
+                s_sel[best_e] = -3.4e38;
+                wsum += s_prob[best_e];
+            }
+            float inv_sum = ((pc.flags & 1u) != 0u) ? (1.0 / max(wsum, 6.103515625e-5)) : 1.0;
+            float scale   = inv_sum * pc.w_scale;
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                uint idx = b * pc.top_k + k;
+                IDS.d[idx] = chosen[k];
+                WTS.d[idx] = s_prob[chosen[k]] * scale;
+            }
+        }
+        return;
+    }
+
+    if (MODE == 1u) {
+        // batch==1 up_relu2_q5_0: gx=(F+3)/4, gy=top_k, gz=batch
+        uint row = gl_WorkGroupID.x * 4u + warp;
+        uint k   = gl_WorkGroupID.y;
+        uint b   = gl_WorkGroupID.z;
+        if (row >= pc.N || k >= pc.top_k || b >= pc.batch) return;
+
+        U32ROBuf IDS = U32ROBuf(pc.d_addr);
+        F32Buf   OUT = F32Buf(pc.e_addr);
+        uint exp_id  = IDS.d[b * pc.top_k + k];
+        uint nb32    = pc.K >> 5;
+        uint64_t rowAddr = pc.a_addr + uint64_t(exp_id) * pc.exp_stride + uint64_t(row) * uint64_t(nb32) * 22ul;
+
+        float s = dotRowQ5_0(rowAddr, pc.b_addr, pc.c_addr, b * pc.K, pc.K, lane);
+        if (lane == 0u) {
+            float r = max(s, 0.0);
+            OUT.d[(b * pc.top_k + k) * pc.N + row] = r * r;
+        }
+        return;
+    }
+
+    if (MODE == 2u || MODE == 3u) {
+        // batch==1 down_combine_q5_0 / q8_0: gx=(D+3)/4, gy=1, gz=batch
+        uint row = gl_WorkGroupID.x * 4u + warp;
+        uint b   = gl_WorkGroupID.z;
+        if (row >= pc.N || b >= pc.batch) return;
+
+        U32ROBuf IDS = U32ROBuf(pc.d_addr);
+        F32ROBuf WTS = F32ROBuf(pc.e_addr);
+        F32Buf   OUT = F32Buf(pc.f_addr);
+        uint nb32 = pc.K >> 5;
+        uint64_t row_bytes = (MODE == 2u) ? (uint64_t(nb32) * 22ul) : (uint64_t(nb32) * 34ul);
+
+        float total = 0.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            uint exp_id = IDS.d[b * pc.top_k + k];
+            float wk    = WTS.d[b * pc.top_k + k];
+            uint64_t rowAddr = pc.a_addr + uint64_t(exp_id) * pc.exp_stride + uint64_t(row) * row_bytes;
+            uint xOff = (b * pc.top_k + k) * pc.K;
+            float s = (MODE == 2u)
+                ? dotRowQ5_0(rowAddr, pc.b_addr, pc.c_addr, xOff, pc.K, lane)
+                : dotRowQ8_0(rowAddr, pc.b_addr, pc.c_addr, xOff, pc.K, lane);
+            total = fma(wk, s, total);
+        }
+        if (lane == 0u) {
+            OUT.d[b * pc.N + row] = total;
+        }
+        return;
+    }
+
+    if (MODE == 4u) {
+        // group_sort: gx = 1, local_size_x = 128
+        // a = topk_ids, b = group_exp, c = group_start, d = group_count,
+        // e = sorted_pairs, f = sorted_toks, g = indirect_cmd (8 uints), K = F, N = D
+        U32ROBuf IDS  = U32ROBuf(pc.a_addr);
+        U32Buf   GEXP = U32Buf(pc.b_addr);
+        U32Buf   GST  = U32Buf(pc.c_addr);
+        U32Buf   GCNT = U32Buf(pc.d_addr);
+        U32Buf   SP   = U32Buf(pc.e_addr);
+        U32Buf   ST   = U32Buf(pc.f_addr);
+        U32Buf   IND  = U32Buf(pc.g_addr);
+
+        for (uint e = lid; e < pc.n_experts; e += 128u) s_cnt[e] = 0u;
+        barrier();
+
+        uint total_pairs = pc.batch * pc.top_k;
+        for (uint idx = lid; idx < total_pairs; idx += 128u) {
+            uint e = IDS.d[idx];
+            if (e < pc.n_experts) atomicAdd(s_cnt[e], 1u);
+        }
+        barrier();
+
+        if (lid == 0u) {
+            uint ng  = 0u;
+            uint off = 0u;
+            for (uint e = 0u; e < pc.n_experts; ++e) {
+                uint c = s_cnt[e];
+                if (c > 0u) {
+                    GEXP.d[ng]  = e;
+                    GST.d[ng]   = off;
+                    GCNT.d[ng]  = c;
+                    s_cursor[e] = off;
+                    off += c;
+                    ++ng;
+                }
+            }
+            // Indirect cmd 0 (offset 0): up_relu2_q5_0_grp
+            IND.d[0] = (pc.K + 3u) >> 2;
+            IND.d[1] = ng;
+            IND.d[2] = 1u;
+            IND.d[3] = ng;
+            // Indirect cmd 1 (offset 16): down_q5_0/q8_0_grp
+            IND.d[4] = (pc.N + 3u) >> 2;
+            IND.d[5] = ng;
+            IND.d[6] = 1u;
+            IND.d[7] = 0u;
+        }
+        barrier();
+
+        for (uint idx = lid; idx < total_pairs; idx += 128u) {
+            uint e = IDS.d[idx];
+            if (e < pc.n_experts) {
+                uint dst = atomicAdd(s_cursor[e], 1u);
+                SP.d[dst] = idx;
+                ST.d[dst] = idx / pc.top_k;
+            }
+        }
+        return;
+    }
+
+    if (MODE == 5u || MODE == 6u || MODE == 7u) {
+        // Token-grouped 8-token weight-sharing GEMV via vkCmdDispatchIndirect!
+        // MODE 5: up_relu2_q5_0_grp  (input indexed by sorted_toks, output scattered by sorted_pairs + ReLU^2)
+        // MODE 6: down_q5_0_grp      (input indexed by sorted_pairs, output scattered by sorted_pairs)
+        // MODE 7: down_q8_0_grp      (input indexed by sorted_pairs, output scattered by sorted_pairs)
+        // d = group_exp, e = group_start, h = group_count, f = sorted_in_idx, g = out, (for M5: use c_addr/b_addr Q8_1, sorted_pairs in pc.flags? No! Pass sorted_pairs in h? Let's pack cleanly!)
+        // Exact bindings for M5/M6/M7:
+        //   a = weight_exps, b = xq_q8, c = xds_q8, d = group_exp, e = group_start, f = group_count,
+        //   g = sorted_pairs, h = out  (and for M5: in_tok = sorted_pairs[idx] / pc.top_k — ZERO extra pointer needed!!)
+        uint row = gl_WorkGroupID.x * 4u + warp;
+        uint grp = gl_WorkGroupID.y;
+        if (row >= pc.N) return;
+
+        uint exp_id = U32ROBuf(pc.d_addr).d[grp];
+        uint gstart = U32ROBuf(pc.e_addr).d[grp];
+        uint gcnt   = U32ROBuf(pc.f_addr).d[grp];
+        U32ROBuf SP = U32ROBuf(pc.g_addr);
+        F32Buf   OUT = F32Buf(pc.h_addr);
+        U32ROBuf XQ  = U32ROBuf(pc.b_addr);
+        Vec2Buf  XDS = Vec2Buf(pc.c_addr);
+
+        uint nb32 = pc.K >> 5;
+        uint k4   = pc.K >> 2;
+        uint64_t row_bytes = (MODE == 7u) ? (uint64_t(nb32) * 34ul) : (uint64_t(nb32) * 22ul);
+        uint64_t rowAddr   = pc.a_addr + uint64_t(exp_id) * pc.exp_stride + uint64_t(row) * row_bytes;
+        U16Buf W = U16Buf(rowAddr);
+
+        for (uint t0 = 0u; t0 < gcnt; t0 += 8u) {
+            uint nb = min(8u, gcnt - t0);
+            uint pairs[8];
+            uint in_idx[8];
+            [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                uint p = (bi < nb) ? SP.d[gstart + t0 + bi] : 0u;
+                pairs[bi]  = p;
+                in_idx[bi] = (MODE == 5u) ? (p / pc.top_k) : p;
+            }
+
+            float acc[8];
+            [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) acc[bi] = 0.0;
+
+            if (MODE == 7u) {
+                for (uint blk = lane; blk < nb32; blk += 32u) {
+                    uint bo = blk * 17u;
+                    float wd = unpackHalf2x16(uint(W.d[bo])).x;
+                    int w0, w1, w2, w3, w4, w5, w6, w7;
+                    loadI32x2(rowAddr, bo + 1u,  w0, w1);
+                    loadI32x2(rowAddr, bo + 5u,  w2, w3);
+                    loadI32x2(rowAddr, bo + 9u,  w4, w5);
+                    loadI32x2(rowAddr, bo + 13u, w6, w7);
+                    uint xqOff = blk * 8u;
+                    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                        if (bi < nb) {
+                            uint id = in_idx[bi];
+                            uint xb = id * k4 + xqOff;
+                            int isum = dotPacked4x8EXT(w0, int(XQ.d[xb + 0u]))
+                                     + dotPacked4x8EXT(w1, int(XQ.d[xb + 1u]))
+                                     + dotPacked4x8EXT(w2, int(XQ.d[xb + 2u]))
+                                     + dotPacked4x8EXT(w3, int(XQ.d[xb + 3u]))
+                                     + dotPacked4x8EXT(w4, int(XQ.d[xb + 4u]))
+                                     + dotPacked4x8EXT(w5, int(XQ.d[xb + 5u]))
+                                     + dotPacked4x8EXT(w6, int(XQ.d[xb + 6u]))
+                                     + dotPacked4x8EXT(w7, int(XQ.d[xb + 7u]));
+                            acc[bi] += wd * XDS.d[id * nb32 + blk].x * float(isum);
+                        }
+                    }
+                }
+            } else {
+                for (uint blk = lane; blk < nb32; blk += 32u) {
+                    uint bo = blk * 11u;
+                    u16vec4 v0 = U16x4Buf(rowAddr + uint64_t(bo + 0u) * 2ul).d[0];
+                    u16vec4 v1 = U16x4Buf(rowAddr + uint64_t(bo + 4u) * 2ul).d[0];
+                    u16vec2 v2 = U16x2Buf(rowAddr + uint64_t(bo + 8u) * 2ul).d[0];
+                    uint qtail = uint(W.d[bo + 10u]);
+
+                    float wd = unpackHalf2x16(uint(v0.x)).x;
+                    uint qh  = uint(v0.y) | (uint(v0.z) << 16u);
+                    uint qw0 = uint(v0.w) | (uint(v1.x) << 16u);
+                    uint qw1 = uint(v1.y) | (uint(v1.z) << 16u);
+                    uint qw2 = uint(v1.w) | (uint(v2.x) << 16u);
+                    uint qw3 = uint(v2.y) | (qtail << 16u);
+
+                    int plo0 = packQ5s8Lo(qw0, qh & 0xFu);
+                    int plo1 = packQ5s8Lo(qw1, (qh >> 4u) & 0xFu);
+                    int plo2 = packQ5s8Lo(qw2, (qh >> 8u) & 0xFu);
+                    int plo3 = packQ5s8Lo(qw3, (qh >> 12u) & 0xFu);
+                    int phi0 = packQ5s8Hi(qw0, (qh >> 16u) & 0xFu);
+                    int phi1 = packQ5s8Hi(qw1, (qh >> 20u) & 0xFu);
+                    int phi2 = packQ5s8Hi(qw2, (qh >> 24u) & 0xFu);
+                    int phi3 = packQ5s8Hi(qw3, (qh >> 28u) & 0xFu);
+
+                    uint xqOff = blk * 8u;
+                    [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                        if (bi < nb) {
+                            uint id = in_idx[bi];
+                            uint xb = id * k4 + xqOff;
+                            int isum = dotPacked4x8EXT(plo0, int(XQ.d[xb + 0u]))
+                                     + dotPacked4x8EXT(plo1, int(XQ.d[xb + 1u]))
+                                     + dotPacked4x8EXT(plo2, int(XQ.d[xb + 2u]))
+                                     + dotPacked4x8EXT(plo3, int(XQ.d[xb + 3u]))
+                                     + dotPacked4x8EXT(phi0, int(XQ.d[xb + 4u]))
+                                     + dotPacked4x8EXT(phi1, int(XQ.d[xb + 5u]))
+                                     + dotPacked4x8EXT(phi2, int(XQ.d[xb + 6u]))
+                                     + dotPacked4x8EXT(phi3, int(XQ.d[xb + 7u]));
+                            acc[bi] += wd * XDS.d[id * nb32 + blk].x * float(isum);
+                        }
+                    }
+                }
+            }
+
+            [[unroll]] for (uint bi = 0u; bi < 8u; ++bi) {
+                if (bi < nb) {
+                    float s = subgroupAdd(acc[bi]);
+                    if (lane == 0u) {
+                        if (MODE == 5u) {
+                            float r = max(s, 0.0);
+                            s = r * r;
+                        }
+                        OUT.d[pairs[bi] * pc.N + row] = s;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (MODE == 8u) {
+        // combine_weighted: gx = (batch * D + 127) / 128
+        // a = moe_down_buf [batch * top_k, D], b = topk_weights [batch, top_k], c = moe_out [batch, D], K = D
+        uint idx = gl_WorkGroupID.x * 128u + lid;
+        uint D   = pc.K;
+        if (idx >= pc.batch * D) return;
+        uint b = idx / D;
+        uint d = idx - b * D;
+
+        F32ROBuf MD  = F32ROBuf(pc.a_addr);
+        F32ROBuf WTS = F32ROBuf(pc.b_addr);
+        F32Buf   OUT = F32Buf(pc.c_addr);
+
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            sum = fma(WTS.d[b * pc.top_k + k], MD.d[(b * pc.top_k + k) * D + d], sum);
+        }
+        OUT.d[idx] = sum;
+        return;
+    }
+}
