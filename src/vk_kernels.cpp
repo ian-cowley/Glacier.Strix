@@ -1866,7 +1866,7 @@ void VkKernelDispatch::cmd_moe_slab_dispatch(VkCommandBuffer cb, const Qwen4Laye
         }
     };
 
-    const bool can_fuse_b1 = (batch == 1u) && (qg < 5u) && (qu < 5u) && (qd < 5u) && (qsd < 5u);
+    const bool can_fuse_b1 = (batch == 1u) && (SF == F) && (qg < 5u) && (qu < 5u) && (qd < 5u) && (qsd < 5u);
     if (can_fuse_b1) {
         // Fast B=1 single-token decode path:
         //   Dispatch 1: Slab Gate+Up+SwiGLU(+Q8_1) for all GPU hits + parallel sh_act quantize
